@@ -1,7 +1,7 @@
 //! Related Codex SQLite capture and rollout restoration.
 use super::*;
-use sha2::{Digest, Sha256};
-use std::io::Read as _;
+mod rollout_stamp;
+use rollout_stamp::rollout_content_stamp;
 
 const MAX_RELATED_THREADS: usize = 1_024;
 
@@ -94,20 +94,6 @@ fn child_ids(capture: &Capture) -> Vec<String> {
         }
     }
     children
-}
-
-fn rollout_content_stamp(path: &Path) -> Result<String> {
-    let mut file = crate::ingest::transcript_file::open(path)?;
-    let mut digest = Sha256::new();
-    let mut chunk = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&chunk[..read]);
-    }
-    Ok(format!("sha256:{:x}", digest.finalize()))
 }
 
 fn related_rollout(

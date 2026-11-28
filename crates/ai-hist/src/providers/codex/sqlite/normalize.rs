@@ -10,9 +10,13 @@ use std::io::{BufWriter, Write};
 const IDLESS_ROLLOUT_TIMESTAMP_TOLERANCE_MS: i64 = 5_000;
 
 fn content_hash(capture: &Capture) -> Result<String> {
+    projection_hash(capture, &capture.items)
+}
+
+fn projection_hash(capture: &Capture, items: &[Item]) -> Result<String> {
     let t = &capture.thread;
     let content = json!({
-        "items": capture.items, "turns": capture.turns, "edges": capture.edges,
+        "items": items, "turns": capture.turns, "edges": capture.edges,
         "source": t.source, "thread_source": t.thread_source, "cwd": t.cwd,
         "branch": t.branch, "model": t.model, "tokens_used": t.tokens_used,
     });
@@ -70,21 +74,56 @@ fn retire_if_changed(
     include_related: bool,
     hash: &str,
 ) -> Result<()> {
-    let prior: Option<String> = conn
+    let prior: Option<(Option<String>, Option<usize>)> = conn
         .query_row(
-            "SELECT json_extract(payload_json, '$.content_hash') FROM session_markers \
-             WHERE source='codex' AND session_id=?1 AND marker_uid='sqlite:thread'",
+            "SELECT json_extract(payload_json, '$.content_hash'), json_extract(payload_json, '$.item_count') \
+             FROM session_markers WHERE source='codex' AND session_id=?1 AND marker_uid='sqlite:thread'",
             [&capture.thread.id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?
-        .flatten();
-    if prior.as_deref() != Some(hash) {
+        .optional()?;
+    let (prior_hash, count) = prior.unwrap_or_default();
+    let unchanged = prior_hash.as_deref() == Some(hash);
+    if !unchanged && !unchanged_prefix(conn, capture, prior_hash.as_deref(), count)? {
         retire(conn, &capture.thread.id, include_related)?;
     } else if include_related {
         retire_relationships(conn, &capture.thread.id)?;
     }
     Ok(())
+}
+
+/// Native IDs alone do not detect same-ID rewrites. Prove every old item,
+/// in order, and the projection context. A mixed ledger may have new rollout
+/// evidence that now supersedes a SQLite row; let full reconciliation match it.
+fn unchanged_prefix(
+    conn: &Connection,
+    capture: &Capture,
+    prior_hash: Option<&str>,
+    count: Option<usize>,
+) -> Result<bool> {
+    let (Some(hash), Some(count)) = (prior_hash, count) else {
+        return Ok(false);
+    };
+    if count >= capture.items.len() {
+        return Ok(false);
+    }
+    let competing: bool = conn.query_row(
+        &format!(
+            "WITH events AS NOT MATERIALIZED (
+                 SELECT *, COALESCE(({SQLITE_EVENT}), 0) AS projected FROM session_events
+                 WHERE source='codex' AND session_id=?1)
+             SELECT EXISTS(SELECT 1 FROM events rollout WHERE NOT rollout.projected AND (
+                 EXISTS(SELECT 1 FROM events older WHERE older.projected
+                     AND older.message_id IN (rollout.message_id, rollout.provider_message_id)) OR
+                 EXISTS(SELECT 1 FROM events older WHERE older.projected
+                     AND rollout.kind='text' AND older.kind='text' AND older.role=rollout.role
+                     AND older.ts_ms BETWEEN rollout.ts_ms-?2 AND rollout.ts_ms+?2
+                     AND older.text=rollout.text)))"
+        ),
+        params![capture.thread.id, IDLESS_ROLLOUT_TIMESTAMP_TOLERANCE_MS],
+        |row| row.get(0),
+    )?;
+    Ok(!competing && projection_hash(capture, &capture.items[..count])? == hash)
 }
 
 fn prior_history_ids(conn: &Connection, session_id: &str) -> Result<Vec<i64>> {
@@ -143,7 +182,7 @@ pub(crate) fn claim_history_log_prompt(conn: &Connection, entry: &HistoryEntry) 
 
 fn thread_payload(capture: &Capture, history_ids: Vec<i64>, hash: &str) -> Value {
     let t = &capture.thread;
-    let mut payload = json!({"archived":t.archived,"source":t.source,"name":t.name,"agent_nickname":t.agent_nickname,"agent_role":t.agent_role,"next_rollout_byte_offset":t.next_offset,"content_hash":hash});
+    let mut payload = json!({"archived":t.archived,"source":t.source,"name":t.name,"agent_nickname":t.agent_nickname,"agent_role":t.agent_role,"next_rollout_byte_offset":t.next_offset,"content_hash":hash,"item_count":capture.items.len()});
     if !history_ids.is_empty() {
         payload["history_ids"] = json!(history_ids);
     }
@@ -181,6 +220,12 @@ fn marker(
 mod events;
 use events::{event, text_event, Kind, Overlaps};
 
+const SQLITE_EVENT: &str =
+    "((raw_kind IN ('userMessage','agentMessage','reasoning','commandExecution', \
+        'mcpToolCall','collabAgentToolCall','webSearch','fileChange') \
+        AND (event_uid=message_id OR event_uid=message_id||':result')) \
+        OR (raw_kind='input_image' AND event_uid LIKE message_id||':input_image:%'))";
+
 /// A changed projection replaces only rows that came from the previous
 /// SQLite capture. The rollout and history.jsonl keep their own evidence.
 pub(crate) fn retire(conn: &Connection, session_id: &str, relationships: bool) -> Result<()> {
@@ -192,22 +237,19 @@ pub(crate) fn retire(conn: &Connection, session_id: &str, relationships: bool) -
          AND marker_uid='sqlite:thread' AND subkind='sqlite')",
         [session_id],
     )?;
-    const NATIVE_EVENTS: &str = "source='codex' AND session_id=?1 \
-        AND ((raw_kind IN ('userMessage','agentMessage','reasoning','commandExecution', \
-        'mcpToolCall','collabAgentToolCall','webSearch','fileChange') \
-        AND (event_uid=message_id OR event_uid=message_id||':result')) \
-        OR (raw_kind='input_image' AND event_uid LIKE message_id||':input_image:%'))";
     for table in ["tool_calls", "file_edits"] {
         conn.execute(
             &format!(
                 "DELETE FROM {table} WHERE source='codex' AND session_id=?1 \
-                 AND message_id IN (SELECT message_id FROM session_events WHERE {NATIVE_EVENTS})"
+                 AND message_id IN (SELECT message_id FROM session_events WHERE source='codex' AND session_id=?1 AND {SQLITE_EVENT})"
             ),
             [session_id],
         )?;
     }
     conn.execute(
-        &format!("DELETE FROM session_events WHERE {NATIVE_EVENTS}"),
+        &format!(
+            "DELETE FROM session_events WHERE source='codex' AND session_id=?1 AND {SQLITE_EVENT}"
+        ),
         [session_id],
     )?;
     conn.execute(
