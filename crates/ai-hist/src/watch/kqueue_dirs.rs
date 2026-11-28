@@ -163,10 +163,14 @@ impl DirIndex {
     /// it starts empty, so its first rescan reports everything already in
     /// it. Otherwise it remembers what it holds now. False when it is already
     /// tracked -- it then takes `depth`, so a directory a refresh adopts as a
-    /// root counts its children from itself -- or cannot be read.
+    /// root counts its children from itself, even when the index is full --
+    /// when [`MAX_DIRS`] are already tracked, or when it cannot be read.
     pub(super) fn add(&mut self, dir: &Path, depth: usize, fresh: bool) -> bool {
         if let Some((tracked, _)) = self.dirs.get_mut(dir) {
             *tracked = depth;
+            return false;
+        }
+        if self.dirs.len() >= MAX_DIRS {
             return false;
         }
         let names = if fresh {
@@ -190,6 +194,7 @@ impl DirIndex {
         self.dirs.remove(dir);
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.dirs.len()
     }
@@ -522,7 +527,7 @@ mod macos {
             let flags = FilterFlag::NOTE_WRITE | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_RENAME;
             let mut added = Vec::new();
             for (dir, depth) in &planned {
-                if self.index.len() >= MAX_DIRS || !self.index.add(dir, *depth, false) {
+                if !self.index.add(dir, *depth, false) {
                     continue;
                 }
                 if self.watcher.add_filename(dir, EventFilter::EVFILT_VNODE, flags).is_ok() {
@@ -568,7 +573,7 @@ mod macos {
         /// `YYYY/MM/DD` tree is created a level at a time, faster than the
         /// parent's event is read.
         fn watch(&mut self, dir: &Path, depth: usize, fresh: bool) -> bool {
-            if self.index.len() >= MAX_DIRS || !self.index.add(dir, depth, fresh) {
+            if !self.index.add(dir, depth, fresh) {
                 return false;
             }
             let flags = FilterFlag::NOTE_WRITE | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_RENAME;
@@ -864,6 +869,26 @@ mod tests {
     }
 
     #[test]
+    fn a_full_index_still_moves_a_tracked_directory_to_its_new_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = DirIndex::default();
+        let mut dirs = Vec::new();
+        for n in 0..MAX_DIRS {
+            let path = dir.path().join(format!("d{n}"));
+            fs::create_dir(&path).unwrap();
+            assert!(index.add(&path, 3, false));
+            dirs.push(path);
+        }
+        let extra = dir.path().join("extra");
+        fs::create_dir(&extra).unwrap();
+        assert!(!index.add(&extra, 1, false), "no room for a new directory");
+        assert_eq!(index.len(), MAX_DIRS);
+        // Adopted as a root while full: it counts its children from itself.
+        assert!(!index.add(&dirs[0], 0, false));
+        assert_eq!(index.depth(&dirs[0]), Some(0));
+    }
+
+    #[test]
     fn a_fresh_directory_reports_what_it_already_holds() {
         let dir = tempfile::tempdir().unwrap();
         let day = dir.path().join("25");
@@ -1121,13 +1146,24 @@ mod tests {
         fs::write(&second, "{}\n").unwrap();
         assert!(reported(&second), "a file in a newly created project directory is reported");
         // A transcript created empty is reported on its first write, not at
-        // creation, so the tick that follows reads its bytes.
+        // creation, so the tick that follows reads its bytes. The worker has
+        // processed the creation once it reports a file written after it in
+        // the same directory: that rescan saw both, so nothing up to and
+        // including that report may name the empty one.
         let third = project.join("00000000-0000-4000-8000-000000000003.jsonl");
         std::fs::File::create(&third).unwrap();
-        let quiet = std::time::Instant::now() + Duration::from_millis(200);
-        while let Ok(scope) = rx.recv_timeout(quiet.saturating_duration_since(std::time::Instant::now())) {
+        let after = project.join("after-empty.jsonl");
+        fs::write(&after, "{}\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut acknowledged = false;
+        while let Ok(scope) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
             assert!(!names(&scope, &third), "an empty file was reported before its first write");
+            if names(&scope, &after) {
+                acknowledged = true;
+                break;
+            }
         }
+        assert!(acknowledged, "the worker processed the empty file's creation");
         fs::write(&third, "{}\n").unwrap();
         assert!(reported(&third), "the first write is reported");
         drop(watcher);
