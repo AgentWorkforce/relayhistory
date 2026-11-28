@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn roots_are_frozen_and_variant_namespaces_are_distinct() {
+fn roots_are_frozen_and_use_native_conversation_ids() {
     let home = Path::new("/fixture-home");
     let resolved = roots::resolve(home, false);
     assert_eq!(resolved.paths.len(), 3);
@@ -9,18 +9,20 @@ fn roots_are_frozen_and_variant_namespaces_are_distinct() {
     roots
         .provider_roots
         .insert(ID.into(), resolved.paths.clone());
-    let ids = resolved
+    for root in &resolved.paths {
+        let sid = roots::identity(
+            &roots,
+            &root.join("native-id/.system_generated/logs/transcript_full.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(sid, "native-id");
+    }
+    let legacy_ids = resolved
         .paths
         .iter()
-        .map(|root| {
-            roots::identity(
-                &roots,
-                &root.join("native-id/.system_generated/logs/transcript_full.jsonl"),
-            )
-            .unwrap()
-        })
+        .map(|root| roots::legacy_root_identity(&roots, root, "native-id").unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids.len(), 3);
+    assert_eq!(legacy_ids.len(), 3);
     let restored: ProviderRoots =
         serde_json::from_value(serde_json::to_value(&roots).unwrap()).unwrap();
     assert_eq!(restored.for_provider(ID), roots.for_provider(ID));
@@ -579,12 +581,14 @@ fn summary_db_only_reconciliation_updates_titles_without_replaying_transcripts()
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert!(titles
-        .iter()
-        .any(|(sid, title)| sid.ends_with(":conv-a") && title.as_deref() == Some("Alpha Renamed")));
-    assert!(titles
-        .iter()
-        .any(|(sid, title)| sid.ends_with(":conv-b") && title.as_deref() == Some("Beta")));
+    assert_eq!(
+        titles.get("conv-a").and_then(|t| t.as_deref()),
+        Some("Alpha Renamed")
+    );
+    assert_eq!(
+        titles.get("conv-b").and_then(|t| t.as_deref()),
+        Some("Beta")
+    );
 }
 
 #[test]
@@ -698,4 +702,89 @@ fn spawned_subagents_are_delegated_children_of_their_parent() {
         )
         .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn legacy_root_namespaced_sessions_are_retired_on_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let brain = home.path().join(".gemini/antigravity/brain");
+    let native_id = "7f657d11-b145-477f-a76b-28408ec8cbb1";
+    let logs = brain.join(native_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript_full.jsonl");
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"hello"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":"world"}),
+    );
+    std::fs::write(&transcript, body).unwrap();
+
+    let legacy_sid = roots::legacy_root_identity(&roots, &brain, native_id).unwrap();
+    assert!(legacy_sid.starts_with("root:"));
+
+    // Seed a pre-v5 store holding the legacy root:<sha256>:<uuid> row (even
+    // pointing at the sibling compact transcript path) and verify both shallow
+    // discovery and full sync retire it cleanly with zero duplicate rows.
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    let compact_path = logs.join("transcript.jsonl");
+    crate::ingest::upsert_session_rebuilt(
+        &conn,
+        &crate::ingest::SessionCatalogRow {
+            source: ID,
+            session_id: &legacy_sid,
+            cwd: None,
+            git_branch: None,
+            first_ts: 1_795_878_000_000,
+            last_ts: 1_795_878_005_000,
+            last_assistant_text: Some("world"),
+            raw_path: Some(&compact_path.to_string_lossy()),
+        },
+    )
+    .unwrap();
+    store
+        .discover(crate::DiscoveryOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let sids_after_discover: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity' ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids_after_discover, vec![native_id.to_owned()]);
+
+    // Also verify full sync retires a pre-existing legacy row cleanly.
+    crate::ingest::upsert_session_rebuilt(
+        &conn,
+        &crate::ingest::SessionCatalogRow {
+            source: ID,
+            session_id: &legacy_sid,
+            cwd: None,
+            git_branch: None,
+            first_ts: 1_795_878_000_000,
+            last_ts: 1_795_878_005_000,
+            last_assistant_text: Some("world"),
+            raw_path: Some(&compact_path.to_string_lossy()),
+        },
+    )
+    .unwrap();
+    store
+        .sync(crate::SyncOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let sids_after_sync: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity' ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids_after_sync, vec![native_id.to_owned()]);
 }

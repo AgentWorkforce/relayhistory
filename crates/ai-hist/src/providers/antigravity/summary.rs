@@ -13,7 +13,7 @@ pub(super) fn scope_mentions(scope: &crate::path_scope::PathScope, brain_root: &
 /// Bumped when Antigravity's shallow prompt/title extraction changes so cached
 /// shallow rows for unchanged, untitled transcripts are re-read without
 /// invalidating every other provider's shallow cache.
-const SHALLOW_STAMP_VERSION: &str = "v4";
+const SHALLOW_STAMP_VERSION: &str = "v5";
 
 pub(super) fn stamp_with_title(base: String, title: Option<&str>) -> String {
     match title {

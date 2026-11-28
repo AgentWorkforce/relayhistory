@@ -73,23 +73,34 @@ pub(super) fn locate<'a>(roots: &'a ProviderRoots, path: &Path) -> Result<(&'a P
     Ok((root.as_path(), native.to_owned()))
 }
 
+pub(super) fn relative_root(roots: &ProviderRoots, root: &Path) -> Result<String> {
+    Ok(root
+        .strip_prefix(&roots.home)
+        .unwrap_or(root)
+        .to_str()
+        .context("ANTIGRAVITY_INVALID_PATH: non-UTF8 root")?
+        .replace('\\', "/"))
+}
+
 pub(super) fn identity_for_native(
+    _roots: &ProviderRoots,
+    _root: &Path,
+    native: &str,
+) -> Result<String> {
+    Ok(native.to_owned())
+}
+
+/// Previous root-namespaced conversation ID (`root:<sha256>:<native>`) used
+/// through `antigravity_transcript_v4`, computed only to retire legacy local
+/// rows during upgrade to native conversation IDs.
+pub(super) fn legacy_root_identity(
     roots: &ProviderRoots,
     root: &Path,
     native: &str,
 ) -> Result<String> {
-    // A root namespace prevents App, CLI, IDE and explicitly supplied roots
-    // from collapsing distinct conversations that happen to reuse an ID.
     Ok(format!(
         "root:{:x}:{native}",
-        Sha256::digest(
-            root.strip_prefix(&roots.home)
-                .unwrap_or(root)
-                .to_str()
-                .context("ANTIGRAVITY_INVALID_PATH: non-UTF8 root")?
-                .replace('\\', "/")
-                .as_bytes()
-        )
+        Sha256::digest(relative_root(roots, root)?.as_bytes())
     ))
 }
 

@@ -3,6 +3,26 @@ use crate::ingest::{insert_session_event, upsert_session_rebuilt, EventRow, Sess
 use crate::providers::file_history::{self, Keys};
 use crate::{insert_history, insert_session_marker, HistoryEntry, NewSessionMarker};
 
+/// Retire a pre-v5 `root:<sha256>:<native>` local session row (and any
+/// relationship edges pointing at it) when the conversation is re-indexed
+/// under its native ID. No-op when no legacy row exists.
+pub(super) fn retire_legacy_root_session(conn: &Connection, legacy_sid: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE source=?1 AND session_id=?2)",
+        [ID, legacy_sid],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    file_history::retire_local_session(conn, ID, legacy_sid)?;
+    conn.execute(
+        "DELETE FROM session_relationships WHERE source=?1 AND (parent_session_id=?2 OR child_session_id=?2)",
+        [ID, legacy_sid],
+    )?;
+    Ok(())
+}
+
 pub(super) fn check_identity(conn: &Connection, sid: &str, path: &Path) -> Result<()> {
     use rusqlite::OptionalExtension;
     let old: Option<String> = conn
@@ -78,6 +98,11 @@ pub(super) fn write(conn: &Connection, payload: &Value) -> Result<usize> {
     if complete {
         file_history::retire(conn, ID, sid, &keys)?;
         file_history::retire_locator_sessions(conn, ID, path, Some(sid))?;
+        if let Some(legacy_sid) = payload["legacySid"].as_str() {
+            if legacy_sid != sid {
+                retire_legacy_root_session(conn, legacy_sid)?;
+            }
+        }
     }
     // Only the two projections of the same conversation may transfer a live
     // locator; ordinary duplicate identities still fail above.
