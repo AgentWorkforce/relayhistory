@@ -1713,7 +1713,7 @@ fn subagent_deregistered(conn: &Connection, source: &str, session_id: &str) -> R
 /// Stat-only, like the adapters' own inputs: each log is one stat.
 fn sweep_only_fingerprint_inputs(roots: &crate::ProviderRoots) -> Vec<Candidate> {
     let paths = sweep_phases::sweep_only_paths(roots);
-    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut candidates: Vec<Candidate> = sweep_phases::sweep_only_stamped(roots);
     // OpenCode's legacy layout is a *tree*, and the evidence a sweep reads
     // lives in the message and part files under it rather than in the session
     // file. Enumerating session paths alone would leave a replaced part

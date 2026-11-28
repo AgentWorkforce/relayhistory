@@ -13,7 +13,7 @@
 //!
 //! A session started from the terminal has no file and so no facts.
 
-use super::{files_stamp, Facts, Plan};
+use super::{files_stamp, read_if_present, Plan, Reading};
 use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
 use anyhow::Result;
 use serde_json::Value;
@@ -73,10 +73,21 @@ fn json_files_below(dir: &Path, depth: usize) -> Vec<PathBuf> {
     files
 }
 
-fn read(files: &[PathBuf]) -> Facts {
+/// Every file's facts. A file that has gone since it was listed has none; a
+/// file that is not JSON has none either, and will not until it is rewritten
+/// and its stamp moves. One that is there and cannot be read is counted
+/// unread, so the facts of the others land and this one is tried again.
+fn read(files: &[PathBuf]) -> Reading {
+    let mut unread = 0;
     let sessions: Vec<Value> = files
         .iter()
-        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|path| match read_if_present(path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                unread += 1;
+                None
+            }
+        })
         .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
         .collect();
     let text = |session: &Value, key: &str| non_empty_id(session.get(key).and_then(Value::as_str));
@@ -84,13 +95,14 @@ fn read(files: &[PathBuf]) -> Facts {
         .iter()
         .filter_map(|session| Some((text(session, "sessionId")?, text(session, "cliSessionId")?)))
         .collect();
-    sessions
+    let facts = sessions
         .iter()
         .filter_map(|session| {
             let cli_id = text(session, "cliSessionId")?;
             Some((cli_id, facts(session, &cli_ids)))
         })
-        .collect()
+        .collect();
+    Reading { facts, unread }
 }
 
 fn facts(session: &Value, cli_ids: &HashMap<String, String>) -> SessionLifecycle {

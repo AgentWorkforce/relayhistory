@@ -8,11 +8,13 @@
 //! ([`crate::ingest::codex_thread_names`]), these facts are applied in a pass of their
 //! own, after the source's phase has created its catalog rows.
 //!
-//! Each reader is gated on a stamp of what it reads plus the number of rows
-//! it could describe, kept in the sync state: an unmoved store with no new
-//! session is not opened. A reader that fails is noted and skipped -- these
-//! are facts about a session, never a reason to fail its sweep -- and its
-//! stamp is left unrecorded so the next sweep tries again.
+//! Each reader is gated on a stamp of what it reads plus the catalog rows it
+//! could describe, kept in the sync state: an unmoved store over the same
+//! sessions is not opened. A reader that fails, or that could not read part
+//! of its store, is noted and skipped -- these are facts about a session,
+//! never a reason to fail its sweep. Its stamp is left unrecorded and the
+//! sweep is told its coverage is incomplete, so the sweep's own fingerprint
+//! is not sealed over the miss and the next one tries again.
 //!
 //! Adapter-owned providers (`crate::providers`) already hold their session
 //! row when they write the catalog, and set lifecycle there instead.
@@ -21,6 +23,7 @@ use crate::session_lifecycle::{set_session_lifecycle, SessionLifecycle};
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -38,8 +41,32 @@ const STATE_KEY: &str = "session_lifecycle_v1";
 /// One session's facts, keyed by its catalog id.
 type Facts = Vec<(String, SessionLifecycle)>;
 
-/// Applies the lifecycle facts `source` keeps outside its transcripts, and
-/// returns whether the sync state moved and wants checkpointing.
+/// What a reader got out of its store.
+#[derive(Default)]
+struct Reading {
+    facts: Facts,
+    /// Parts of the store that exist but could not be read. Their facts are
+    /// missing from `facts`, not absent from the store.
+    unread: usize,
+}
+
+impl From<Facts> for Reading {
+    fn from(facts: Facts) -> Self {
+        Self { facts, unread: 0 }
+    }
+}
+
+/// What one source's lifecycle pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Pass {
+    /// The sync state moved and wants checkpointing.
+    pub(super) checkpoint: bool,
+    /// A store that exists was not read, in whole or in part: the sweep has
+    /// not seen everything its fingerprint counted.
+    pub(super) unread: bool,
+}
+
+/// Applies the lifecycle facts `source` keeps outside its transcripts.
 ///
 /// `full` is false for a path-scoped tick, which skips the readers that have
 /// to walk a directory to know whether anything moved.
@@ -49,7 +76,7 @@ pub(super) fn apply_for_source(
     roots: &crate::ProviderRoots,
     source: &str,
     full: bool,
-) -> bool {
+) -> Pass {
     let outcome = match source {
         "codex" => apply(conn, state, source, || codex::plan(roots)),
         "opencode" => apply(conn, state, source, || opencode::plan(roots)),
@@ -59,66 +86,126 @@ pub(super) fn apply_for_source(
         _ => Ok(None),
     };
     match outcome {
-        Ok(Some(changed)) if changed > 0 => {
-            sync_note!("  [{source}] lifecycle updated on {changed} sessions");
+        Ok(Some(applied)) => {
+            if applied.changed > 0 {
+                sync_note!(
+                    "  [{source}] lifecycle updated on {} sessions",
+                    applied.changed
+                );
+            }
+            if applied.unread > 0 {
+                sync_note!(
+                    "  [{source}] lifecycle incomplete: {} unreadable; will retry",
+                    applied.unread
+                );
+            }
+            Pass {
+                checkpoint: applied.unread == 0,
+                unread: applied.unread > 0,
+            }
         }
-        Ok(_) => {}
-        Err(ref error) => sync_note!("  [{source}] lifecycle unavailable: {error:#}"),
+        Ok(None) => Pass {
+            checkpoint: false,
+            unread: false,
+        },
+        Err(error) => {
+            sync_note!("  [{source}] lifecycle unavailable: {error:#}");
+            Pass {
+                checkpoint: false,
+                unread: true,
+            }
+        }
     }
-    matches!(outcome, Ok(Some(_)))
 }
 
 /// The files outside any transcript tree whose change means a lifecycle fact
-/// may have: Codex's and Cursor's state databases with their WALs, and the
-/// Claude desktop app's session files. OpenCode's stores and Grok's session
-/// directories are already inputs of the sweep's fingerprint.
+/// may have: Codex's state database with its WAL, and the Claude desktop
+/// app's session files. OpenCode's stores and Grok's session directories are
+/// already inputs of the sweep's fingerprint, and the Cursor editor's
+/// database is counted by [`store_stamps`] instead.
 pub(super) fn store_paths(roots: &crate::ProviderRoots) -> Vec<PathBuf> {
-    let with_wal = |db: PathBuf| {
-        let mut wal = db.clone().into_os_string();
-        wal.push("-wal");
-        [db, PathBuf::from(wal)]
-    };
-    let mut paths = Vec::new();
-    paths.extend(with_wal(codex::state_db(roots)));
-    paths.extend(with_wal(
-        crate::ingest::cursor_store::editor::state_db_path(&roots.home),
-    ));
+    let db = codex::state_db(roots);
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    let mut paths = vec![db, PathBuf::from(wal)];
     paths.extend(claude_desktop::session_files(&roots.home));
     paths
+}
+
+/// The stores whose place in the sweep's fingerprint is a stamp of the facts
+/// in them rather than of the file: `(locator, stamp)`.
+///
+/// The Cursor editor rewrites `state.vscdb` for everything it remembers --
+/// panel layout, recent files -- so the file's own stamp would move on every
+/// sync of a machine with the editor open and the sweep would never be
+/// skipped. Its archive flags are stamped instead, the way discovery stamps
+/// each composer from its own rows.
+pub(super) fn store_stamps(roots: &crate::ProviderRoots) -> Vec<(String, String)> {
+    let db = crate::ingest::cursor_store::editor::state_db_path(&roots.home);
+    cursor::facts_stamp(&db)
+        .map(|stamp| (format!("lifecycle:{}", db.display()), stamp))
+        .into_iter()
+        .collect()
 }
 
 /// What a reader will read, and how to read it.
 struct Plan {
     /// Changes whenever the facts could have. `None` when there is no store.
     stamp: Option<String>,
-    read: Box<dyn FnOnce() -> Result<Facts>>,
+    read: Box<dyn FnOnce() -> Result<Reading>>,
 }
 
 impl Plan {
     fn none() -> Self {
         Self {
             stamp: None,
-            read: Box::new(|| Ok(Vec::new())),
+            read: Box::new(|| Ok(Reading::default())),
         }
     }
 }
 
-/// `Some(sessions changed)` when the reader ran and its stamp was recorded;
-/// `None` when there was no store or nothing moved.
+/// A reader that ran.
+struct Applied {
+    /// Sessions whose stored facts changed.
+    changed: usize,
+    /// Parts of the store left unread. The stamp is recorded only at zero.
+    unread: usize,
+}
+
+/// The catalog rows a source's facts could land on: how many, and a digest
+/// of their ids. A count alone would call one session leaving as another
+/// arrives no change at all.
+fn catalog_stamp(conn: &Connection, source: &str) -> Result<String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT session_id FROM sessions WHERE source = ?1 ORDER BY session_id")?;
+    let mut rows = stmt.query([source])?;
+    let mut digest = Sha256::new();
+    let mut count = 0usize;
+    while let Some(row) = rows.next()? {
+        digest.update(row.get_ref(0)?.as_bytes()?);
+        digest.update([0]);
+        count += 1;
+    }
+    let digest = digest.finalize();
+    Ok(format!(
+        "{count}:{:x}",
+        u64::from_be_bytes(digest[..8].try_into()?)
+    ))
+}
+
+/// `Some` when the reader ran; `None` when there was no store or nothing
+/// moved.
 fn apply(
     conn: &Connection,
     state: &mut Map<String, Value>,
     source: &str,
     plan: impl FnOnce() -> Result<Plan>,
-) -> Result<Option<usize>> {
+) -> Result<Option<Applied>> {
     let plan = plan()?;
     let Some(store_stamp) = plan.stamp else {
         return Ok(None);
     };
-    let rows: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM sessions WHERE source = ?1")?
-        .query_row([source], |row| row.get(0))?;
-    let stamp = format!("{store_stamp}:{rows}");
+    let stamp = format!("{store_stamp}:{}", catalog_stamp(conn, source)?);
     let applied = state
         .get(STATE_KEY)
         .and_then(|stamps| stamps.get(source))
@@ -126,7 +213,7 @@ fn apply(
     if applied == Some(stamp.as_str()) {
         return Ok(None);
     }
-    let facts = (plan.read)()?;
+    let Reading { facts, unread } = (plan.read)()?;
     // One savepoint for the source: all of its facts land or none do, and
     // the writes are one commit rather than one per session.
     conn.execute_batch("SAVEPOINT session_lifecycle")?;
@@ -138,13 +225,16 @@ fn apply(
         }
     };
     conn.execute_batch("RELEASE session_lifecycle")?;
-    let stamps = state
-        .entry(STATE_KEY)
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Some(stamps) = stamps.as_object_mut() {
-        stamps.insert(source.to_string(), Value::String(stamp));
+    // What was read is kept either way; the stamp says "all of it was".
+    if unread == 0 {
+        let stamps = state
+            .entry(STATE_KEY)
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(stamps) = stamps.as_object_mut() {
+            stamps.insert(source.to_string(), Value::String(stamp));
+        }
     }
-    Ok(Some(changed))
+    Ok(Some(Applied { changed, unread }))
 }
 
 fn write_facts(conn: &Connection, source: &str, facts: &Facts) -> Result<usize> {
@@ -178,6 +268,16 @@ fn files_stamp(paths: &[PathBuf]) -> Option<String> {
         stamp.push_str(&format!("{index}:{}:{modified};", metadata.len()));
     }
     Some(stamp)
+}
+
+/// A file's bytes: `Ok(None)` when it is not there, which is an answer, and
+/// an error when it is there and cannot be read, which is not.
+fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A SQLite store's stamp: the database and its write-ahead log.

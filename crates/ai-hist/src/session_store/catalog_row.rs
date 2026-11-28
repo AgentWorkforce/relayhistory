@@ -1,12 +1,14 @@
 //! Conversion from the cached catalog row to the typed store facade.
 
-use super::{delegated_child_session, path_names_one_session, SessionRef};
+use super::{path_names_one_session, SessionRef};
 use super::{CatalogSession, DiscoveryState, Error, ShallowSession, Source};
 use crate::discover;
 use rusqlite::Connection;
 use std::path::PathBuf;
 
+mod delegated_child;
 mod registered_agent_name;
+use delegated_child::delegated_child_session;
 
 impl CatalogSession {
     /// This row as a [`SessionRef`].

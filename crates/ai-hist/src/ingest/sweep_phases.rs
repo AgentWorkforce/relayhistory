@@ -33,6 +33,22 @@ pub(super) fn sweep_only_paths(roots: &crate::ProviderRoots) -> Vec<PathBuf> {
     paths
 }
 
+/// The lifecycle stores the fingerprint counts by a stamp of their facts
+/// rather than of their file, as fingerprint inputs.
+pub(super) fn sweep_only_stamped(roots: &crate::ProviderRoots) -> Vec<Candidate> {
+    let input = |(locator, stamp)| Candidate {
+        source: "sweep",
+        locator,
+        session_id: None,
+        recency_hint_ms: None,
+        stamp,
+    };
+    lifecycle::store_stamps(roots)
+        .into_iter()
+        .map(input)
+        .collect()
+}
+
 /// The local sources a sweep reads. `None` is every one of them.
 ///
 /// `paths` narrows a source to the transcripts under those paths. `None`
@@ -182,8 +198,14 @@ impl SweepPhases<'_, '_> {
             self.run_source(source, scope)?;
             // After the phase, so the rows its facts describe exist.
             let full = scope.paths().is_none();
-            if lifecycle::apply_for_source(self.conn, self.state, self.roots, source, full) {
+            let pass = lifecycle::apply_for_source(self.conn, self.state, self.roots, source, full);
+            if pass.checkpoint {
                 self.checkpoints.save(self.state);
+            }
+            // Its stores are in the fingerprint; sealing it over a store that
+            // was not read would skip the sweep that retries the read.
+            if pass.unread {
+                self.coverage.note_unread();
             }
         }
         check_capture_cancelled()

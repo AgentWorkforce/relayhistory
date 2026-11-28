@@ -30,7 +30,8 @@ pub(crate) const SESSION_COLUMNS: &str = concat!(session_scalar_columns!(), ", \
 /// The shallow catalog upsert; see `upsert_shallow_session_in_transaction`.
 pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     let project_key_merge = crate::store::project_key_merge_sql();
-    let lifecycle_merge = crate::session_lifecycle::UPSERT_MERGE_SQL;
+    let lifecycle_insert = crate::session_lifecycle::insert_sql("?23");
+    let lifecycle_merge = crate::session_lifecycle::upsert_merge_sql("?23");
     format!(
         "INSERT INTO sessions \
          (session_id, source, cwd, git_branch, first_activity_ms, last_activity_ms, \
@@ -38,7 +39,7 @@ pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
           agent_version, repo_url, initial_commit, workspace_roots_json, source_stamp, \
           project_key, project_key_method, title, session_kind, agent_name, \
           lifecycle_json, discovery_state) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?18, ?19, CASE WHEN ?2 = 'grok-bot' THEN NULLIF(?20, '') ELSE ?20 END, ?21, ?22, ?23, 'shallow') \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?18, ?19, CASE WHEN ?2 = 'grok-bot' THEN NULLIF(?20, '') ELSE ?20 END, ?21, ?22, {lifecycle_insert}, 'shallow') \
          ON CONFLICT(session_id, source) DO UPDATE SET \
          {project_key_merge}, \
          cwd = COALESCE(excluded.cwd, sessions.cwd), \

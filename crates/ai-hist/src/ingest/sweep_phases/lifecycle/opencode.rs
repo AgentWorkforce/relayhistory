@@ -17,6 +17,7 @@ use super::{column_or_null, open_read_only, sqlite_stamp, table_columns, Facts, 
 use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
 use anyhow::Result;
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
@@ -27,17 +28,25 @@ pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
     }
     Ok(Plan {
         stamp: Some(stamps.join("|")),
-        read: Box::new(move || read_stores(&stores)),
+        read: Box::new(move || Ok(read_stores(&stores)?.into())),
     })
 }
 
+/// The facts of every store, each session's from the first store that holds
+/// it: the store its catalog row was indexed from
+/// ([`crate::ingest::opencode_sweep::sync_opencode_dbs`]), so a copy of the
+/// session in a later release channel's database says nothing about it.
 fn read_stores(stores: &[PathBuf]) -> Result<Facts> {
     let mut facts = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::new();
     for db in stores.iter().filter(|db| db.exists()) {
         let src = open_read_only(db)?;
         // V1 first, so a session in both tables ends on its OpenCode 2 row.
-        facts.extend(read_v1(&src)?);
-        facts.extend(read_v2(&src)?);
+        let mut store = read_v1(&src)?;
+        store.extend(read_v2(&src)?);
+        store.retain(|(session_id, _)| !claimed.contains(session_id));
+        claimed.extend(store.iter().map(|(session_id, _)| session_id.clone()));
+        facts.extend(store);
     }
     Ok(facts)
 }

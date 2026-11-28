@@ -42,6 +42,10 @@ impl Home {
 
     /// Runs the pass; whether the reader ran (and so recorded its stamp).
     fn apply(&mut self, source: &str) -> bool {
+        self.pass(source).checkpoint
+    }
+
+    fn pass(&mut self, source: &str) -> Pass {
         let roots = self.roots();
         apply_for_source(&self.conn, &mut self.state, &roots, source, true)
     }
@@ -302,9 +306,37 @@ fn claude_desktop_sessions_set_archive_effort_and_spawning_session() {
     // A path-scoped tick does not walk the app's directory.
     let roots = home.roots();
     let mut state = Map::new();
-    assert!(!apply_for_source(
-        &home.conn, &mut state, &roots, "claude", false
-    ));
+    let scoped = apply_for_source(&home.conn, &mut state, &roots, "claude", false);
+    assert_eq!((scoped.checkpoint, scoped.unread), (false, false));
+}
+
+#[test]
+fn an_unreadable_desktop_file_keeps_its_siblings_and_is_retried() {
+    let mut home = Home::new();
+    desktop_session(
+        &home,
+        "local_ok",
+        &json!({"sessionId": "local_ok", "cliSessionId": "cli-ok", "isArchived": true}),
+    );
+    // Listed like a session file, and not readable as one.
+    let blocked = claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account-1/org-1/local_blocked.json");
+    std::fs::create_dir_all(&blocked).unwrap();
+    // Not JSON: nothing to learn, and nothing a retry would change.
+    let dir = blocked.parent().unwrap();
+    std::fs::write(dir.join("local_torn.json"), b"{\"sessionId\": ").unwrap();
+    home.catalog("claude", "cli-ok");
+
+    let pass = home.pass("claude");
+    assert!(pass.unread, "the sweep must not seal over the unread file");
+    assert!(!pass.checkpoint, "and its stamp is not recorded");
+    assert_eq!(home.facts("claude", "cli-ok").archived, Some(true));
+    assert!(home.pass("claude").unread, "still unread, so read again");
+
+    std::fs::remove_dir(&blocked).unwrap();
+    let pass = home.pass("claude");
+    assert_eq!((pass.checkpoint, pass.unread), (true, false));
+    assert!(!home.apply("claude"), "read in full: not read again");
 }
 
 #[test]
@@ -337,10 +369,28 @@ fn grok_sidecars_set_compaction_count_and_effort() {
     assert_eq!(facts.compaction_count, Some(2));
     assert_eq!(facts.reasoning_effort.as_deref(), Some("high"));
     assert!(home.facts("grok", "grok-2").is_empty());
-    assert!(
-        !home.apply("grok"),
-        "unmoved catalog stamps are not re-read"
-    );
+    assert!(!home.apply("grok"), "unmoved sidecars are not re-read");
+
+    // The sidecars are stamped from the files, not from the catalog row:
+    // discovery restamps the row only after this pass has run.
+    std::fs::write(
+        dir.join("signals.json"),
+        json!({"turnCount": 12, "compactionCount": 13}).to_string(),
+    )
+    .unwrap();
+    assert!(home.apply("grok"), "a moved sidecar is read on this sweep");
+    assert_eq!(home.facts("grok", "grok-1").compaction_count, Some(13));
+
+    // A sidecar that is there and cannot be read is not "says nothing".
+    std::fs::create_dir_all(bare.join("summary.json")).unwrap();
+    let pass = home.pass("grok");
+    assert_eq!((pass.checkpoint, pass.unread), (false, true));
+    assert_eq!(home.facts("grok", "grok-1").compaction_count, Some(13));
+    assert!(home.pass("grok").unread, "still unread, so read again");
+    // Gone again, the sidecars are as the last complete read left them.
+    std::fs::remove_dir(bare.join("summary.json")).unwrap();
+    let pass = home.pass("grok");
+    assert_eq!((pass.checkpoint, pass.unread), (false, false));
 }
 
 #[test]
@@ -351,7 +401,119 @@ fn a_missing_or_unreadable_store_is_not_an_error_and_is_retried() {
     let db = home.path().join(".codex/state_5.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     std::fs::write(&db, b"this is not a database").unwrap();
-    assert!(!home.apply("codex"), "an unreadable store records no stamp");
+    let pass = home.pass("codex");
+    assert!(!pass.checkpoint, "an unreadable store records no stamp");
+    assert!(pass.unread, "and leaves the sweep's coverage incomplete");
     assert!(home.facts("codex", "thread-a").is_empty());
-    assert!(!home.apply("devin"), "a source with no reader does nothing");
+    let pass = home.pass("devin");
+    assert_eq!(
+        (pass.checkpoint, pass.unread),
+        (false, false),
+        "a source with no reader does nothing"
+    );
+}
+
+#[test]
+fn a_session_replacing_another_re_applies_an_unmoved_store() {
+    let mut home = Home::new();
+    harness_db(&home.path().join(".codex/state_5.sqlite"), CODEX_THREADS);
+    home.catalog("codex", "thread-lead");
+    assert!(home.apply("codex"));
+    // Same number of rows, different sessions.
+    home.conn
+        .execute("DELETE FROM sessions WHERE session_id = 'thread-lead'", [])
+        .unwrap();
+    home.catalog("codex", "thread-old");
+    assert!(home.apply("codex"));
+    assert_eq!(home.facts("codex", "thread-old").archived, Some(true));
+}
+
+#[test]
+fn unarchiving_in_the_harness_clears_the_archive_time() {
+    let mut home = Home::new();
+    let db = home.path().join(".codex/state_5.sqlite");
+    let threads = harness_db(&db, CODEX_THREADS);
+    home.catalog("codex", "thread-old");
+    assert!(home.apply("codex"));
+    assert_eq!(
+        home.facts("codex", "thread-old").archived_at_ms,
+        Some(1_700_000_000_000)
+    );
+    threads
+        .execute(
+            "UPDATE threads SET archived = 0, archived_at = NULL, reasoning_effort = 'high' \
+             WHERE id = 'thread-old'",
+            [],
+        )
+        .unwrap();
+    drop(threads);
+    touch(&db);
+    assert!(home.apply("codex"));
+    let facts = home.facts("codex", "thread-old");
+    assert_eq!((facts.archived, facts.archived_at_ms), (Some(false), None));
+    assert_eq!(facts.reasoning_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn an_opencode_session_in_two_stores_takes_its_facts_from_the_first() {
+    let mut home = Home::new();
+    let schema = "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT,
+        fork_session_id TEXT, share_url TEXT, time_archived INTEGER);";
+    let dir = home.path().join(".local/share/opencode");
+    harness_db(
+        &dir.join("opencode.db"),
+        &format!("{schema} INSERT INTO session_v2 (id) VALUES ('ses_both');"),
+    );
+    // A later release channel's copy, archived there and with another parent.
+    harness_db(
+        &dir.join("opencode-dev.db"),
+        &format!(
+            "{schema} INSERT INTO session_v2 (id, parent_id, time_archived) VALUES
+                ('ses_both', 'ses_elsewhere', 1700000001234), ('ses_dev', NULL, 1700000001234);"
+        ),
+    );
+    home.catalog("opencode", "ses_both");
+    home.catalog("opencode", "ses_dev");
+    assert!(home.apply("opencode"));
+    let both = home.facts("opencode", "ses_both");
+    assert_eq!((both.archived, both.archived_at_ms), (Some(false), None));
+    assert_eq!(both.parent_session_id, None);
+    assert_eq!(home.facts("opencode", "ses_dev").archived, Some(true));
+}
+
+#[test]
+fn the_cursor_fingerprint_stamp_moves_with_archive_flags_and_nothing_else() {
+    let home = Home::new();
+    let roots = home.roots();
+    assert!(store_stamps(&roots).is_empty(), "no editor, no input");
+    let path = crate::ingest::cursor_store::editor::state_db_path(home.path());
+    let db = harness_db(
+        &path,
+        "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, isArchived INTEGER);
+         CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);
+         INSERT INTO composerHeaders VALUES ('composer-a', 0), ('composer-b', 1);",
+    );
+    let before = store_stamps(&roots);
+    assert_eq!(before.len(), 1);
+    assert!(
+        !store_paths(&roots).contains(&path),
+        "the file is not stamped"
+    );
+
+    // The editor remembering something else is not a lifecycle change.
+    db.execute("INSERT INTO ItemTable VALUES ('workbench.panel', 'x')", [])
+        .unwrap();
+    touch(&path);
+    assert_eq!(store_stamps(&roots), before);
+
+    db.execute(
+        "UPDATE composerHeaders SET isArchived = 1 WHERE composerId = 'composer-a'",
+        [],
+    )
+    .unwrap();
+    let archived = store_stamps(&roots);
+    assert_ne!(archived, before);
+    db.execute("INSERT INTO composerHeaders VALUES ('composer-c', 0)", [])
+        .unwrap();
+    assert_ne!(store_stamps(&roots), archived);
 }

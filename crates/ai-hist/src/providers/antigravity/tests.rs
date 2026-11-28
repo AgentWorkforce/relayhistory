@@ -733,7 +733,9 @@ fn lifecycle_is_read_from_the_summary_db_and_its_search_index() {
         .unwrap();
     let mut updated = 0;
     for root in roots.for_provider(ID) {
-        updated += summary::reconcile_lifecycle(&conn, root, &context).unwrap();
+        updated += summary::reconcile_lifecycle(&conn, root, &context)
+            .unwrap()
+            .expect("the summary store was read");
     }
     assert_eq!(updated, 2);
     let facts = |sid: &str| {
@@ -753,4 +755,26 @@ fn lifecycle_is_read_from_the_summary_db_and_its_search_index() {
     assert_eq!(child.parent_session_id.as_deref(), Some(sids[0].as_str()));
     // Not in the search index and no parent: nothing is known.
     assert!(facts(&sids[2]).is_empty());
+}
+
+#[test]
+fn an_unreadable_summary_db_is_unread_lifecycle_not_an_empty_one() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let variant = home.path().join(".gemini/antigravity");
+    std::fs::create_dir_all(variant.join("brain")).unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::init_db(&conn).unwrap();
+    let context = AcquisitionContext::new(ID, &roots);
+    let read = |conn: &Connection| -> Vec<Option<usize>> {
+        roots
+            .for_provider(ID)
+            .iter()
+            .map(|root| summary::reconcile_lifecycle(conn, root, &context).unwrap())
+            .collect()
+    };
+    // No store: nothing to read, and nothing unread.
+    assert!(read(&conn).iter().all(|read| *read == Some(0)));
+    std::fs::write(variant.join("conversation_summaries.db"), b"not a database").unwrap();
+    assert!(read(&conn).contains(&None));
 }

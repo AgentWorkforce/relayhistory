@@ -225,3 +225,94 @@ fn a_database_from_before_lifecycle_migrates_and_reads_as_unknown() {
         .unwrap();
     assert!(columns.iter().any(|column| column == "lifecycle_json"));
 }
+
+/// A consumer holding a catalog row serialized before `lifecycle` existed
+/// reads it back as "nothing known" rather than failing on the missing key.
+#[test]
+fn a_catalog_row_serialized_before_lifecycle_still_deserializes() {
+    let home = tempfile::tempdir().unwrap();
+    codex_rollout(home.path());
+    let store = store(home.path());
+    store.sync(Default::default()).unwrap();
+    let session = store
+        .session(
+            &SessionRef::id(Source::Codex, CODEX_ID),
+            SessionQuery::default(),
+        )
+        .unwrap()
+        .expect("catalogued")
+        .session;
+    let mut older = serde_json::to_value(&session).unwrap();
+    assert!(older.as_object_mut().unwrap().remove("lifecycle").is_some());
+    let read: ai_hist::CatalogSession = serde_json::from_value(older).unwrap();
+    assert!(read.lifecycle.is_empty());
+    assert_eq!(read, session);
+}
+
+fn sync_until_settled(store: &SessionStore) {
+    // A sweep that wrote while it ran earns one more pass before the
+    // fingerprint holds.
+    for _ in 0..4 {
+        if !store.sync(Default::default()).unwrap().swept {
+            return;
+        }
+    }
+    panic!("the sweep never settled");
+}
+
+/// A lifecycle store the sweep counted but could not read keeps the sweep's
+/// fingerprint unsealed, so the read is retried instead of skipped for good.
+#[test]
+fn a_lifecycle_store_that_could_not_be_read_keeps_the_sweep_retrying() {
+    let home = tempfile::tempdir().unwrap();
+    codex_rollout(home.path());
+    let state = home.path().join(".codex/state_5.sqlite");
+    fs::write(&state, b"this is not a database").unwrap();
+    let store = store(home.path());
+    for attempt in 0..3 {
+        let report = store.sync(Default::default()).unwrap();
+        assert!(report.swept, "attempt {attempt} skipped the unread store");
+    }
+    assert!(lifecycle(&store, Source::Codex, CODEX_ID).is_empty());
+
+    // Readable again: its facts land, and only then does the sweep rest.
+    fs::remove_file(&state).unwrap();
+    drop(codex_state(home.path()));
+    store.sync(Default::default()).unwrap();
+    assert_eq!(
+        lifecycle(&store, Source::Codex, CODEX_ID).pinned,
+        Some(true)
+    );
+    sync_until_settled(&store);
+}
+
+/// Unarchiving in the harness takes the archive time with it.
+#[test]
+fn unarchiving_a_thread_clears_when_it_was_archived() {
+    let home = tempfile::tempdir().unwrap();
+    codex_rollout(home.path());
+    let state = codex_state(home.path());
+    state
+        .execute(
+            "UPDATE threads SET archived = 1, archived_at = 1800000000",
+            [],
+        )
+        .unwrap();
+    let store = store(home.path());
+    store.sync(Default::default()).unwrap();
+    assert_eq!(
+        lifecycle(&store, Source::Codex, CODEX_ID).archived_at_ms,
+        Some(1_800_000_000_000)
+    );
+    state
+        .execute(
+            "UPDATE threads SET archived = 0, archived_at = NULL, source = source || ''",
+            [],
+        )
+        .unwrap();
+    drop(state);
+    store.sync(Default::default()).unwrap();
+    let facts = lifecycle(&store, Source::Codex, CODEX_ID);
+    assert_eq!((facts.archived, facts.archived_at_ms), (Some(false), None));
+    assert_eq!(facts.pinned, Some(true), "the other facts stay");
+}

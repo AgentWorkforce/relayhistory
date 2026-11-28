@@ -3149,5 +3149,23 @@ sweep runs at all -- so archiving a thread is picked up by the next `sync` even
 when no transcript changed. The stores are not watch roots: a live watch
 applies the change on its next full sweep rather than on the write.
 
+The Cursor editor rewrites `state.vscdb` for everything it remembers, so the
+fingerprint counts a digest of its `composerHeaders` archive flags rather than
+the file: only a composer archived, unarchived, added or removed runs a sweep.
+
+A store that is there and cannot be read -- a locked database, a session file
+or sidecar the process may not open -- is not "says nothing". What could be
+read is applied, the sweep is not counted as complete, and the next `sync`
+reads the store again. A file that is missing, or is not JSON, has no facts.
+
+Unarchiving clears `archived_at_ms`: a session whose store says it is not
+archived carries `archived: false` and no archive time. An OpenCode session
+held in more than one `opencode*.db` takes its facts from the first store that
+holds it, the one its catalog row is indexed from.
+
+Droid, OMP and Grok Bot skip a session whose source has not changed; their
+parser generations moved with this contract, so sessions catalogued before it
+are read once more and gain their facts on the next `sync`.
+
 The session change feed carries the column as stored, `lifecycle_json`: the
 same object as text, or null.

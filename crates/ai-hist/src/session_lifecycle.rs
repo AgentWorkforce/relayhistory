@@ -71,11 +71,22 @@ impl SessionLifecycle {
     }
 
     /// The merge patch for these facts, or `None` when there are none.
+    ///
+    /// A session known to be not archived carries `"archived_at_ms": null`,
+    /// which a merge patch reads as "remove": the timestamp stored while it
+    /// was archived goes with the flag. Unknown archive state names neither
+    /// key, so it clears nothing.
     pub(crate) fn to_column(&self) -> Option<String> {
         if self.is_empty() {
             return None;
         }
-        serde_json::to_string(self).ok()
+        let mut patch = serde_json::to_value(self).ok()?;
+        if self.archived == Some(false) && self.archived_at_ms.is_none() {
+            patch
+                .as_object_mut()?
+                .insert("archived_at_ms".into(), serde_json::Value::Null);
+        }
+        serde_json::to_string(&patch).ok()
     }
 
     /// `archived` with its timestamp, from a store whose "archived at" column
@@ -126,13 +137,27 @@ pub(crate) fn set_session_lifecycle(
 /// rather than allowed to fail every later write.
 const STORED: &str = "CASE WHEN json_valid(lifecycle_json) THEN lifecycle_json ELSE '{}' END";
 
-/// The `ON CONFLICT` assignment the shallow catalog upsert uses: incoming
-/// facts are merged over the stored ones, and a row that brings none leaves
-/// them alone.
-pub(crate) const UPSERT_MERGE_SQL: &str = "lifecycle_json = CASE \
-     WHEN excluded.lifecycle_json IS NULL THEN sessions.lifecycle_json \
-     ELSE json_patch(CASE WHEN json_valid(sessions.lifecycle_json) \
-         THEN sessions.lifecycle_json ELSE '{}' END, excluded.lifecycle_json) END";
+/// The value the shallow catalog upsert inserts for a new row, given the
+/// placeholder its patch is bound to: the patch applied to nothing, so a
+/// "remove" it carries is not stored as a null member.
+pub(crate) fn insert_sql(patch: &str) -> String {
+    format!("json_patch('{{}}', {patch})")
+}
+
+/// The `ON CONFLICT` assignment the shallow catalog upsert uses, given the
+/// placeholder its patch is bound to: incoming facts are merged over the
+/// stored ones, and a row that brings none leaves them alone.
+///
+/// It merges the bound patch rather than `excluded.lifecycle_json`, which is
+/// [`insert_sql`]'s result and has already dropped the removals.
+pub(crate) fn upsert_merge_sql(patch: &str) -> String {
+    format!(
+        "lifecycle_json = CASE \
+         WHEN {patch} IS NULL THEN sessions.lifecycle_json \
+         ELSE json_patch(CASE WHEN json_valid(sessions.lifecycle_json) \
+             THEN sessions.lifecycle_json ELSE '{{}}' END, {patch}) END"
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -166,7 +191,16 @@ mod tests {
             archived: Some(false),
             ..Default::default()
         };
-        assert_eq!(facts.to_column().as_deref(), Some(r#"{"archived":false}"#));
+        assert_eq!(
+            facts.to_column().as_deref(),
+            Some(r#"{"archived":false,"archived_at_ms":null}"#)
+        );
+        // Unknown archive state names neither key.
+        let pinned = SessionLifecycle {
+            pinned: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(pinned.to_column().as_deref(), Some(r#"{"pinned":true}"#));
         assert_eq!(SessionLifecycle::default().to_column(), None);
         assert!(SessionLifecycle::from_column(None).is_empty());
         assert!(SessionLifecycle::from_column(Some("not json".into())).is_empty());
@@ -202,6 +236,14 @@ mod tests {
         };
         assert!(set_session_lifecycle(&conn, "codex", "s1", &unarchived).unwrap());
         assert_eq!(stored(&conn).archived, Some(false));
+        // ...and takes the time it was archived with it, leaving the rest.
+        assert_eq!(stored(&conn).archived_at_ms, None);
+        assert_eq!(stored(&conn).reasoning_effort.as_deref(), Some("high"));
+        let raw: String = conn
+            .query_row("SELECT lifecycle_json FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert!(!raw.contains("archived_at_ms"), "{raw}");
+        assert!(!set_session_lifecycle(&conn, "codex", "s1", &unarchived).unwrap());
     }
 
     #[test]

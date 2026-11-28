@@ -26,7 +26,7 @@ pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
     let db = state_db(roots);
     Ok(Plan {
         stamp: sqlite_stamp(&db),
-        read: Box::new(move || read(&open_read_only(&db)?)),
+        read: Box::new(move || Ok(read(&open_read_only(&db)?)?.into())),
     })
 }
 

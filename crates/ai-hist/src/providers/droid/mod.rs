@@ -30,7 +30,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
     message_ids: MessageIdOrigin::Provider,
     usage: None,
 };
-const GENERATION: &str = "droid_v2_3";
+const GENERATION: &str = "droid_v2_4";
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
     acquire,

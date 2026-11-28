@@ -172,15 +172,26 @@ fn has_summaries_table(conn: &Connection) -> Result<bool> {
 ///
 /// `killed` and `status` describe a run in progress, not the thread, and are
 /// not read.
+///
+/// Returns the sessions updated, or `None` when the store is there and could
+/// not be read: its facts are unread, not absent, and the sweep must not
+/// count the store as seen.
 pub(super) fn reconcile_lifecycle(
     conn: &Connection,
     brain_root: &Path,
     context: &AcquisitionContext<'_>,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     let Some(db) = validated_summary_db(brain_root, context) else {
-        return Ok(0);
+        return Ok(Some(0));
     };
-    let facts = crate::providers::sqlite_snapshot(context, &db, read_lifecycle).unwrap_or_default();
+    let facts = match crate::providers::sqlite_snapshot(context, &db, read_lifecycle) {
+        Ok(facts) => facts,
+        Err(error) => {
+            crate::ingest::check_capture_cancelled()?;
+            eprintln!("Antigravity {} lifecycle: {error:#}", db.display());
+            return Ok(None);
+        }
+    };
     let mut updated = 0;
     let catalog_id = |native: &str| roots::identity_for_native(context.roots, brain_root, native);
     for (native_id, mut facts) in facts {
@@ -199,7 +210,7 @@ pub(super) fn reconcile_lifecycle(
             updated += 1;
         }
     }
-    Ok(updated)
+    Ok(Some(updated))
 }
 
 type LifecycleFacts = HashMap<String, crate::SessionLifecycle>;
