@@ -8,7 +8,8 @@ macro_rules! session_scalar_columns {
         "source, session_id, cwd, git_branch, first_activity_ms, \
      last_activity_ms, first_prompt, last_assistant_text, models_json, originator, \
      agent_version, repo_url, initial_commit, workspace_roots_json, raw_path, source_stamp, \
-     discovery_state, project_key, project_key_method, title, session_kind, agent_name"
+     discovery_state, project_key, project_key_method, title, session_kind, agent_name, \
+     lifecycle_json"
     };
 }
 
@@ -29,14 +30,15 @@ pub(crate) const SESSION_COLUMNS: &str = concat!(session_scalar_columns!(), ", \
 /// The shallow catalog upsert; see `upsert_shallow_session_in_transaction`.
 pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     let project_key_merge = crate::store::project_key_merge_sql();
+    let lifecycle_merge = crate::session_lifecycle::UPSERT_MERGE_SQL;
     format!(
         "INSERT INTO sessions \
          (session_id, source, cwd, git_branch, first_activity_ms, last_activity_ms, \
           last_assistant_text, raw_path, parser_version, first_prompt, models_json, originator, \
           agent_version, repo_url, initial_commit, workspace_roots_json, source_stamp, \
           project_key, project_key_method, title, session_kind, agent_name, \
-          discovery_state) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?18, ?19, CASE WHEN ?2 = 'grok-bot' THEN NULLIF(?20, '') ELSE ?20 END, ?21, ?22, 'shallow') \
+          lifecycle_json, discovery_state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?18, ?19, CASE WHEN ?2 = 'grok-bot' THEN NULLIF(?20, '') ELSE ?20 END, ?21, ?22, ?23, 'shallow') \
          ON CONFLICT(session_id, source) DO UPDATE SET \
          {project_key_merge}, \
          cwd = COALESCE(excluded.cwd, sessions.cwd), \
@@ -71,6 +73,7 @@ pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
              WHEN excluded.source = 'grok' THEN excluded.session_kind \
              ELSE COALESCE(excluded.session_kind, sessions.session_kind) END, \
          agent_name = CASE WHEN COALESCE(sessions.discovery_state, 'full') = 'full' THEN COALESCE(sessions.agent_name, excluded.agent_name) ELSE COALESCE(excluded.agent_name, sessions.agent_name) END, \
+         {lifecycle_merge}, \
          models_json = COALESCE(excluded.models_json, sessions.models_json), \
          originator = COALESCE(excluded.originator, sessions.originator), \
          agent_version = COALESCE(excluded.agent_version, sessions.agent_version), \

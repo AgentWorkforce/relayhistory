@@ -256,9 +256,14 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         for root in ctx.roots.for_provider(ID) {
             if summary::scope_mentions(scope, root) {
                 summary::reconcile_titles(&tx, root, &context)?;
+                summary::reconcile_lifecycle(&tx, root, &context)?;
             }
         }
         tx.commit()?;
+    } else {
+        for root in ctx.roots.for_provider(ID) {
+            summary::reconcile_lifecycle(ctx.conn, root, &context)?;
+        }
     }
     // Successful partial captures keep the source fingerprint incomplete, but
     // their live locators do not make unrelated missing conversations uncertain.

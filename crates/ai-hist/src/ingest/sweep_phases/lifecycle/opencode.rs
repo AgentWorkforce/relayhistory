@@ -1,0 +1,97 @@
+//! OpenCode's session tables, in every `opencode*.db` store.
+//!
+//! OpenCode 2 (`session_v2`):
+//! * `time_archived` (Unix ms, null while not archived).
+//! * `parent_id`: the session that spawned this child session.
+//! * `fork_session_id`: the session this one was forked from.
+//! * `share_url`: set while the session is published under a share link.
+//!
+//! OpenCode 1 (`session`) is read for `parent_id` only, the one of these its
+//! table is known to carry; a session OpenCode 2 has copied into `session_v2`
+//! is read from there.
+//!
+//! `time_compacting` and `time_suspended` are timestamps of a state the
+//! session is in right now, not durable facts, and are not read.
+
+use super::{column_or_null, open_read_only, sqlite_stamp, table_columns, Facts, Plan};
+use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
+use anyhow::Result;
+use rusqlite::Connection;
+use std::path::PathBuf;
+
+pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
+    let stores = crate::paths::opencode_db_files(&roots.opencode_db, roots.opencode_db_pinned);
+    let stamps: Vec<String> = stores.iter().filter_map(|db| sqlite_stamp(db)).collect();
+    if stamps.is_empty() {
+        return Ok(Plan::none());
+    }
+    Ok(Plan {
+        stamp: Some(stamps.join("|")),
+        read: Box::new(move || read_stores(&stores)),
+    })
+}
+
+fn read_stores(stores: &[PathBuf]) -> Result<Facts> {
+    let mut facts = Vec::new();
+    for db in stores.iter().filter(|db| db.exists()) {
+        let src = open_read_only(db)?;
+        // V1 first, so a session in both tables ends on its OpenCode 2 row.
+        facts.extend(read_v1(&src)?);
+        facts.extend(read_v2(&src)?);
+    }
+    Ok(facts)
+}
+
+fn read_v1(src: &Connection) -> Result<Facts> {
+    let columns = table_columns(src, "session")?;
+    if !columns.contains("id") || !columns.contains("parent_id") {
+        return Ok(Vec::new());
+    }
+    let mut stmt =
+        src.prepare("SELECT id, parent_id FROM session WHERE id IS NOT NULL AND id <> ''")?;
+    let rows = stmt.query_map([], |row| {
+        let facts = SessionLifecycle {
+            parent_session_id: non_empty_id(row.get::<_, Option<String>>(1)?.as_deref()),
+            ..Default::default()
+        };
+        Ok((row.get::<_, String>(0)?, facts))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_v2(src: &Connection) -> Result<Facts> {
+    let columns = table_columns(src, "session_v2")?;
+    if !columns.contains("id") {
+        return Ok(Vec::new());
+    }
+    let select = |column| column_or_null(&columns, column);
+    let sql = format!(
+        "SELECT id, {}, {}, {}, {} FROM session_v2 WHERE id IS NOT NULL AND id <> ''",
+        select("parent_id"),
+        select("fork_session_id"),
+        select("share_url"),
+        select("time_archived"),
+    );
+    let has = |column: &str| columns.contains(column);
+    let (knows_share, knows_archive) = (has("share_url"), has("time_archived"));
+    let mut stmt = src.prepare(&sql)?;
+    let rows = stmt.query_map([], |row| {
+        let id = |index| -> rusqlite::Result<Option<String>> {
+            Ok(non_empty_id(
+                row.get::<_, Option<String>>(index)?.as_deref(),
+            ))
+        };
+        let mut facts = SessionLifecycle {
+            parent_session_id: id(1)?,
+            forked_from_session_id: id(2)?,
+            // Null is "not shared" only on a store that has the column.
+            shared: knows_share.then_some(id(3)?.is_some()),
+            ..Default::default()
+        };
+        if knows_archive {
+            facts = facts.with_archived_at(row.get::<_, Option<i64>>(4)?.filter(|at| *at > 0));
+        }
+        Ok((row.get::<_, String>(0)?, facts))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}

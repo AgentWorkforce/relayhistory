@@ -164,6 +164,28 @@ export interface CatalogCursor {
 }
 
 /**
+ * Durable lifecycle state a harness keeps about a thread, apart from its
+ * transcript. Every field is `null` when unknown: the harness's store was not
+ * read or does not record the fact. `null` never means `false`.
+ */
+export interface SessionLifecycle {
+  archived: boolean | null;
+  /** Unix milliseconds. */
+  archivedAtMs: number | null;
+  pinned: boolean | null;
+  hidden: boolean | null;
+  /** The session that spawned this one, as a catalog `sessionId` of the same source. */
+  parentSessionId: string | null;
+  /** The session this one was forked from, as a catalog `sessionId` of the same source. */
+  forkedFromSessionId: string | null;
+  shared: boolean | null;
+  /** The harness records the title as set by the person rather than generated. */
+  renamed: boolean | null;
+  compactionCount: number | null;
+  /** The harness's own spelling, e.g. `high`. */
+  reasoningEffort: string | null;
+}
+/**
  * How a `projectKey` was resolved.
  *
  * - `remote` — canonicalized `origin` remote; comparable across machines.
@@ -188,6 +210,8 @@ export interface CatalogSession {
   sessionKind: string | null;
   /** The name other sessions address this one by (Claude's `agent-name`). */
   agentName: string | null;
+  /** Durable lifecycle state the harness keeps about the thread. */
+  lifecycle: SessionLifecycle;
   models: string[];
   originator: string | null;
   agentVersion: string | null;

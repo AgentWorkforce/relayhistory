@@ -699,3 +699,58 @@ fn spawned_subagents_are_delegated_children_of_their_parent() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[test]
+fn lifecycle_is_read_from_the_summary_db_and_its_search_index() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let variant = home.path().join(".gemini/antigravity");
+    let conn = Connection::open_in_memory().unwrap();
+    crate::init_db(&conn).unwrap();
+    let context = AcquisitionContext::new(ID, &roots);
+    let mut sids = Vec::new();
+    for native in ["conv-lead", "conv-child", "conv-unindexed"] {
+        let logs = variant.join(format!("brain/{native}/.system_generated/logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        let step = serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-20T06:37:44-08:00","content":"<USER_REQUEST>\nTidy up\n</USER_REQUEST>"});
+        std::fs::write(&transcript, format!("{step}\n")).unwrap();
+        let captured = storage::capture(&transcript, &context).unwrap();
+        normalize::write(&conn, &captured.payload).unwrap();
+        sids.push(captured.payload["sid"].as_str().unwrap().to_string());
+    }
+    Connection::open(variant.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '', killed NUMERIC NOT NULL DEFAULT false);
+             INSERT INTO conversation_summaries (conversation_id, parent_conversation_id) VALUES
+                ('conv-lead', ''), ('conv-child', 'conv-lead'), ('conv-unindexed', '');
+             CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, archived UNINDEXED, title);
+             INSERT INTO conversations_fts (conversation_id, chunk_index, archived, title) VALUES
+                ('conv-lead', 0, 0, 'lead'), ('conv-lead', 1, 0, 'lead'), ('conv-child', 0, 1, 'child');",
+        )
+        .unwrap();
+    let mut updated = 0;
+    for root in roots.for_provider(ID) {
+        updated += summary::reconcile_lifecycle(&conn, root, &context).unwrap();
+    }
+    assert_eq!(updated, 2);
+    let facts = |sid: &str| {
+        crate::SessionLifecycle::from_column(
+            conn.query_row(
+                "SELECT lifecycle_json FROM sessions WHERE source='antigravity' AND session_id=?1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    };
+    let lead = facts(&sids[0]);
+    assert_eq!((lead.archived, lead.parent_session_id), (Some(false), None));
+    let child = facts(&sids[1]);
+    assert_eq!(child.archived, Some(true));
+    assert_eq!(child.parent_session_id.as_deref(), Some(sids[0].as_str()));
+    // Not in the search index and no parent: nothing is known.
+    assert!(facts(&sids[2]).is_empty());
+}

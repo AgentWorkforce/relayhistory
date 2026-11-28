@@ -91,7 +91,8 @@ use opencode_page::{
 /// 4 adds `project_key` / `project_key_method` to every catalog row and the
 /// `project_key` filter to the listing.
 /// 5 adds `title`, the name the harness gave the session.
-pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 7;
+/// 8 adds `lifecycle`, the durable thread state the harness keeps.
+pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 8;
 
 /// Version of the shallow scanners themselves.
 ///
@@ -274,6 +275,10 @@ pub struct ShallowSession {
     /// which prefers a custom or AI title, so a session stays findable by the
     /// name agents use for it.
     pub agent_name: Option<String>,
+    /// Durable lifecycle state the harness keeps about the thread: archived,
+    /// pinned, parent, fork origin and the like. Observed. Every field is
+    /// optional and absent means unknown; see [`crate::SessionLifecycle`].
+    pub lifecycle: crate::SessionLifecycle,
     /// Model ids observed in the bounded read. Observed, best effort: never a
     /// reason to widen a read, so an empty list means "not seen cheaply", not
     /// "no model".
@@ -3775,15 +3780,13 @@ fn upsert_shallow_session_in_transaction(
             session.source_stamp,
             // Remote provenance belongs on its presence; a local transcript
             // remains the canonical raw path used by local readers and sync.
-            match location {
-                SessionLocation::Local => "local",
-                SessionLocation::Remote => "remote",
-            },
+            location.as_str(),
             project_key,
             project_key_method,
             session.title,
             session.session_kind,
             session.agent_name,
+            session.lifecycle.to_column(),
         ],
         row_to_session,
     )?;

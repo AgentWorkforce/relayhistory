@@ -1855,6 +1855,9 @@ pub struct CatalogSession {
     /// `agent-name` (an Agent Relay worker's name), kept apart from `title`.
     /// `None` when the query asked for no text.
     pub agent_name: Option<String>,
+    /// Durable lifecycle state the harness keeps about the thread. Every
+    /// field is optional; absent means unknown, never `false`.
+    pub lifecycle: crate::SessionLifecycle,
     /// Model ids seen in the bounded read; best effort.
     pub models: Vec<String>,
     /// Client that originated the session. Codex.
@@ -1880,13 +1883,6 @@ pub struct CatalogSession {
     pub discovery_state: DiscoveryState,
     /// Where this session has been observed: `local`, `remote`, or both.
     pub locations: Vec<String>,
-}
-
-impl CatalogSession {
-    /// This row as a [`SessionRef`].
-    pub fn session_ref(&self) -> SessionRef {
-        SessionRef::id(self.source, self.session_id.clone())
-    }
 }
 
 /// The iterator [`SessionStore::sessions`] returns. Holds one read snapshot

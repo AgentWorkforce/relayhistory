@@ -101,7 +101,8 @@ use serde::Serialize;
 /// It also adds the `session`, `retention` and `compact` sessionStoreCall
 /// operations, `eventUid` on history rows, and raw kind, provider message ID,
 /// request span ID and source order on session events.
-pub const NATIVE_CONTRACT_VERSION: u32 = 30;
+/// 31 adds `lifecycle` (archived, pinned, parent and the like) to catalog rows.
+pub const NATIVE_CONTRACT_VERSION: u32 = 31;
 const DEFAULT_LIMIT: i64 = 50;
 const DEFAULT_EVENT_LIMIT: i64 = 200;
 

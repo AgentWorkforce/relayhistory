@@ -149,6 +149,13 @@ fn write_session(conn: &Connection, s: &Session, path: &Path) -> Result<usize> {
         .map(|t| t.chars().take(512).collect::<String>());
     conn.execute("UPDATE sessions SET title=?3,models_json=?4,first_prompt=?5,cwd=?6,git_branch=NULL WHERE source=?1 AND session_id=?2 AND (title IS NOT ?3 OR models_json IS NOT ?4 OR first_prompt IS NOT ?5 OR cwd IS NOT ?6 OR git_branch IS NOT NULL)",
         rusqlite::params![ID,s.id,s.title,models,first_prompt,s.cwd])?;
+    // `sessions.parent_session_id` names the spawning session by its native id.
+    let parent = s.parent.as_deref().filter(|parent| !parent.is_empty());
+    let lifecycle = crate::SessionLifecycle {
+        parent_session_id: parent.map(|parent| storage::identity(&s.namespace, parent)),
+        ..Default::default()
+    };
+    crate::session_lifecycle::set_session_lifecycle(conn, ID, &s.id, &lifecycle)?;
     let results = serde_json::to_string(&keys.results)?;
     conn.execute("UPDATE tool_calls SET is_error=NULL WHERE source=?1 AND session_id=?2 AND location='local' AND is_error IS NOT NULL AND tool_use_id NOT IN (SELECT value FROM json_each(?3))",rusqlite::params![ID,s.id,results])?;
     for (table, column, keep) in [

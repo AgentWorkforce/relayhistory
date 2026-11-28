@@ -1,8 +1,8 @@
 /** Typed full-session evidence from the Rust SessionStore facade. */
 import type { Source, EvidenceKind } from './sdk-common.js';
-import type { ControlKind, NormalizedUsage, SessionRequest, SessionUsage, SessionUserTurn } from './contracts.js';
+import type { ControlKind, NormalizedUsage, SessionLifecycle, SessionRequest, SessionUsage, SessionUserTurn } from './contracts.js';
 import { sessionStoreCall, SESSION_STORE_OPS } from './native.js';
-import { evidenceIdentity, sourceOrder } from './normalization.js';
+import { evidenceIdentity, sessionLifecycle, sourceOrder } from './normalization.js';
 
 export interface EvidenceSession {
   source: Source;
@@ -16,6 +16,7 @@ export interface EvidenceSession {
   title: string | null;
   sessionKind: string | null;
   agentName: string | null;
+  lifecycle: SessionLifecycle;
   models: Array<string>;
   originator: string | null;
   agentVersion: string | null;
@@ -199,7 +200,8 @@ function record(value: unknown): Record<string, unknown> {
 
 function normalizeEvidence(value: Record<string, unknown>): SessionEvidence {
   const result = record(value);
-  result.session = record(value.session);
+  const session = record(value.session);
+  result.session = { ...session, lifecycle: sessionLifecycle(session.lifecycle) };
   for (const field of ['prompts', 'tool_calls', 'tool_results', 'file_edits', 'markers', 'relationships', 'diagnostics']) {
     result[field.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())] =
       (value[field] as unknown[]).map(record);

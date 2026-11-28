@@ -160,3 +160,76 @@ fn has_summaries_table(conn: &Connection) -> Result<bool> {
         |row| row.get(0),
     )?)
 }
+
+/// Apply the lifecycle facts `conversation_summaries.db` holds to the
+/// already-cataloged sessions under `brain_root`.
+///
+/// * `conversation_summaries.parent_conversation_id`: the conversation that
+///   spawned this one; the empty string is "none".
+/// * `conversations_fts.archived` (0/1): the archived flag as the app's own
+///   search index carries it, one copy per indexed chunk. A conversation
+///   whose chunks disagree, or that is not indexed, stays unknown.
+///
+/// `killed` and `status` describe a run in progress, not the thread, and are
+/// not read.
+pub(super) fn reconcile_lifecycle(
+    conn: &Connection,
+    brain_root: &Path,
+    context: &AcquisitionContext<'_>,
+) -> Result<usize> {
+    let Some(db) = validated_summary_db(brain_root, context) else {
+        return Ok(0);
+    };
+    let facts = crate::providers::sqlite_snapshot(context, &db, read_lifecycle).unwrap_or_default();
+    let mut updated = 0;
+    let catalog_id = |native: &str| roots::identity_for_native(context.roots, brain_root, native);
+    for (native_id, mut facts) in facts {
+        crate::ingest::check_capture_cancelled()?;
+        if native_id.is_empty() || Path::new(&native_id).components().count() != 1 {
+            continue;
+        }
+        let Ok(sid) = catalog_id(&native_id) else {
+            continue;
+        };
+        // The parent is named by its native id; the catalog knows it by this.
+        facts.parent_session_id = facts
+            .parent_session_id
+            .and_then(|parent| catalog_id(&parent).ok());
+        if crate::session_lifecycle::set_session_lifecycle(conn, ID, &sid, &facts)? {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+type LifecycleFacts = HashMap<String, crate::SessionLifecycle>;
+
+fn read_lifecycle(conn: &Connection) -> Result<LifecycleFacts> {
+    let mut out = LifecycleFacts::new();
+    // A store without the column or the index fails to prepare: unknown.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, parent_conversation_id FROM conversation_summaries \
+         WHERE parent_conversation_id != ''",
+    ) {
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, parent): (String, String) = row?;
+            out.entry(id).or_default().parent_session_id = Some(parent);
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, MIN(archived), MAX(archived) FROM conversations_fts \
+         GROUP BY conversation_id",
+    ) {
+        let rows = stmt.query_map([], |row| {
+            let flags: (Option<i64>, Option<i64>) = (row.get(1)?, row.get(2)?);
+            Ok((row.get::<_, String>(0)?, flags))
+        })?;
+        for (id, (low, high)) in rows.flatten() {
+            if low == high {
+                out.entry(id).or_default().archived = low.map(|flag| flag != 0);
+            }
+        }
+    }
+    Ok(out)
+}

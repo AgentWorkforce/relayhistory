@@ -9,6 +9,11 @@ use std::path::PathBuf;
 mod registered_agent_name;
 
 impl CatalogSession {
+    /// This row as a [`SessionRef`].
+    pub fn session_ref(&self) -> SessionRef {
+        SessionRef::id(self.source, self.session_id.clone())
+    }
+
     /// A delegated child's catalog-shaped description from one row of
     /// `DELEGATED_CHILD_SQL` (see `delegated_child_session`). `models` is left
     /// empty for the caller to decode.
@@ -29,6 +34,7 @@ impl CatalogSession {
             title: None,
             session_kind: None,
             agent_name: None,
+            lifecycle: crate::SessionLifecycle::default(),
             models: Vec::new(),
             originator: None,
             agent_version: row.get(4)?,
@@ -63,6 +69,7 @@ impl CatalogSession {
             title: row.title,
             session_kind: row.session_kind,
             agent_name: row.agent_name,
+            lifecycle: row.lifecycle,
             models: row.models,
             originator: row.originator,
             agent_version: row.agent_version,

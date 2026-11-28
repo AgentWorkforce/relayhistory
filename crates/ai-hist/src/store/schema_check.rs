@@ -35,6 +35,8 @@ pub(super) const REQUIRED_SESSIONS_COLUMNS: &[&str] = &[
     "session_kind",
     // The name other sessions address this one by (Claude's `agent-name`).
     "agent_name",
+    // Durable lifecycle facts the harness keeps about the thread, as JSON.
+    "lifecycle_json",
 ];
 
 /// Whether the schema has every table, trigger, migration and column the

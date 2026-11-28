@@ -146,7 +146,7 @@ pub fn ai_hist::EvidenceKind::as_str(self) -> &'static str
 pub ai_hist::EvidenceRow::FileEdit(ai_hist::SessionFileEdit)
 pub ai_hist::EvidenceRow::History(ai_hist::HistoryEntry)
 pub ai_hist::EvidenceRow::Relationship(ai_hist::SessionRelationship)
-pub ai_hist::EvidenceRow::Session(ai_hist::ShallowSession)
+pub ai_hist::EvidenceRow::Session(alloc::boxed::Box<ai_hist::ShallowSession>)
 pub ai_hist::EvidenceRow::SessionEvent(alloc::boxed::Box<ai_hist::SessionEvent>)
 pub ai_hist::EvidenceRow::SessionMarker(ai_hist::SessionMarker)
 pub ai_hist::EvidenceRow::ToolCall(ai_hist::SessionToolCall)
@@ -350,6 +350,7 @@ pub ai_hist::CatalogSession::git_branch: core::option::Option<alloc::string::Str
 pub ai_hist::CatalogSession::initial_commit: core::option::Option<alloc::string::String>
 pub ai_hist::CatalogSession::last_activity_ms: core::option::Option<i64>
 pub ai_hist::CatalogSession::last_assistant_text: core::option::Option<alloc::string::String>
+pub ai_hist::CatalogSession::lifecycle: ai_hist::SessionLifecycle
 pub ai_hist::CatalogSession::locations: alloc::vec::Vec<alloc::string::String>
 pub ai_hist::CatalogSession::models: alloc::vec::Vec<alloc::string::String>
 pub ai_hist::CatalogSession::originator: core::option::Option<alloc::string::String>
@@ -761,6 +762,19 @@ pub ai_hist::SessionIdentity::source_name: alloc::string::String
 impl ai_hist::SessionIdentity
 pub fn ai_hist::SessionIdentity::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn ai_hist::SessionIdentity::source(&self) -> core::option::Option<ai_hist::Source>
+#[non_exhaustive] pub struct ai_hist::SessionLifecycle
+pub ai_hist::SessionLifecycle::archived: core::option::Option<bool>
+pub ai_hist::SessionLifecycle::archived_at_ms: core::option::Option<i64>
+pub ai_hist::SessionLifecycle::compaction_count: core::option::Option<u32>
+pub ai_hist::SessionLifecycle::forked_from_session_id: core::option::Option<alloc::string::String>
+pub ai_hist::SessionLifecycle::hidden: core::option::Option<bool>
+pub ai_hist::SessionLifecycle::parent_session_id: core::option::Option<alloc::string::String>
+pub ai_hist::SessionLifecycle::pinned: core::option::Option<bool>
+pub ai_hist::SessionLifecycle::reasoning_effort: core::option::Option<alloc::string::String>
+pub ai_hist::SessionLifecycle::renamed: core::option::Option<bool>
+pub ai_hist::SessionLifecycle::shared: core::option::Option<bool>
+impl ai_hist::SessionLifecycle
+pub fn ai_hist::SessionLifecycle::is_empty(&self) -> bool
 pub struct ai_hist::SessionMarker
 pub ai_hist::SessionMarker::id: i64
 pub ai_hist::SessionMarker::kind: alloc::string::String
@@ -933,6 +947,7 @@ pub ai_hist::ShallowSession::git_branch: core::option::Option<alloc::string::Str
 pub ai_hist::ShallowSession::initial_commit: core::option::Option<alloc::string::String>
 pub ai_hist::ShallowSession::last_activity_ms: core::option::Option<i64>
 pub ai_hist::ShallowSession::last_assistant_text: core::option::Option<alloc::string::String>
+pub ai_hist::ShallowSession::lifecycle: ai_hist::SessionLifecycle
 pub ai_hist::ShallowSession::locations: alloc::vec::Vec<alloc::string::String>
 pub ai_hist::ShallowSession::models: alloc::vec::Vec<alloc::string::String>
 pub ai_hist::ShallowSession::originator: core::option::Option<alloc::string::String>

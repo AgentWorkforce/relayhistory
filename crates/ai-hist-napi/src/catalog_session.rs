@@ -2,6 +2,43 @@
 
 use napi_derive::napi;
 
+/// Durable lifecycle state the harness keeps about a thread. Every field is
+/// optional: absent means unknown, never `false`.
+#[napi(object)]
+pub struct SessionLifecycle {
+    pub archived: Option<bool>,
+    /// Unix milliseconds.
+    pub archived_at_ms: Option<i64>,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
+    /// The session that spawned this one, as a catalog `sessionId`.
+    pub parent_session_id: Option<String>,
+    /// The session this one was forked from, as a catalog `sessionId`.
+    pub forked_from_session_id: Option<String>,
+    pub shared: Option<bool>,
+    /// The harness records the title as set by the person, not generated.
+    pub renamed: Option<bool>,
+    pub compaction_count: Option<u32>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl From<ai_hist::SessionLifecycle> for SessionLifecycle {
+    fn from(lifecycle: ai_hist::SessionLifecycle) -> Self {
+        Self {
+            archived: lifecycle.archived,
+            archived_at_ms: lifecycle.archived_at_ms,
+            pinned: lifecycle.pinned,
+            hidden: lifecycle.hidden,
+            parent_session_id: lifecycle.parent_session_id,
+            forked_from_session_id: lifecycle.forked_from_session_id,
+            shared: lifecycle.shared,
+            renamed: lifecycle.renamed,
+            compaction_count: lifecycle.compaction_count,
+            reasoning_effort: lifecycle.reasoning_effort,
+        }
+    }
+}
+
 #[napi(object)]
 pub struct CatalogSession {
     pub source: String,
@@ -20,6 +57,8 @@ pub struct CatalogSession {
     /// The name other sessions address this one by (Claude's `agent-name`,
     /// e.g. an Agent Relay worker's name).
     pub agent_name: Option<String>,
+    /// Durable lifecycle state the harness keeps about the thread.
+    pub lifecycle: SessionLifecycle,
     pub models: Vec<String>,
     pub originator: Option<String>,
     pub agent_version: Option<String>,
@@ -52,6 +91,7 @@ impl From<ai_hist::ShallowSession> for CatalogSession {
             title: session.title,
             session_kind: session.session_kind,
             agent_name: session.agent_name,
+            lifecycle: session.lifecycle.into(),
             models: session.models,
             originator: session.originator,
             agent_version: session.agent_version,

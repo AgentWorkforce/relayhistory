@@ -91,6 +91,12 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
             crate::ingest::set_session_title(conn, ID, sid, Some(&title))?;
         }
     }
+    // The roster row's `pinned`, on roster schemas that carry it.
+    let lifecycle = crate::SessionLifecycle {
+        pinned: roster.and_then(|row| row["pinned"].as_bool()),
+        ..Default::default()
+    };
+    crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
     let prompt: Option<String> = conn.query_row(
         "SELECT prompt FROM history WHERE source='grok-bot' AND session_id=?1 ORDER BY timestamp_ms,id LIMIT 1",
         [sid], |row| row.get(0),

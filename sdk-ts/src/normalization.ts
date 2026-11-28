@@ -39,6 +39,7 @@ import type {
   SessionOptions,
   CatalogCursor,
   CatalogSession,
+  SessionLifecycle,
   ListCatalogOptions,
   SessionCatalogPage,
   DiscoveryDiagnostic,
@@ -233,6 +234,27 @@ export function projectKeyMethod(value: unknown): ProjectKeyMethod | null {
   return value === 'remote' || value === 'path' || value === 'inherited' ? value : null;
 }
 
+/**
+ * A lifecycle object from either boundary: the typed native row spells its
+ * keys in camelCase, the JSON facade in snake_case. A missing key is unknown.
+ */
+export function sessionLifecycle(value: unknown): SessionLifecycle {
+  const raw = (value && typeof value === 'object' ? value : {}) as UnknownRecord;
+  const pick = (camel: string, snake: string): unknown => raw[camel] ?? raw[snake];
+  return {
+    archived: nullableBoolean(pick('archived', 'archived')),
+    archivedAtMs: nullableNumber(pick('archivedAtMs', 'archived_at_ms')),
+    pinned: nullableBoolean(pick('pinned', 'pinned')),
+    hidden: nullableBoolean(pick('hidden', 'hidden')),
+    parentSessionId: nullableString(pick('parentSessionId', 'parent_session_id')),
+    forkedFromSessionId: nullableString(pick('forkedFromSessionId', 'forked_from_session_id')),
+    shared: nullableBoolean(pick('shared', 'shared')),
+    renamed: nullableBoolean(pick('renamed', 'renamed')),
+    compactionCount: nullableNumber(pick('compactionCount', 'compaction_count')),
+    reasoningEffort: nullableString(pick('reasoningEffort', 'reasoning_effort')),
+  };
+}
+
 export function catalogSession(value: UnknownRecord): CatalogSession {
   return {
     source: String(value.source) as CatalogSource,
@@ -246,6 +268,7 @@ export function catalogSession(value: UnknownRecord): CatalogSession {
     title: nullableString(value.title),
     sessionKind: nullableString(value.sessionKind),
     agentName: nullableString(value.agentName),
+    lifecycle: sessionLifecycle(value.lifecycle),
     models: Array.isArray(value.models) ? value.models.map(String) : [],
     originator: nullableString(value.originator),
     agentVersion: nullableString(value.agentVersion),

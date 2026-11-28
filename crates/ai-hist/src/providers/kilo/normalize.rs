@@ -84,6 +84,16 @@ pub(super) fn session(conn: &Connection, session: &Session, path: &Path) -> Resu
         },
     )?;
     conn.execute("UPDATE sessions SET title=?3,first_prompt=?4,cwd=?5 WHERE source=?1 AND session_id=?2 AND (title IS NOT ?3 OR first_prompt IS NOT ?4 OR cwd IS NOT ?5)",rusqlite::params![ID,session.id,session.title,first_prompt.as_deref().map(|p| p.chars().take(512).collect::<String>()),session.cwd])?;
+    // `session.parent_id` names the spawning session by its native id.
+    let parent = session
+        .parent
+        .as_deref()
+        .filter(|parent| !parent.is_empty());
+    let lifecycle = crate::SessionLifecycle {
+        parent_session_id: parent.map(|parent| roots::identity(&session.namespace, parent)),
+        ..Default::default()
+    };
+    crate::session_lifecycle::set_session_lifecycle(conn, ID, &session.id, &lifecycle)?;
     retire_evidence(conn, &session.id, &keys)?;
     let reordered = file_history::reconcile_event_order(conn, ID, &session.id, &order)?;
     if !reordered.is_empty() {

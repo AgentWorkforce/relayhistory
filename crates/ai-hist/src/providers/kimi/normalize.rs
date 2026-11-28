@@ -292,6 +292,13 @@ fn catalog(
     )?;
     if complete {
         conn.execute("UPDATE sessions SET first_prompt=?3,title=?4 WHERE source=?1 AND session_id=?2 AND (first_prompt IS NOT ?3 OR title IS NOT ?4)",rusqlite::params![ID,sid,preview,payload["state"]["title"].as_str()])?;
+        // `state.json`: `archived` and `isCustomTitle`, both booleans.
+        let lifecycle = crate::SessionLifecycle {
+            archived: payload["state"]["archived"].as_bool(),
+            renamed: payload["state"]["isCustomTitle"].as_bool(),
+            ..Default::default()
+        };
+        crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
     } else if let Some(preview) = preview {
         conn.execute("UPDATE sessions SET first_prompt=?3 WHERE source=?1 AND session_id=?2 AND first_prompt IS NULL",rusqlite::params![ID,sid,preview])?;
     }

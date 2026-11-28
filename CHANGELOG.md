@@ -9,9 +9,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking Changes
 
 - Session evidence contract 5 adds full-session evidence, prompt identities and recorded event ordering.
+- The native contract is now 31 and the session catalog contract 8: catalog rows carry `lifecycle`. The TypeScript SDK and the `ai-hist-native` addon must be upgraded together.
 
 ### Added
 
+- Catalog sessions carry `lifecycle`: the durable state a harness keeps about a thread (archived and when, pinned, hidden, parent session, fork origin, shared, renamed, compaction count, reasoning effort), read from the harness's own store by `sync` for Codex, OpenCode, Claude Code sessions run by the Claude desktop app, Cursor, Grok, Antigravity, Kilo, Goose, Kimi, Droid, OMP, Qwen Code, Grok Bot and Mistral Vibe. A fact no store records is absent, never `false`. `docs/session-catalog.md` lists where each is read from. Sessions already catalogued gain their facts on the next `sync`.
 - `getSessionEvidence` reads a complete stored session snapshot with evidence-kind selection, optional transcript omission, provider identities and usage.
 - The CLI and SDK expose retention policy previews, explicitly applied bounded pruning with upload protection, and database compaction for reclaiming free space.
 
@@ -41,6 +43,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Added optional `HistoryEntry::event_uid` and `Prompt::event_uid`; callers constructing `HistoryEntry` literals must supply the field (`None` for anonymous prompt logs).
 - Added nullable `Block::source_order`; session evidence contract 5 orders events by recorded source position and resolves existing event cursors through stable row identity.
+- Added `SessionLifecycle`, `CatalogSession::lifecycle` and `ShallowSession::lifecycle`; callers constructing `ShallowSession` literals without `..Default::default()` must supply the field. `EvidenceRow::Session` now boxes its `ShallowSession`, like `EvidenceRow::SessionEvent`; serde output is unchanged.
 - Added `ProviderRoots::with_codex_sqlite_home` for callers that supply a mapped Codex SQLite directory separately from the rollout root.
 
 ## [0.63.1] - 2026-11-27
