@@ -152,8 +152,8 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 | Token usage                                                        | ✓      | ◐     | —      | ✓    | ✓    | ✓        | ◐     | [#172](https://github.com/AgentWorkforce/relayhistory/issues/172) (supersedes #99) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168) / grok: [#212](https://github.com/AgentWorkforce/relayhistory/issues/212)                                              |
 | Token usage — each streamed record verbatim                        | ✓      | —     | —      | —    | —    | —        | —     | `session_events.record_token_json`; other sources store usage once per record                                                                                                                                                                                                 | 
 | Message origin (who sent a user message)                           | ✓      | —     | —      | —    | —    | —        | —     | `session_events.origin_kind`: Claude `origin.kind` verbatim (`human`, `peer`, `task-notification`, ...); an empty kind is stored as null, like no origin; other sources record none                                                                                                                                            | 
-| `request_id`                                                       | ✗      | —     | —      | —    | ✓    | —        | ✓     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164)                                                                                                                                                                                                             |
-| `stop_reason`                                                      | ✗      | —     | —      | —    | ✓    | ✓        | ✓     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                                                                                         |
+| `request_id`                                                       | ✓      | —     | —      | —    | ✓    | —        | ✓     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164)                                                                                                                                                                                                             |
+| `stop_reason`                                                      | ✓      | —     | —      | —    | ✓    | ✓        | ✓     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                                                                                         |
 | Codex `turn_id`                                                    | —      | ◐     | —      | —    | —    | —        | —     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164)                                                                                                                                                                                                             |
 | Sidechain / meta flags                                             | ✓      | ✗     | —      | —    | —    | —        | —     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164)                                                                                                                                                                                                             |
 | Tool calls (`tool_calls`)                                          | ✓      | ✓     | ✓      | ✓    | ✓    | ✓        | ✓     | [#166](https://github.com/AgentWorkforce/relayhistory/issues/166) / [#167](https://github.com/AgentWorkforce/relayhistory/issues/167) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                     |
@@ -168,8 +168,8 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 | Provider-native session kind (`sessions.session_kind`)             | —      | —     | —      | ✓    | —    | —        | —     | Grok `summary.json` records `session_kind: "subagent"` even without a parent id; root listings use this observed fact. |
 | Session title (`sessions.title`)                                  | ✓      | ✓     | ◐      | ✓    | ✗    | ✓        | ✓     | grok: observed CLI `summary.json` `generated_title`, then `session_summary`, then legacy/export `title`; cursor: the composer `name` for a conversation read from the editor's `state.vscdb`, none for a transcript or chat store; muse keeps the name in its own app store, which is not read |
 | Agent name (`sessions.agent_name`)                                | ✓      | —     | —      | ✗    | —    | —        | ✗     | claude: the latest `agent-name` record (the name Agent Relay and other sessions address it by), kept apart from `title`; the shallow scan sees the transcript head and tail, the full ingest every rename. grok and devin parse an agent name but do not catalog it yet. Like `title`, omitted from content-off reads |
-| Canonical `project_key`                                            | ✗      | ✗     | ✗      | ✗    | ✗    | ✗        | ✗     | [#175](https://github.com/AgentWorkforce/relayhistory/issues/175)                                                                                                                                                                                                             |
-| Declared hydration `capability`                                    | ◐      | ◐     | ◐      | ◐    | ◐    | ◐        | ◐     | [#169](https://github.com/AgentWorkforce/relayhistory/issues/169)                                                                                                                                                                                                             |
+| Canonical `project_key` (when identity is resolvable)              | ◐      | ◐     | ◐      | ◐    | ◐    | ◐        | ◐     | [#175](https://github.com/AgentWorkforce/relayhistory/issues/175)                                                                                                                                                                                                             |
+| Declared hydration `capability`                                    | ✓      | ✓     | ✓      | ✓    | ✓    | ✓        | ✓     | [#169](https://github.com/AgentWorkforce/relayhistory/issues/169)                                                                                                                                                                                                             |
 
 ¹ Codex text includes CLI `event_msg/agent_message` and desktop
 `response_item/message` with assistant `output_text` blocks. Adjacent equal-text
@@ -312,27 +312,17 @@ the classified lifecycle records are preserved, but the store's remaining
 control surface (`app_state`, `shell_last_seen_index`, `prompt_history`,
 `cogs_json`) is deliberately not read.
 
-**`request_id`, `stop_reason`, `turn_id`, sidechain and meta flags.** Grep the
-crate: `requestId`, `stop_reason`, `stopReason` and `turn_id` appear only in
-test fixtures. Claude transcripts carry `requestId` on assistant rows and
-`stop_reason` on the message; neither is read. OpenCode's is read from the
-message's last `step-finish` part, else the message's `finish`. Codex reports no stop reason at
-all — burn's own Codex reader hard-codes `stop_reason: None` — so that cell is
-`—` rather than a gap. Codex payloads do carry `turn_id`, and it is not read. `isSidechain` and `isMeta` _are_ read, but only as filters — a
-sidechain row decides attribution and a meta row is excluded from `history`;
-neither flag is stored, so a consumer cannot tell a meta turn from a human one
-after the fact. There is no column for any of them in `session_events`.
+**Request and turn metadata.** Claude events retain the envelope's
+`requestId` (or `request_id`), `isSidechain` and `isMeta`, together with the
+message's `stop_reason`, when supplied. OpenCode reads the last
+`step-finish` part or falls back to the message's `finish`. Codex captures
+`turn_id` from its turn context. A Codex turn can span multiple requests.
 
-**Tool-result fidelity.** `session_events` stores the materialized result text
-and nothing else about the result. There is no `payload_bytes`, no truncation
-flag, no content hash, and no call/event index — and, less obviously, **no
-`tool_use_id` either**: `session_events` has no such column, so the identity is
-parsed and then dropped once it has been used to update the separate
-`tool_calls` and `file_edits` rows. `tool_calls.is_error` is a per-_call_
-boolean, not a per-result one. With more than one call or result in a turn there
-is no key that joins a stored result event to its call, so even the fields that
-look present are not recoverable on the record burn asks for.
-`ToolResultEventRecord` needs all of it.
+**Tool-result fidelity.** The public `ToolResult` carries the recorded
+`tool_use_id` for joining a result to its call. It also exposes optional
+call and event indexes, payload byte count, truncation flag, hash, result
+status and error signal. Availability depends on what the provider records.
+See [tool results in the sourcing contract](../sourcing-contract.md#5-tool-results--toolresulteventrecord).
 
 **Compaction, summary and control rows.** The Claude block loop ends in
 `_ => {}`, so any block type that is not `text`, `thinking`, `tool_use` or
@@ -416,15 +406,18 @@ per-provider matrix in
 [`docs/session-catalog.md`](../session-catalog.md#per-provider-capability-matrix),
 which this table must stay consistent with.
 
-**Canonical `project_key`.** Nothing computes one. `project` is a cwd string —
-and for cursor it is a string _decoded from a directory name_
-(`decode_cursor_project` turns `-` back into `/`), which is not the same value
-another source would report for the same repository.
+**Canonical `project_key`.** The store resolves a project key from the
+repository remote when available. It can also inherit a parent's repository
+identity through a session relationship. A working-directory fallback
+identifies a local path. The catalog stores the method beside the key and
+leaves the key absent when it cannot establish one.
 
-**Declared hydration `capability`.** `hydrate.rs` returns
-`capability: "full".to_string()` unconditionally on the success path, for every
-source. A prompts-only source therefore reports full evidence coverage. That is
-a bug, not a policy; it is `◐` for every file-backed source.
+**Declared hydration `capability`.** Every hydration result reports its
+effective evidence coverage. `full` means coverage includes every kind in
+`FULL_SESSION_KINDS`, `partial` means it includes some evidence and misses
+at least one required kind, and `shallow_only` means coverage is empty.
+The catalog's `discovery_state` separately tracks indexing through the
+recorded source stamp. See the [sourcing contract](../sourcing-contract.md#8-per-source-capability-declaration).
 
 ## Store shape: one writer implementation, not one writer process
 
