@@ -243,7 +243,7 @@ mod tests {
                 &path,
                 None,
                 &mut cursor,
-                &mut || write.record(),
+                Some(&mut || write.record()),
             )
             .unwrap_err()
         };

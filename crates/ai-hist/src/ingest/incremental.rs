@@ -152,13 +152,7 @@ pub(crate) fn ingest_claude_transcript_incremental(
     attributed_session_id: Option<&str>,
     cursor: &mut TranscriptCursorState,
 ) -> Result<IncrementalPass> {
-    ingest_claude_transcript_incremental_batched(
-        conn,
-        path,
-        attributed_session_id,
-        cursor,
-        &mut || Ok(()),
-    )
+    ingest_claude_transcript_incremental_batched(conn, path, attributed_session_id, cursor, None)
 }
 
 /// [`ingest_claude_transcript_incremental`], calling `between_records` before
@@ -173,7 +167,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     path: &Path,
     attributed_session_id: Option<&str>,
     cursor: &mut TranscriptCursorState,
-    between_records: &mut dyn FnMut() -> Result<()>,
+    between_records: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<IncrementalPass> {
     let claude_write = super::claude_write_fence::acquire(conn, "claude")?;
     let saved_claude = cursor.claude.clone().unwrap_or_default();
@@ -592,7 +586,7 @@ pub(crate) fn ingest_claude_transcript_at_locator(
     path: &Path,
     attributed_session_id: Option<&str>,
 ) -> Result<IncrementalPass> {
-    ingest_claude_transcript_at_locator_batched(conn, path, attributed_session_id, &mut || Ok(()))
+    ingest_claude_transcript_at_locator_batched(conn, path, attributed_session_id, None)
 }
 
 /// [`ingest_claude_transcript_at_locator`] with the record-boundary callback
@@ -601,7 +595,7 @@ pub(crate) fn ingest_claude_transcript_at_locator_batched(
     conn: &Connection,
     path: &Path,
     attributed_session_id: Option<&str>,
-    between_records: &mut dyn FnMut() -> Result<()>,
+    between_records: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<IncrementalPass> {
     let locator = path.to_string_lossy().to_string();
     let key = CursorKey::Locator {
