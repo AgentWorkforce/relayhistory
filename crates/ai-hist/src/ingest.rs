@@ -7271,7 +7271,7 @@ fn sync_claude_session_metadata_with_repairs_and_coverage(
                     conn,
                     &meta.session_id,
                     &evidence,
-                    &mut || write.record(),
+                    Some(&mut || write.record()),
                 )?;
                 holding_records |= !outcome.in_progress.is_empty();
                 write.commit()?;
@@ -7315,7 +7315,7 @@ fn sync_claude_session_metadata_with_repairs_and_coverage(
                 conn,
                 &path,
                 None,
-                &mut || write.record(),
+                Some(&mut || write.record()),
             )?;
             holding_records |= !pass.in_progress.is_empty();
             if scan_superseded {

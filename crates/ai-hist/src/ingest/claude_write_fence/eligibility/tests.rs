@@ -133,3 +133,44 @@ fn a_real_multi_file_claude_sweep_loads_archive_eligibility_once() {
         "per-file leases must share the outer provider-sweep proof"
     );
 }
+
+#[test]
+fn exact_capture_of_a_new_claude_session_skips_archive_eligibility() {
+    use crate::{ProviderRoots, SessionRef, SessionStore, Source, StoreOptions, SyncOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = home.join(".claude/projects/p");
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join("new.jsonl");
+    let record = serde_json::json!({"type":"user","uuid":"m1","sessionId":"new","timestamp":"2026-10-22T12:00:00Z","message":{"role":"user","content":"prompt"}});
+    std::fs::write(&path, format!("{record}\n")).unwrap();
+    let db = dir.path().join("history.db");
+    let store = SessionStore::open(StoreOptions::default().db_path(&db).roots(
+        ProviderRoots::from_home(home, dir.path().join("opencode.db")),
+    ))
+    .unwrap();
+    let conn = crate::open_db(&db).unwrap();
+    insert(&conn, "unrelated-legacy-session", "first", None);
+    super::LOADS.with(|loads| loads.set(0));
+    let report = store
+        .reconcile()
+        .unwrap()
+        .capture_paths(
+            SyncOptions::default()
+                .sources([Source::Claude])
+                .paths([path]),
+        )
+        .unwrap();
+    assert_eq!(report.changed, vec![SessionRef::id(Source::Claude, "new")]);
+    assert_eq!(super::LOADS.with(std::cell::Cell::get), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT source_order FROM session_events WHERE session_id='new' AND text='prompt'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

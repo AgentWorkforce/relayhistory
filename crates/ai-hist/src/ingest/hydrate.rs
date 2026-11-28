@@ -2535,7 +2535,7 @@ pub(crate) fn ingest_claude_subagent(
     parent_session_id: &str,
     evidence: &ClaudeSubagentEvidence,
 ) -> Result<IngestOutcome> {
-    ingest_claude_subagent_batched(conn, parent_session_id, evidence, &mut || Ok(()))
+    ingest_claude_subagent_batched(conn, parent_session_id, evidence, None)
 }
 
 /// [`ingest_claude_subagent`] with the sidecar's record walk calling
@@ -2545,7 +2545,7 @@ pub(crate) fn ingest_claude_subagent_batched(
     conn: &Connection,
     parent_session_id: &str,
     evidence: &ClaudeSubagentEvidence,
-    between_records: &mut dyn FnMut() -> Result<()>,
+    between_records: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<IngestOutcome> {
     let locator = evidence.path.to_string_lossy().to_string();
     let mut outcome = IngestOutcome::default();
@@ -9749,7 +9749,7 @@ mod tests {
             &conn,
             &sidecar,
             Some("child-1"),
-            &mut || Ok(()),
+            None,
         )
         .unwrap();
         let resumed = load_cursor(&conn, &key).unwrap();

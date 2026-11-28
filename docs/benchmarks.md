@@ -1492,3 +1492,34 @@ All three measured paths improved at p50 and p99 in this run. The 5 ms e2e
 budget is still tracked rather than enforced: this change removes a periodic
 checkpoint from the visibility path without claiming that the remaining
 latency work is complete.
+
+### Claude exact capture on a populated archive (#564)
+
+A complete Claude read checks existing event order before it may commit part
+of a transcript. On main `4ecee2ff`, selected hydration paid for that check
+even though it held one transaction through the entire read. A SQLite profile
+of 30 new two-turn captures against a 1,200-session archive counted 15,369,780
+VM instructions in the eligibility query alone. Hydration now omits the chunk
+callback. A regression test captures a new transcript beside an unrelated
+legacy session and verifies that it becomes visible with its source order
+intact and zero archive eligibility loads. Chunked sweeps retain the check.
+
+Local release builds used macOS 27.2.1, Apple M5 Pro, Rust 1.99.1, and the
+same cached 30-day archive. Each run below has 60 new-session samples. The
+second pair reversed build order. Times are in milliseconds.
+
+| Metric | Pair | Main p50 | Patch p50 | Main p99 | Patch p99 |
+|---|---:|---:|---:|---:|---:|
+| Retained exact capture | 1 | 18.515 | 16.559 | 124.658 | 109.380 |
+| Retained exact capture | 2 | 12.553 | 6.215 | 56.649 | 60.136 |
+| Write to first-page visibility | 1 | 19.546 | 12.885 | 139.464 | 159.677 |
+| Write to first-page visibility | 2 | 23.504 | 18.246 | 143.374 | 153.829 |
+
+Both builds saw every session on its first reported tick. Median visibility
+improved in both pairs. With 60 samples the nearest-rank p99 is the maximum,
+and that maximum increased in both visibility comparisons.
+A longer end-to-end comparison with 240 new sessions per build measured
+19.486 → 14.333 ms at p50, 26.654 → 21.221 ms at p90 and
+160.258 → 162.112 ms at p99. Both builds again recorded zero misses and zero
+late samples. The 5 ms p99 target remains open. These measurements cover the
+local Mac only.
