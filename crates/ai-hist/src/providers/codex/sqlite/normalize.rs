@@ -116,6 +116,10 @@ fn unchanged_prefix(
                  EXISTS(SELECT 1 FROM events older WHERE older.projected
                      AND older.message_id IN (rollout.message_id, rollout.provider_message_id)) OR
                  EXISTS(SELECT 1 FROM events older WHERE older.projected
+                     AND (rollout.provider_message_id IS NULL OR rollout.provider_message_id='')
+                     AND ((rollout.raw_kind IS NULL AND rollout.message_id=rollout.event_uid
+                           AND older.raw_kind IN ('userMessage','agentMessage'))
+                          OR (rollout.raw_kind='input_image' AND older.raw_kind='input_image'))
                      AND rollout.kind='text' AND older.kind='text' AND older.role=rollout.role
                      AND older.ts_ms BETWEEN rollout.ts_ms-?2 AND rollout.ts_ms+?2
                      AND older.text=rollout.text)))"

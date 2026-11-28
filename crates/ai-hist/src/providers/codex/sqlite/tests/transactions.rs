@@ -86,7 +86,7 @@ fn appending_items_keeps_prior_sqlite_rows_and_rewrites_replace_them() {
     };
     let answer = "sqlite-sqlite-pruned-all-items-1";
     let original = event_id(answer);
-    // The incomplete rollout can grow without superseding any projection row.
+    // The rollout repeats the SQLite answer 1 ms later under a distinct native ID.
     crate::ingest::insert_session_event(
         &conn,
         &EventRow {
@@ -94,18 +94,24 @@ fn appending_items_keeps_prior_sqlite_rows_and_rewrites_replace_them() {
             session_id: "sqlite-pruned-all-items",
             message_id: "0:agent_message",
             event_uid: "0:agent_message",
-            ts_ms: 1776643300000,
+            ts_ms: 1776643201001,
             role: "assistant",
             kind: "text",
-            text: Some("Rollout-only answer"),
+            text: Some("I inspected the project and fixed it."),
+            identity: crate::ingest::RequestIdentity {
+                provider_message_id: Some("distinct-rollout-answer"),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
     .unwrap();
+    let rollout_row = event_id("0:agent_message");
     history.execute("INSERT INTO thread_items VALUES ('sqlite-pruned-all-items','turn-1','appended-answer',99,1776643400000,'agentMessage',?1)",
         [json!({"id":"appended-answer","type":"agentMessage","text":"Later answer"}).to_string()]).unwrap();
     refresh();
     assert_eq!(event_id(answer), original);
+    assert_eq!(event_id("0:agent_message"), rollout_row);
     assert!(event_id("appended-answer") > original);
 
     // An append accompanied by a same-ID rewrite cannot reuse the prefix.
