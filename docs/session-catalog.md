@@ -1057,11 +1057,14 @@ How each adapter works:
   `SyncOptions::codex_sqlite_max_age_days`, and processes can set
   `AI_HIST_CODEX_SQLITE_MAX_AGE_DAYS` (`0` disables the cutoff).
 
-  A changed SQLite projection replaces its SQLite-owned evidence, even while a
-  shorter rollout is growing. Checking only the item-id set would miss rewritten
-  text, tool results and order under the same ids. This favors correct replacement
-  over stable SQLite row ids: consumers use native evidence identities, and should
-  expect change-feed activity when the projection changes. Selected hydration of
+  An appended SQLite item preserves existing event row IDs when the stored events
+  have no competing rollout record and the previous items, order and projection
+  context still match. New turns, spawn edges and usage totals update their own
+  records. Rewrites, potential rollout overlaps, and older stores without an
+  item-prefix fingerprint use full replacement on a changed projection. This lets
+  newly arrived rollout records take precedence and catches rewritten text and
+  tools under unchanged native IDs. Consumers should identify evidence by its
+  native identity across replacements. Selected hydration of
   a catalogued `sqlite:` locator reports `SESSION_SOURCE_UNAVAILABLE` if its store
   pair has disappeared.
 
@@ -1081,11 +1084,11 @@ How each adapter works:
   It defaults to 10,000 items and two repetitions. Set
   `AI_HIST_SQLITE_BENCH_ITEMS` and `AI_HIST_SQLITE_BENCH_RUNS` to vary the fixture.
 
-  Related restored rollouts are fully hashed once per unique child in each
-  related-thread scan. That read is needed to detect a rewrite that preserves both
-  file size and mtime; the current path has no trusted filesystem generation that
-  would make a metadata-only cache equivalent. Large child rollouts can therefore
-  make repeated parent hydration expensive.
+  Repeated parent hydration reuses a restored child's content digest while its
+  filesystem supplies a reliable, settled change time and its open-file identity
+  matches. A bounded process-local cache periodically rechecks the bytes. Recent
+  files and filesystems without trustworthy change times are hashed on every scan,
+  so same-size rewrites with a restored modification time are detected.
 
   A rollout is a **delegated child thread** exactly when its `session_meta`
   carries a subagent marker (`thread_source` `subagent` or `guardian_review`,

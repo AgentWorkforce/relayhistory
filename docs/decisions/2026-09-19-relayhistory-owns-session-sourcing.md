@@ -136,7 +136,9 @@ compresses it ([session catalog](../session-catalog.md)).
 
 Codex also captures paginated thread history from its SQLite stores. With a nonempty
 `CODEX_SQLITE_HOME`, those stores live separately from the rollout tree under
-`CODEX_HOME`. Both layouts use the Codex thread ID.
+`CODEX_HOME`. Both layouts use the Codex thread ID. A verified item append preserves existing
+event row IDs when the rollout has no competing evidence. Possible overlaps
+are reconciled across both sources, as described in the [session catalog](../session-catalog.md).
 
 **Update (2026-10-29):** complete Claude, Codex, Cursor, Grok, Muse and OpenCode reads capture same-timestamp event order and can enrich legacy unknown ranks. Incremental suffix reads do not infer the unseen prefix. Known remotely backed ranks remain protected; see the [ordering decision](2026-10-29-durable-source-event-order.md).
 
