@@ -65,7 +65,7 @@ fn fresh_and_ordinary_claude_reads_rotate_while_fencing_same_source_intake() {
             &path,
             None,
             &mut cursor,
-            &mut || {
+            Some(&mut || {
                 callbacks += 1;
                 if callbacks != JSONL_CHUNK_LINES {
                     return write.record();
@@ -89,7 +89,7 @@ fn fresh_and_ordinary_claude_reads_rotate_while_fencing_same_source_intake() {
                 let result = write.record();
                 conn.progress_handler(0, None::<fn() -> bool>);
                 result
-            },
+            }),
         );
         conn.progress_handler(0, None::<fn() -> bool>);
         result.unwrap();
@@ -153,10 +153,10 @@ fn a_mixed_identity_full_read_stages_constrained_sessions_beyond_the_head() {
         &path,
         None,
         &mut cursor,
-        &mut || {
+        Some(&mut || {
             callbacks += 1;
             write.record()
-        },
+        }),
     );
     assert!(format!("{:#}", result.unwrap_err()).contains("FILE_HISTORY_SHARED_ORDER_CONFLICT"));
     drop(write);
