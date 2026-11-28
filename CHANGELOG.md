@@ -18,7 +18,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Codex SQLite fallback preserves event row IDs on verified appends without competing rollout evidence and avoids rereading unchanged child rollouts on filesystems with reliable change times.
-
+- Claude session hydration skips an archive-wide event scan when capturing a new transcript or reading a saved session in one transaction.
 - Export schema version 3 carries stable prompt-event identity and source-order evidence; new readers continue accepting older snapshots.
 
 ### Fixed
