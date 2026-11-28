@@ -22,7 +22,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Antigravity sessions now use their native conversation ID directly instead of a `root:<sha256>:` prefix, matching live discovery and other UUID-based providers; existing pre-v5 `root:<sha256>:<id>` local rows are retired automatically during discovery and sync (`antigravity_transcript_v5`).
 - Claude session hydration skips an archive-wide event scan when capturing a new transcript or reading a saved session in one transaction.
 - Export schema version 3 carries stable prompt-event identity and source-order evidence; new readers continue accepting older snapshots.
-- On macOS, `watch` learns of a new transcript from kqueue directory watches in under a millisecond, where FSEvents took 14-19 ms to report it; FSEvents remains the backstop and its repeat of the same write no longer costs a second sweep.
+- On macOS, `watch` notices new transcripts sooner by watching recently active session directories with kqueue, and ignores FSEvents' late duplicate of a file it already reported, while FSEvents still covers everything else.
 
 ### Fixed
 
