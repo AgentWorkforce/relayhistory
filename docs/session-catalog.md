@@ -1059,8 +1059,9 @@ How each adapter works:
 
   An appended SQLite item preserves existing event row IDs when the stored events
   have no competing rollout record and the previous items, order and projection
-  context still match. Rewrites, potential rollout overlaps, and older stores
-  without an item count use full replacement on a changed projection. This lets
+  context still match. New turns, spawn edges and usage totals update their own
+  records. Rewrites, potential rollout overlaps, and older stores without an
+  item-prefix fingerprint use full replacement on a changed projection. This lets
   newly arrived rollout records take precedence and catches rewritten text and
   tools under unchanged native IDs. Consumers should identify evidence by its
   native identity across replacements. Selected hydration of
