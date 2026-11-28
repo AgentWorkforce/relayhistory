@@ -96,7 +96,7 @@
       "marker_uid": "sqlite:thread",
       "message_id": null,
       "parent_id": null,
-      "payload_json": "{\"agent_nickname\":null,\"agent_role\":null,\"archived\":false,\"content_hash\":\"6215a5b0f496b0d1b58e4693d461680dfb3494d8ee9370a87bc8f6b0d4518fcb\",\"item_count\":2,\"name\":\"SQLite thread\",\"next_rollout_byte_offset\":999999,\"source\":\"cli\"}",
+      "payload_json": "{\"agent_nickname\":null,\"agent_role\":null,\"archived\":false,\"content_hash\":\"6215a5b0f496b0d1b58e4693d461680dfb3494d8ee9370a87bc8f6b0d4518fcb\",\"item_count\":2,\"item_hash\":\"c73a6c7aa9f49cd84a7fdc17a799bc88ea44335d0d79a9bf68204b569f9f9df0\",\"name\":\"SQLite thread\",\"next_rollout_byte_offset\":999999,\"source\":\"cli\"}",
       "session_id": "sqlite-truncated-rollout",
       "source": "codex",
       "subkind": "sqlite",

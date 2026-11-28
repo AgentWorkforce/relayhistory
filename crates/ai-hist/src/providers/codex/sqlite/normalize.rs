@@ -10,20 +10,32 @@ use std::io::{BufWriter, Write};
 const IDLESS_ROLLOUT_TIMESTAMP_TOLERANCE_MS: i64 = 5_000;
 
 fn content_hash(capture: &Capture) -> Result<String> {
-    projection_hash(capture, &capture.items)
-}
-
-fn projection_hash(capture: &Capture, items: &[Item]) -> Result<String> {
     let t = &capture.thread;
-    let content = json!({
-        "items": items, "turns": capture.turns, "edges": capture.edges,
+    json_digest(&json!({
+        "items": capture.items, "turns": capture.turns, "edges": capture.edges,
         "source": t.source, "thread_source": t.thread_source, "cwd": t.cwd,
         "branch": t.branch, "model": t.model, "tokens_used": t.tokens_used,
-    });
+    }))
+}
+
+/// Rows projected from the item sequence depend on its order and thread
+/// context. Turn errors, spawn edges and usage have their own records.
+fn item_hash(thread: &Thread, items: &[Item]) -> Result<String> {
+    json_digest(&(
+        items,
+        &thread.source,
+        &thread.thread_source,
+        &thread.cwd,
+        &thread.branch,
+        &thread.model,
+    ))
+}
+
+fn json_digest(content: &impl Serialize) -> Result<String> {
     let mut digest = Sha256::new();
     {
         let mut writer = BufWriter::new(&mut digest);
-        serde_json::to_writer(&mut writer, &content)?;
+        serde_json::to_writer(&mut writer, content)?;
         writer.flush()?;
     }
     Ok(format!("{:x}", digest.finalize()))
@@ -74,19 +86,22 @@ fn retire_if_changed(
     include_related: bool,
     hash: &str,
 ) -> Result<()> {
-    let prior: Option<(Option<String>, Option<usize>)> = conn
+    let prior: Option<(Option<String>, Option<String>, Option<usize>)> = conn
         .query_row(
-            "SELECT json_extract(payload_json, '$.content_hash'), json_extract(payload_json, '$.item_count') \
+            "SELECT json_extract(payload_json, '$.content_hash'), json_extract(payload_json, '$.item_hash'), json_extract(payload_json, '$.item_count') \
              FROM session_markers WHERE source='codex' AND session_id=?1 AND marker_uid='sqlite:thread'",
             [&capture.thread.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (prior_hash, count) = prior.unwrap_or_default();
-    let unchanged = prior_hash.as_deref() == Some(hash);
-    if !unchanged && !unchanged_prefix(conn, capture, prior_hash.as_deref(), count)? {
-        retire(conn, &capture.thread.id, include_related)?;
-    } else if include_related {
+    let (prior_hash, prior_items, count) = prior.unwrap_or_default();
+    if prior_hash.as_deref() != Some(hash) {
+        if !unchanged_prefix(conn, capture, prior_items.as_deref(), count)? {
+            return retire(conn, &capture.thread.id, include_related);
+        }
+        retire_stale_thread_markers(conn, capture)?;
+    }
+    if include_related {
         retire_relationships(conn, &capture.thread.id)?;
     }
     Ok(())
@@ -114,6 +129,7 @@ fn unchanged_prefix(
                  WHERE source='codex' AND session_id=?1)
              SELECT EXISTS(SELECT 1 FROM events rollout WHERE NOT rollout.projected AND (
                  EXISTS(SELECT 1 FROM events older WHERE older.projected
+                     AND older.role=rollout.role AND older.kind=rollout.kind
                      AND older.message_id IN (rollout.message_id, rollout.provider_message_id)) OR
                  EXISTS(SELECT 1 FROM events older WHERE older.projected
                      AND (rollout.provider_message_id IS NULL OR rollout.provider_message_id='')
@@ -127,7 +143,33 @@ fn unchanged_prefix(
         params![capture.thread.id, IDLESS_ROLLOUT_TIMESTAMP_TOLERANCE_MS],
         |row| row.get(0),
     )?;
-    Ok(!competing && projection_hash(capture, &capture.items[..count])? == hash)
+    Ok(!competing && item_hash(&capture.thread, &capture.items[..count])? == hash)
+}
+
+/// Normalization upserts current errors and usage. Retire the local share of
+/// any metadata marker whose source record no longer supplies it.
+fn retire_stale_thread_markers(conn: &Connection, capture: &Capture) -> Result<()> {
+    let errors: Vec<_> = capture
+        .turns
+        .iter()
+        .filter(|turn| turn.error.is_some())
+        .map(|turn| &turn.id)
+        .collect();
+    crate::store::retire_evidence_share(
+        conn,
+        "session_markers",
+        "source='codex' AND session_id=?1 AND subkind='sqlite' AND (
+            (kind='turn_error' AND marker_uid='turn:'||turn_id||':error'
+                AND turn_id NOT IN (SELECT value FROM json_each(?2))) OR
+            (marker_uid='sqlite:tokens_used' AND kind='usage_snapshot' AND ?3 IS NULL))",
+        params![
+            capture.thread.id,
+            serde_json::to_string(&errors)?,
+            capture.thread.tokens_used
+        ],
+        crate::SessionLocation::Local,
+    )?;
+    Ok(())
 }
 
 fn prior_history_ids(conn: &Connection, session_id: &str) -> Result<Vec<i64>> {
@@ -184,13 +226,23 @@ pub(crate) fn claim_history_log_prompt(conn: &Connection, entry: &HistoryEntry) 
     Ok(())
 }
 
-fn thread_payload(capture: &Capture, history_ids: Vec<i64>, hash: &str) -> Value {
+fn thread_payload(capture: &Capture, history_ids: Vec<i64>, hash: &str) -> Result<Value> {
     let t = &capture.thread;
-    let mut payload = json!({"archived":t.archived,"source":t.source,"name":t.name,"agent_nickname":t.agent_nickname,"agent_role":t.agent_role,"next_rollout_byte_offset":t.next_offset,"content_hash":hash,"item_count":capture.items.len()});
+    let mut payload = json!({
+        "archived": t.archived,
+        "source": t.source,
+        "name": t.name,
+        "agent_nickname": t.agent_nickname,
+        "agent_role": t.agent_role,
+        "next_rollout_byte_offset": t.next_offset,
+        "content_hash": hash,
+        "item_count": capture.items.len(),
+        "item_hash": item_hash(t, &capture.items)?,
+    });
     if !history_ids.is_empty() {
         payload["history_ids"] = json!(history_ids);
     }
-    payload
+    Ok(payload)
 }
 
 fn marker(
@@ -453,7 +505,7 @@ fn normalize(
             None,
         )?;
     }
-    let thread_payload = thread_payload(capture, history_ids, hash);
+    let thread_payload = thread_payload(capture, history_ids, hash)?;
     marker(
         conn,
         t,
