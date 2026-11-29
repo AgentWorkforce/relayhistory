@@ -73,6 +73,7 @@ export function closeHistoryExport(snapshotId: string, options: HistoryExportSto
 export async function* exportHistory(selection: HistoryExportSelection, options: HistoryExportOptions = {}): AsyncGenerator<HistoryExportRecord> {
   options.signal?.throwIfAborted();
   const snapshot = await beginHistoryExport(selection, options);
+  let failed = false;
   try {
     let cursor: string | null = snapshot.cursor;
     while (cursor) {
@@ -84,8 +85,16 @@ export async function* exportHistory(selection: HistoryExportSelection, options:
       }
       cursor = page.next_cursor;
     }
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await closeHistoryExport(snapshot.snapshot_id, options);
+    if (failed) {
+      // Preserve the primary export or abort error if closing the snapshot also fails.
+      try { await closeHistoryExport(snapshot.snapshot_id, options); } catch { /* ignore secondary close failure */ }
+    } else {
+      await closeHistoryExport(snapshot.snapshot_id, options);
+    }
   }
 }
 /** Each chunk is one complete NDJSON record. Success means export completed,

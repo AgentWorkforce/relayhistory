@@ -172,16 +172,6 @@ impl FsWatch {
         self.pending.iter().map(|root| root.path.clone()).collect()
     }
 
-    /// Keep the callback's copy of a root in step with the registered
-    /// one, so it matches against the same spellings.
-    fn remember(&self, root: &WatchRoot) {
-        let mut known = self.depth.lock().unwrap_or_else(PoisonError::into_inner);
-        match known.iter_mut().find(|seen| seen.path == root.path) {
-            Some(seen) => *seen = root.clone(),
-            None => known.push(root.clone()),
-        }
-    }
-
     /// Take on roots that were not known at startup — one the root
     /// derivation first names an hour into the run. Returns how
     /// many are new, so the caller knows whether to retry attaching.
@@ -224,11 +214,25 @@ impl FsWatch {
     pub(super) fn reconcile(&mut self) -> usize {
         let mut changed = 0usize;
         let mut lost = Vec::new();
-        let mut resolved = Vec::new();
         let watcher = &mut self.watcher;
-        let mut stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+        let depth = &self.depth;
+        // Drain `self.stale` BEFORE invoking `watcher.unwatch` / `watcher.watch`:
+        // on macOS FSEvents, `stop()` waits for the event thread to return to
+        // `CFRunLoopRun`, so holding `self.stale` across `unwatch`/`watch` would
+        // deadlock if the event thread is blocked acquiring `self.stale`.
+        let stale_keys: HashSet<PathBuf> = {
+            let mut stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut drained = HashSet::new();
+            for entry in &self.watched {
+                let key = entry.root.registration_key();
+                if stale.remove(key) {
+                    drained.insert(key.to_path_buf());
+                }
+            }
+            drained
+        };
         self.watched.retain_mut(|entry| {
-            let reported_gone = stale.remove(entry.root.registration_key());
+            let reported_gone = stale_keys.contains(entry.root.registration_key());
             let current = root_identity(entry.root.registered_path());
             if !reported_gone && current.is_some() && current == entry.identity {
                 return true;
@@ -237,23 +241,18 @@ impl FsWatch {
             // directory, and failing to drop it is not a reason to keep
             // claiming it.
             let _ = watcher.unwatch(entry.root.registration_key());
-            if current.is_some() && register(watcher, &mut entry.root) {
+            if current.is_some() && register_with_depth(watcher, &mut entry.root, depth) {
                 // Same name, new directory object: re-registered against
                 // the one that is there now, and re-resolved with it — a
                 // symlinked root whose target moved is a new spelling as
                 // well as a new object.
                 entry.identity = root_identity(entry.root.registered_path());
-                resolved.push(entry.root.clone());
                 changed += 1;
                 return true;
             }
             lost.push(entry.root.clone());
             false
         });
-        drop(stale);
-        for root in resolved {
-            self.remember(&root);
-        }
         // Anything that falls out of `watched` here was attached a moment
         // ago, which is what makes it a recovery rather than a root that
         // has never existed. `retry_pending` takes each one back out as it
@@ -276,15 +275,14 @@ impl FsWatch {
         }
         let mut attached = 0usize;
         let watcher = &mut self.watcher;
+        let depth = &self.depth;
         let watched = &mut self.watched;
         let recovering = &mut self.recovering;
-        let mut resolved = Vec::new();
         self.pending.retain_mut(|root| {
-            if !register(watcher, root) {
+            if !register_with_depth(watcher, root, depth) {
                 return true;
             }
             recovering.remove(&root.path);
-            resolved.push(root.clone());
             watched.push(Registered {
                 identity: root_identity(root.registered_path()),
                 root: root.clone(),
@@ -292,9 +290,6 @@ impl FsWatch {
             attached += 1;
             false
         });
-        for root in resolved {
-            self.remember(&root);
-        }
         attached
     }
 }
@@ -314,11 +309,18 @@ pub(super) fn attach(
     on_registration_lost: impl Fn() + Send + 'static,
     on_error: impl Fn(anyhow::Error) + Send + 'static,
 ) -> Result<FsWatch> {
-    // The callback has to be able to see the roots to enforce their depth,
-    // and `retry_pending` adds to that set later, so it is shared rather
-    // than captured by value.
-    let depth: Arc<Mutex<Vec<WatchRoot>>> = Arc::new(Mutex::new(roots.to_vec()));
-    // Replaced below with the resolved roots, once each has been asked.
+    // Resolve root spellings before attaching the OS watcher so early events
+    // delivered immediately on attach (e.g. macOS FSEvents) match against
+    // resolved paths rather than unresolved caller spellings.
+    let resolved_roots: Vec<WatchRoot> = roots
+        .iter()
+        .cloned()
+        .map(|mut root| {
+            root.resolve();
+            root
+        })
+        .collect();
+    let depth: Arc<Mutex<Vec<WatchRoot>>> = Arc::new(Mutex::new(resolved_roots.clone()));
     let depth_for_events = depth.clone();
     let stale: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
     let stale_for_events = stale.clone();
@@ -375,23 +377,16 @@ pub(super) fn attach(
     })?;
     let mut watched = Vec::new();
     let mut pending = Vec::new();
-    let mut known = Vec::new();
-    for root in roots {
-        let mut root = root.clone();
-        if register(&mut watcher, &mut root) {
-            known.push(root.clone());
+    for root in resolved_roots {
+        if register_resolved(&mut watcher, &root) {
             watched.push(Registered {
                 identity: root_identity(root.registered_path()),
                 root,
             });
         } else {
-            known.push(root.clone());
             pending.push(root);
         }
     }
-    // The callback matches against these, so it has to see the resolved
-    // spellings rather than the ones the caller handed in.
-    *depth.lock().unwrap_or_else(PoisonError::into_inner) = known;
     Ok(FsWatch {
         watcher,
         watched,
@@ -469,18 +464,29 @@ pub(super) fn registrations() -> usize {
 
 static REGISTRATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn register(watcher: &mut notify::RecommendedWatcher, root: &mut WatchRoot) -> bool {
-    // Ask the filesystem for the root's real spelling first, and register
-    // *that*. Both backends then report paths this root recognises: it
-    // keeps the spelling it was given as well, because inotify echoes
-    // whichever path the watch was registered with while FSEvents always
-    // reports the resolved one. One call per registration, and none per
-    // event.
+fn remember_root(depth: &Mutex<Vec<WatchRoot>>, root: &WatchRoot) {
+    let mut known = depth.lock().unwrap_or_else(PoisonError::into_inner);
+    match known.iter_mut().find(|seen| seen.path == root.path) {
+        Some(seen) => *seen = root.clone(),
+        None => known.push(root.clone()),
+    }
+}
+
+fn register_with_depth(
+    watcher: &mut notify::RecommendedWatcher,
+    root: &mut WatchRoot,
+    depth: &Mutex<Vec<WatchRoot>>,
+) -> bool {
+    // Ask the filesystem for the root's real spelling first, publish it to
+    // the callback's `depth` table BEFORE calling `watcher.watch`, and
+    // register *that*. Both backends then report paths the callback already
+    // recognises from the very first event.
     root.resolve();
-    // A file root registers its parent, so it is the parent's existence
-    // that decides whether the root is coverable yet — and a file that
-    // does not exist inside a directory that does is covered from the
-    // start, which is the point of watching the parent.
+    remember_root(depth, root);
+    register_resolved(watcher, root)
+}
+
+fn register_resolved(watcher: &mut notify::RecommendedWatcher, root: &WatchRoot) -> bool {
     let target = root.registration_key();
     if !target.exists() {
         return false;

@@ -489,10 +489,7 @@ pub fn session_requests_page(
     // autocommit caller on one deferred read snapshot so a concurrent sync
     // cannot make the second statement describe a different version of the
     // page. A caller already inside a transaction supplies that snapshot.
-    let snapshot = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let snapshot = crate::store::read_snapshot_if_autocommit(conn)?;
     let mut sql = format!(
         "SELECT {REQUEST_COLUMNS} FROM session_requests \
          WHERE source = ?1 AND session_id = ?2"

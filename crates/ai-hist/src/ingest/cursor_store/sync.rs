@@ -186,7 +186,7 @@ fn index(
     seen: &mut Map<String, Value>,
     coverage: &mut crate::ingest::SweepCoverage,
 ) -> Result<usize> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let mut inserted = 0;
     let mut rebuilt = Vec::new();
     for Prepared { path, stamp, store } in prepared {

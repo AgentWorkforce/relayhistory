@@ -58,10 +58,7 @@ fn marker(conn: &Connection, s: &Session, m: GooseMarker<'_>, keys: &mut Keys) -
 pub(super) fn session(conn: &Connection, s: &Session, path: &Path) -> Result<usize> {
     // Callers normally own a database snapshot transaction; direct internal
     // callers receive the same rollback guarantee without nesting transactions.
-    let transaction = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     let shared = crate::providers::shared_evidence::Snapshot::capture(conn, ID, &s.id)?;
     let inserted = write_session(conn, s, path)?;
     shared.ensure_unchanged(conn, &s.id)?;

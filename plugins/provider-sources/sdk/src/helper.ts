@@ -27,6 +27,7 @@ export async function terminateHelperTree(child: ChildProcess, closed: Promise<v
             await new Promise<void>((resolve, reject) => {
               const killer = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
               const limit = setTimeout(() => { killer.kill(); reject(new Error('Tree cleanup timed out')); }, 2000);
+              limit.unref?.();
               killer.once('error', () => { clearTimeout(limit); reject(new Error('Tree cleanup unavailable')); });
               killer.once('close', code => { clearTimeout(limit); if (code === 0) resolve(); else reject(new Error('Tree cleanup failed')); });
             });
@@ -37,7 +38,10 @@ export async function terminateHelperTree(child: ChildProcess, closed: Promise<v
         }
         await closed;
       })(),
-      new Promise<never>((_resolve, reject) => { deadline = setTimeout(() => reject(new Error('Helper cleanup timed out')), 3000); }),
+      new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error('Helper cleanup timed out')), 3000);
+        deadline.unref?.();
+      }),
     ]);
   } catch {
     // Release our handles even if a broken/escaping subprocess does not close
@@ -57,7 +61,11 @@ export async function helperRequest<T>(operation: string, args: Record<string, u
     const child = spawn(executable, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
     const decoder=new StringDecoder('utf8');
     let output = ''; let bytes = 0; let settled = false; let closed = false;
-    const childClosed = new Promise<void>(resolve => child.once('close', () => { closed = true; resolve(); }));
+    let resolveClosed!: () => void;
+    const childClosed = new Promise<void>(resolve => {
+      resolveClosed = resolve;
+      child.once('close', () => { closed = true; resolve(); });
+    });
     const finish = (error?: Error, value?: T) => {
       if (settled) return; settled = true;
       clearTimeout(timer); options.signal?.removeEventListener('abort', abort);
@@ -67,9 +75,20 @@ export async function helperRequest<T>(operation: string, args: Record<string, u
     };
     const abort = () => finish(new RelayHistoryError('Provider source helper operation cancelled', 'HISTORY_PLUGIN_CANCELLED'));
     const timer = setTimeout(() => finish(new RelayHistoryError('Provider source helper operation timed out', 'HISTORY_PLUGIN_TIMEOUT')), options.timeoutMs ?? 60_000);
+    timer.unref?.();
     options.signal?.addEventListener('abort', abort, { once: true });
-    child.on('error', () => finish(new RelayHistoryError('Provider source helper is unavailable; install its matching platform artifact', 'HISTORY_PLUGIN_BINARY_MISSING')));
-    child.stdin.on('error', () => finish(new RelayHistoryError('Provider source helper input failed', 'HISTORY_PLUGIN_PROTOCOL_FAILED')));
+    child.on('error', () => {
+      // When spawn fails (e.g. ENOENT), Node does not guarantee a 'close' event;
+      // mark closed immediately so cleanup never waits 3s or masks BINARY_MISSING.
+      if (child.pid === undefined) { closed = true; resolveClosed(); }
+      finish(new RelayHistoryError('Provider source helper is unavailable; install its matching platform artifact', 'HISTORY_PLUGIN_BINARY_MISSING'));
+    });
+    child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+      // An early-exiting helper may close stdin after writing a valid JSON error
+      // envelope to stdout; let the 'close' handler inspect stdout instead of racing.
+      if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') return;
+      finish(new RelayHistoryError('Provider source helper input failed', 'HISTORY_PLUGIN_PROTOCOL_FAILED'));
+    });
     // Never forward arbitrary stderr, which could contain auth or history.
     child.stderr.resume();
     child.stdout.on('data', (chunk: Buffer) => {

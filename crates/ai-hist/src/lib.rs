@@ -30,6 +30,7 @@ mod catalog_owner;
 mod ingest;
 mod relationship_capture;
 workspace_mod!(diagnostics);
+workspace_mod!(discovery_state);
 workspace_mod!(history_search);
 workspace_mod!(paths);
 workspace_mod!(discover);

@@ -48,6 +48,7 @@ mod history_prompts;
 pub(crate) mod hook;
 pub(crate) mod hydrate;
 mod images;
+pub(crate) mod stamp_hash;
 use history_prompts::retire_claude_history_row;
 mod raw_facts;
 pub(crate) use images::image_markdown;
@@ -154,6 +155,7 @@ pub(crate) mod path_capture;
 #[cfg(test)]
 pub(crate) mod state_work;
 mod sweep_phases;
+mod sweep_preflight;
 pub(crate) use path_capture::{reconcile_pending, sync_facade_tick};
 // After `sync_note!`, which it uses.
 mod codex_history;
@@ -403,10 +405,6 @@ pub fn sync_tick_at(
 /// add a data source. Cached remote catalog reads remain available.
 pub fn sync_scoped_at(db_path: &Path, scope: SessionScope) -> Result<bool> {
     let _output = output::Scope::enter(true);
-    sync_scope_exclusive(db_path, scope)
-}
-
-fn sync_scope_exclusive(db_path: &Path, scope: SessionScope) -> Result<bool> {
     sync_scope_with_connectors(db_path, scope, &remote::SourceConnectorSelection::default())
 }
 
@@ -1113,10 +1111,9 @@ impl DestinationSnapshot {
         // the baseline while the carried counts still hold it). A savepoint
         // nests inside a caller's transaction and opens a deferred one
         // otherwise; this only reads, so releasing it commits nothing.
-        conn.execute_batch("SAVEPOINT destination_advance")?;
-        let advanced = self.advanced_in_snapshot(conn);
-        conn.execute_batch("RELEASE destination_advance")?;
-        advanced
+        crate::store::with_savepoint(conn, "destination_advance", |conn| {
+            self.advanced_in_snapshot(conn)
+        })
     }
 
     fn advanced_in_snapshot(mut self, conn: &Connection) -> Result<Option<Self>> {
@@ -2042,23 +2039,7 @@ fn sync_basic(
     // symlink, so each volume is checked. Checkpoints write a temp file into
     // the state's directory and rename it over the state, so that directory --
     // not a symlinked state's target -- is the one measured.
-    let state_dir = match state_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    for written in [db_path, state_dir] {
-        if let Some(free) = free_bytes(written) {
-            if free < FREE_SPACE_FLOOR_BYTES {
-                anyhow::bail!(
-                    "only {} free on the volume holding {} (need {}). \
-                     Free space before syncing: a write that fails partway can leave torn state.",
-                    human_bytes(free),
-                    written.display(),
-                    human_bytes(FREE_SPACE_FLOOR_BYTES)
-                );
-            }
-        }
-    }
+    sweep_preflight::preflight_free_space(db_path, &state_path)?;
     let (mut state, state_stamp) = load_sync_state_stamped(&state_path);
     let mut checkpoints = SweepCheckpoints::new(&state_path, &state, state_stamp);
     let mut coverage = SweepCoverage::default();
@@ -2183,21 +2164,7 @@ fn sync_basic(
             },
         );
     }
-    if let Err(error) = crate::store::refresh_planner_statistics(conn) {
-        sync_note!("  [sync] planner statistics not refreshed: {error:#}");
-    }
-    // Fold the WAL back into the database now that the writes are done.
-    // Left unchecked the WAL grows without bound (156MB observed in the wild).
-    let checkpoint = checkpoint_after_sweep(conn, db_path, WAL_TRUNCATE_BYTES);
-    if checkpoint.wal_bytes > WAL_WARN_BYTES {
-        eprintln!(
-            "ai-hist: WAL is {} after checkpointing -- a long-lived reader is \
-             pinning an old snapshot; run `ai-hist doctor`",
-            human_bytes(checkpoint.wal_bytes)
-        );
-    }
-    sync_note!("  [rust-sync] +{total_inserted} rows");
-    sweep_phases::note_total(conn)?;
+    sweep_preflight::finish_sweep_wal_and_stats(conn, db_path, total_inserted)?;
     Ok(true)
 }
 
@@ -5585,10 +5552,7 @@ fn repair_codex_rollout_user_messages(
     // tool, and file-edit evidence is retained and idempotently upserted.
     // The sweep's own per-rollout `SweepWrite` is that transaction when it is
     // open, and it never commits part way through a rollout.
-    let tx = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let tx = crate::store::immediate_transaction_if_autocommit(conn)?;
     crate::store::retire_evidence_share(
         conn,
         "session_events",
@@ -11093,7 +11057,7 @@ fn upsert_session_inner(
          {assistant_text}, \
          {raw_path_sql}, \
          parser_version = excluded.parser_version, \
-         discovery_state = 'full'"
+         {}", crate::discovery_state::CATALOG_FULL_UPSERT_ASSIGN
         ),
     )?
     .execute(
@@ -11501,7 +11465,7 @@ fn sync_cursor_with_hooks_in(
         .with_context(|| format!("prepare Cursor transcripts from {}", root.display()))?;
     // Match rollback to the source-wide checkpoint boundary: replaying committed
     // prompts after a file's mtime changes can duplicate them.
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let mut inserted = 0;
     let mut cursor_state = prepared.cursor_state;
     for mut transcript in prepared.transcripts {
@@ -12694,7 +12658,7 @@ fn index_muse_tree(
     session_id: &str,
 ) -> Result<(MuseIngestOutcome, usize)> {
     // A failed write drops `tx`, which rolls the whole tree back.
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let before = muse_history_rows(&tx, session_id)?;
     let outcome = ingest_muse_session_tree(&tx, parsed, transcript, Some(children))?;
     let after = muse_history_rows(&tx, session_id)?;
@@ -13985,7 +13949,7 @@ fn sync_grok_in(
                 // One session directory is one transaction: its evidence is
                 // replaced, not merged, and a reader must never see the gap
                 // between the two halves of that.
-                let tx = conn.unchecked_transaction()?;
+                let tx = crate::store::immediate_transaction(conn)?;
                 let outcome = ingest_grok_session(&tx, &session, &raw_path)?;
                 walk.inserted += outcome.prompts;
                 tx.commit()?;

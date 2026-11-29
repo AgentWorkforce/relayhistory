@@ -481,7 +481,7 @@ pub(crate) fn sync(
                 let result = (|| -> Result<usize> {
                     let acquired = capture(roots, &state_db, &thread.id)?;
                     let captured = decode(&acquired)?;
-                    let tx = conn.unchecked_transaction()?;
+                    let tx = crate::store::immediate_transaction(conn)?;
                     let count = reconcile(&tx, &captured, &state_db, true)?;
                     tx.commit()?;
                     Ok(count)

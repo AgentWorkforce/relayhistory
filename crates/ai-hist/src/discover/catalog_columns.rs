@@ -32,6 +32,7 @@ pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     let project_key_merge = crate::store::project_key_merge_sql();
     let lifecycle_insert = crate::session_lifecycle::insert_sql("?23");
     let lifecycle_merge = crate::session_lifecycle::upsert_merge_sql("?23");
+    let discovery_state_assign = crate::discovery_state::CATALOG_SHALLOW_UPSERT_ASSIGN;
     format!(
         "INSERT INTO sessions \
          (session_id, source, cwd, git_branch, first_activity_ms, last_activity_ms, \
@@ -82,9 +83,7 @@ pub(super) static UPSERT_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
          initial_commit = COALESCE(excluded.initial_commit, sessions.initial_commit), \
          workspace_roots_json = COALESCE(excluded.workspace_roots_json, sessions.workspace_roots_json), \
          source_stamp = COALESCE(excluded.source_stamp, sessions.source_stamp), \
-         discovery_state = CASE \
-             WHEN sessions.discovery_state IS NULL OR sessions.discovery_state = 'full' \
-             THEN 'full' ELSE 'shallow' END \
+         {discovery_state_assign} \
          RETURNING {SESSION_COLUMNS}"
     )
 });

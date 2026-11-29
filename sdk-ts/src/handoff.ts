@@ -12,6 +12,7 @@ import type {
 import {
   CATALOG_SOURCES,
   ConnectorNotConfiguredError,
+  ConnectorFailureError,
   InvalidArgumentError,
   RelayHistoryError,
   SessionNotFoundError,
@@ -27,12 +28,32 @@ import {
   hydrateSession,
   listSessionCatalogPage,
 } from './operations.js';
-import { discoverSourcePlugins } from './source-plugins.js';
+import { discoverSourcePlugins, throwIfSourceAborted } from './source-plugins.js';
 
 export const HANDOFF_CONTRACT_VERSION = 1;
 export const MAX_HANDOFF_INTENT_CHARS = 4000;
 const HANDOFF_DISCOVERY_ATTEMPTS = 2;
+const HANDOFF_RETRY_BACKOFF_MS = 25;
 const HANDOFF_INTENT_TRUNCATION_MARKER = '…';
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ConnectorFailureError('Source acquisition cancelled', 'SOURCE_ACQUISITION_CANCELLED'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ConnectorFailureError('Source acquisition cancelled', 'SOURCE_ACQUISITION_CANCELLED'));
+    };
+    // Intentionally keep this short backoff timer ref'd: between discovery
+    // attempts there is no other active handle keeping Node alive.
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function continuationIntent(
   source: CatalogSource,
@@ -86,6 +107,7 @@ export interface ResumeHandoffOptions {
   dbPath?: string;
   plugins?: HistoryPluginRegistry;
   acquisitionTimeoutMs?: number;
+  signal?: AbortSignal;
   /** Per-evidence-kind page size. Default 200, maximum 1000. */
   limit?: number;
   cursor?: ResumeHandoffCursor;
@@ -283,6 +305,7 @@ export async function resumeHandoff(
 ): Promise<ResumeHandoffResult> {
   validateIdentity(source, sessionId);
   const limit = validateLimit(options.limit);
+  throwIfSourceAborted(options.signal);
   let hydration: Awaited<ReturnType<typeof hydrateSession>>;
   try {
     const sourceConnectors = ['cloud'];
@@ -294,6 +317,10 @@ export async function resumeHandoff(
       let refreshed = false;
       let discoveryFailure: RelayHistoryError | undefined;
       for (let attempt = 0; attempt < HANDOFF_DISCOVERY_ATTEMPTS; attempt += 1) {
+        throwIfSourceAborted(options.signal);
+        if (attempt > 0) {
+          await waitAbortable(HANDOFF_RETRY_BACKOFF_MS * attempt, options.signal);
+        }
         const attemptFailures: RelayHistoryError[] = [];
         const refresh = await discoverSourcePlugins(options.plugins, {
           dbPath: options.dbPath,
@@ -301,6 +328,7 @@ export async function resumeHandoff(
           sources: [source],
           sessionId,
           acquisitionTimeoutMs: options.acquisitionTimeoutMs,
+          signal: options.signal,
           onUnavailable: (_connector, error) => { attemptFailures.push(error); },
         });
         refreshed = refresh.some((run) => run.observations.some(
@@ -347,6 +375,7 @@ export async function resumeHandoff(
       // authorize a teammate handoff.
       sourceConnectors,
       acquisitionTimeoutMs: options.acquisitionTimeoutMs,
+      signal: options.signal,
     });
   } catch (error) {
     if (
@@ -369,6 +398,7 @@ export async function resumeHandoff(
     throw error;
   }
 
+  throwIfSourceAborted(options.signal);
   const [allPrompts, eventsPage, toolCallsPage, fileEditsPage, catalogMatchesResult] = await Promise.all([
     getSession(sessionId, { source, dbPath: options.dbPath }),
     getSessionEventsPage(sessionId, {

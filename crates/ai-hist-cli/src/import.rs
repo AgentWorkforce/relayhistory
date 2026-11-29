@@ -68,3 +68,35 @@ pub(crate) fn import_history(conn: &Connection, path: &Path, dry_run: bool) -> R
     println!("Imported from {}: {}", path.display(), parts.join(", "));
     Ok(())
 }
+
+fn load_jsonl_entries(path: &Path) -> Result<Vec<HistoryEntry>> {
+    let reader: Box<dyn Read> = if path.extension().and_then(|s| s.to_str()) == Some("gz") {
+        Box::new(GzDecoder::new(fs::File::open(path)?))
+    } else {
+        Box::new(fs::File::open(path)?)
+    };
+    let mut entries = Vec::new();
+    for line in BufReader::new(reader).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut value: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let prompt = value
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if prompt.is_empty() {
+            continue;
+        }
+        if value.get("prompt_hash").is_none() {
+            value["prompt_hash"] = json!(prompt_hash(&prompt));
+        }
+        entries.push(serde_json::from_value(value)?);
+    }
+    Ok(entries)
+}

@@ -66,10 +66,7 @@ pub(super) fn untimed(
         },
     )?;
     if complete {
-        conn.execute(
-            "UPDATE sessions SET discovery_state='full' WHERE source='vtcode' AND session_id=?1",
-            [sid],
-        )?;
+        crate::discovery_state::promote_local_session(conn, ID, sid)?;
         if let Some(prior) = prior {
             refresh_shared(conn, sid, prior)?;
         } else {

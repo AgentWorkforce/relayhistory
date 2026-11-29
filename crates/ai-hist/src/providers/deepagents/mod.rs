@@ -154,7 +154,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
                 .map(|native| storage::identity(ctx.roots, &path, native))
                 .collect::<Vec<_>>();
             let retirement = (|| -> Result<()> {
-                let tx = ctx.conn.unchecked_transaction()?;
+                let tx = crate::store::immediate_transaction(ctx.conn)?;
                 normalize::retire_deleted(&tx, &path, &ids)?;
                 tx.commit()?;
                 Ok(())

@@ -117,16 +117,17 @@ fn copy_catalog_row(conn: &Connection, legacy_sid: &str, sid: &str) -> Result<()
 }
 
 fn merge_catalog_metadata(conn: &Connection, legacy_sid: &str, sid: &str) -> Result<()> {
+    let discovery_state_merge = crate::discovery_state::MIGRATE_CATALOG_MERGE_ASSIGN;
     conn.execute(
-        "UPDATE sessions SET \
-         first_prompt = COALESCE(first_prompt, (SELECT first_prompt FROM sessions WHERE source=?1 AND session_id=?2)), \
-         last_assistant_text = COALESCE(last_assistant_text, (SELECT last_assistant_text FROM sessions WHERE source=?1 AND session_id=?2)), \
-         title = COALESCE(title, (SELECT title FROM sessions WHERE source=?1 AND session_id=?2)), \
-         agent_name = COALESCE(agent_name, (SELECT agent_name FROM sessions WHERE source=?1 AND session_id=?2)), \
-         discovery_state = CASE WHEN discovery_state='full' \
-             OR (SELECT discovery_state FROM sessions WHERE source=?1 AND session_id=?2)='full' \
-             THEN 'full' ELSE discovery_state END \
-         WHERE source=?1 AND session_id=?3",
+        &format!(
+            "UPDATE sessions SET \
+             first_prompt = COALESCE(first_prompt, (SELECT first_prompt FROM sessions WHERE source=?1 AND session_id=?2)), \
+             last_assistant_text = COALESCE(last_assistant_text, (SELECT last_assistant_text FROM sessions WHERE source=?1 AND session_id=?2)), \
+             title = COALESCE(title, (SELECT title FROM sessions WHERE source=?1 AND session_id=?2)), \
+             agent_name = COALESCE(agent_name, (SELECT agent_name FROM sessions WHERE source=?1 AND session_id=?2)), \
+             {discovery_state_merge} \
+             WHERE source=?1 AND session_id=?3"
+        ),
         [ID, legacy_sid, sid],
     )?;
     Ok(())

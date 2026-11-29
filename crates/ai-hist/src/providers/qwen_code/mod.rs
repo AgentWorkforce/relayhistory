@@ -185,7 +185,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             {
                 return Ok((0, true));
             }
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let n = normalize::write(&tx, &captured.payload)?;
             tx.commit()?;
             Ok((n, captured.payload["partial"] == true))

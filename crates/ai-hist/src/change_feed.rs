@@ -1003,7 +1003,7 @@ impl Changes {
         // pass could empty the window the cut describes, and an empty window
         // read as "nothing left" would jump the position to the head over
         // changes still below it -- which a later commit then skips for good.
-        let snapshot = self.conn.unchecked_transaction()?;
+        let snapshot = crate::store::read_snapshot(&self.conn)?;
         loop {
             let lo = self.position.revision;
             if lo >= hi {
@@ -1210,7 +1210,7 @@ fn resolve_start_and_head(
     consumer: Option<&str>,
     kinds: &KindSet,
 ) -> Result<(Watermark, Watermark, Option<Watermark>), Error> {
-    let snapshot = conn.unchecked_transaction().map_err(Error::sql)?;
+    let snapshot = crate::store::read_snapshot(conn).map_err(Error::sql)?;
     let cursor = match consumer {
         Some(name) => read_cursor(&snapshot, name).map_err(Error::query)?,
         None => None,

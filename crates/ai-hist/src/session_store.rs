@@ -920,7 +920,7 @@ impl SessionStore {
         opts: SessionQuery,
     ) -> Result<Option<SessionEvidence>, Error> {
         let conn = self.read_conn()?;
-        let tx = conn.unchecked_transaction().map_err(Error::sql)?;
+        let tx = crate::store::read_snapshot(&conn).map_err(Error::sql)?;
         let source = r.source();
         let name = source.as_str();
         let include_text = opts.include_text;

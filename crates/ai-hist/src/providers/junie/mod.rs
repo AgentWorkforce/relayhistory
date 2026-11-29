@@ -206,7 +206,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         let run = || -> Result<(usize, bool)> {
             let capture =
                 storage::capture_with_index(Path::new(&candidate.locator), &context, &indexes)?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let n = normalize::write(&tx, &capture.payload)?;
             if capture.payload["partial"] != true {
                 project::record_complete_capture(

@@ -49,7 +49,12 @@ impl SessionStore {
                  session_id TEXT NOT NULL,
                  name TEXT NOT NULL,
                  PRIMARY KEY (source, session_id)
-             )",
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_registered_agent_names
+             AFTER DELETE ON sessions BEGIN
+                 DELETE FROM registered_agent_names
+                 WHERE source = OLD.source AND session_id = OLD.session_id;
+             END;",
         )
         .map_err(Error::sql)?;
         let source_name = source.as_str();

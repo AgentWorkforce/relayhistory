@@ -1,10 +1,7 @@
 import { nativeCall } from './native.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { access, cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -15,13 +12,12 @@ import {
   beginHistoryExport, closeHistoryExport,
   canonicalDeliveryJson, DEFAULT_DELIVERY_LIMITS, deliveryBatchDigest, deliveryDigest,
   deliveryRecordDigest, exportHistory,
-  HistoryDeliveryError, HistoryPluginRegistry, loadHistoryPlugins, readHistoryExportPage,
+  HistoryPluginRegistry, loadHistoryPlugins, readHistoryExportPage,
   parseDeliveryConflict, recoverDeliveryConflict,
   type HistoryDestination, type HistoryExportBatch, type HistoryExportSelection,
 } from './index.js';
 
 const run = promisify(execFile);
-const sdkRoot = fileURLToPath(new URL('../', import.meta.url));
 const sdkModule = new URL('./index.js', import.meta.url).href;
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const selection: HistoryExportSelection = { all_sources: false, sources: ['claude'], sessions: [], kinds: ['history'], excluded_sessions: [] };
@@ -432,9 +428,17 @@ test('an abandoned export snapshot is released when its TTL elapses, with no fur
       };
       try { await ready; } finally { clearTimeout(timer); }
       assert.equal(checkpoint(1).busy, 1, 'a live snapshot holds the checkpoint back');
-      await pause(3_000);
+      const deadline = Date.now() + 4_000;
+      let probe = 2;
+      let busy = 1;
+      do {
+        await pause(50);
+        assert.equal(holder.exitCode, null, 'the holder process is still running');
+        busy = checkpoint(probe++).busy;
+        if (busy === 0) break;
+      } while (Date.now() < deadline);
       assert.equal(holder.exitCode, null, 'the holder process is still running');
-      assert.equal(checkpoint(2).busy, 0, 'the expired snapshot still holds its read transaction');
+      assert.equal(busy, 0, 'the expired snapshot still holds its read transaction');
     } finally { holder.kill(); writer.close(); }
   });
 });

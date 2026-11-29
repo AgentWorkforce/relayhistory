@@ -174,19 +174,12 @@ fn upsert_with(
     previews: PreviewWrite,
     keep_catalog_locator: bool,
 ) -> Result<()> {
-    let savepoint = if conn.is_autocommit() {
-        Some(conn.unchecked_transaction()?)
-    } else {
-        None
-    };
-    let result = upsert_inner(conn, observation, previews, keep_catalog_locator);
-    match (savepoint, result) {
-        (Some(tx), Ok(())) => {
-            tx.commit()?;
-            Ok(())
-        }
-        (_, result) => result,
+    let tx = crate::store::immediate_transaction_if_autocommit(conn)?;
+    upsert_inner(conn, observation, previews, keep_catalog_locator)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
+    Ok(())
 }
 
 fn upsert_inner(
@@ -198,11 +191,12 @@ fn upsert_inner(
     let k = &observation.key;
     k.validate()?;
     ensure!(
-        ["available", "unavailable", "withdrawn"].contains(&observation.access_state.as_str()),
+        crate::discovery_state::AccessState::parse_strict(&observation.access_state).is_some(),
         "invalid observation access state"
     );
     ensure!(
-        ["shallow", "full"].contains(&observation.discovery_state.as_str()),
+        crate::discovery_state::PersistedDiscoveryState::parse_strict(&observation.discovery_state)
+            .is_some(),
         "invalid observation discovery state"
     );
     // An observation that changes nothing but `updated_ms` is not written:
@@ -252,6 +246,7 @@ fn upsert_inner(
             observation.last_assistant_text.as_deref(),
         ),
     };
+    let discovery_state_assign = crate::discovery_state::OBSERVATION_UPSERT_ASSIGN;
     let written = conn.execute(
         &format!(
             "INSERT INTO session_observations( \
@@ -260,7 +255,7 @@ fn upsert_inner(
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?) \
              ON CONFLICT(source,session_id,location,connector_id,connector_instance) DO UPDATE SET \
              raw_locator=excluded.raw_locator,source_stamp=excluded.source_stamp, \
-             discovery_state=CASE WHEN session_observations.discovery_state='full' THEN 'full' ELSE excluded.discovery_state END, \
+             {discovery_state_assign}, \
              access_state=excluded.access_state,updated_ms=excluded.updated_ms,{preview_set} \
              WHERE session_observations.raw_locator IS NOT excluded.raw_locator \
              OR session_observations.source_stamp IS NOT excluded.source_stamp \
@@ -290,20 +285,49 @@ fn upsert_inner(
 }
 
 /// Withdrawal is an access change, not deletion of cached evidence or provenance.
+///
+/// Updates `access_state` atomically in a single `UPDATE ... WHERE access_state IS NOT ?`
+/// inside an `IMMEDIATE` transaction so concurrent updates to `raw_locator`,
+/// `source_stamp`, or `discovery_state` are never clobbered.
 pub fn set_access(conn: &Connection, key: &ObservationKey, state: &str) -> Result<()> {
-    if let Some(mut observation) = get(conn, key)? {
-        observation.access_state = state.into();
-        observation.updated_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis() as i64;
-        upsert_preserving_previews(conn, &observation)?;
+    key.validate()?;
+    let access = crate::discovery_state::AccessState::parse_strict(state)
+        .ok_or_else(|| anyhow::anyhow!("invalid observation access state"))?;
+    let tx = crate::store::immediate_transaction_if_autocommit(conn)?;
+    let updated_ms = crate::now_ms();
+    let written = conn.execute(
+        "UPDATE session_observations \
+         SET access_state = ?1, updated_ms = ?2 \
+         WHERE source = ?3 AND session_id = ?4 AND location = ?5 \
+           AND connector_id = ?6 AND connector_instance = ?7 \
+           AND access_state IS NOT ?1",
+        params![
+            access.as_str(),
+            updated_ms,
+            key.source,
+            key.session_id,
+            key.location.as_str(),
+            key.connector_id,
+            key.connector_instance,
+        ],
+    )?;
+    if written > 0 {
+        refresh_projection(conn, key)?;
+        bump_revision(conn, key)?;
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
     }
     Ok(())
 }
 
 fn refresh_projection(conn: &Connection, key: &ObservationKey) -> Result<()> {
-    conn.execute("INSERT INTO session_presences(source,session_id,location,raw_locator,source_stamp,discovery_state) SELECT source,session_id,location,raw_locator,source_stamp,CASE WHEN EXISTS(SELECT 1 FROM session_observations o WHERE o.source=?1 AND o.session_id=?2 AND o.location=?3 AND o.discovery_state='full') OR EXISTS(SELECT 1 FROM session_presences p WHERE p.source=?1 AND p.session_id=?2 AND p.location=?3 AND p.discovery_state='full') THEN 'full' ELSE discovery_state END FROM session_observations WHERE source=?1 AND session_id=?2 AND location=?3 ORDER BY connector_id='legacy-unknown',access_state!='available',connector_id,connector_instance LIMIT 1 ON CONFLICT(source,session_id,location) DO UPDATE SET raw_locator=excluded.raw_locator,source_stamp=excluded.source_stamp,discovery_state=excluded.discovery_state",params![key.source,key.session_id,key.location.as_str()])?;
-    Ok(())
+    crate::discovery_state::refresh_presence_projection(
+        conn,
+        &key.source,
+        &key.session_id,
+        key.location,
+    )
 }
 
 pub fn checkpoint(
@@ -318,11 +342,7 @@ pub fn write_checkpoint(
     key: &ObservationKey,
     checkpoint: &ObservationCheckpoint,
 ) -> Result<()> {
-    let transaction = if conn.is_autocommit() {
-        Some(conn.unchecked_transaction()?)
-    } else {
-        None
-    };
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     write_checkpoint_inner(conn, key, checkpoint)?;
     if let Some(transaction) = transaction {
         transaction.commit()?;
@@ -346,11 +366,7 @@ fn write_checkpoint_inner(
 /// Replace one successful snapshot as independent records, so a long
 /// transcript is many evidence rows rather than one oversized one.
 pub fn save_evidence(conn: &Connection, key: &ObservationKey, payload: &Value) -> Result<()> {
-    let transaction = if conn.is_autocommit() {
-        Some(conn.unchecked_transaction()?)
-    } else {
-        None
-    };
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     save_evidence_inner(conn, key, payload)?;
     if let Some(transaction) = transaction {
         transaction.commit()?;

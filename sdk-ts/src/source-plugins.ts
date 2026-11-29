@@ -76,8 +76,9 @@ async function acquire<T>(
   let rejectAborted!: (reason: unknown) => void;
   const aborted = new Promise<never>((_resolve, reject) => { rejectAborted = reject; });
   const stop = (code: string) => {
-    // Settle the boundary before notifying helper listeners so cancellation and
-    // timeout keep their distinct codes regardless of helper rejection order.
+    // Settle `aborted` before triggering `controller.abort()` so timeout and
+    // cancellation keep their distinct codes even when a synchronous abort
+    // listener rejects `run(...)` immediately. Both run in the same turn.
     rejectAborted(new ConnectorFailureError(
       code === 'SOURCE_ACQUISITION_TIMEOUT' ? 'Source acquisition timed out' : 'Source acquisition cancelled', code));
     controller.abort();

@@ -54,7 +54,7 @@ use cursors::{forget_cursors, observation_keys};
 use recovery::Recovery;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -231,7 +231,13 @@ impl SessionStore {
             let mut pending = targets.iter().peekable();
             while pending.peek().is_some() {
                 check_capture_cancelled().map_err(Error::sync)?;
-                forget_batch(&mut conn, &mut pending, &mut report).map_err(Error::query)?;
+                forget_batch(
+                    &mut conn,
+                    &mut pending,
+                    opts.include_unrecoverable,
+                    &mut report,
+                )
+                .map_err(Error::query)?;
             }
             let usage = diagnostics::read_page_usage(&conn).map_err(Error::sql)?;
             report.reclaimable_bytes = usage.free_bytes();
@@ -358,88 +364,22 @@ struct Target {
     key: Key,
     /// Transcripts its parents' relationships name for it.
     child_locators: Vec<String>,
-    /// Delegating parents that stay, whose checkpoints vouch for this child.
-    kept_parents: Vec<Key>,
+    /// Catalogued ancestors whose hydration checkpoints must be invalidated
+    /// atomically when this target is forgotten: both surviving `kept_parents`
+    /// and any catalogued ancestors of a catalog-less child that are also in
+    /// the forget set (so neither child-before-parent batching nor a concurrent
+    /// local `hydrate(parent)` between batches can leave a parent with a `full`
+    /// checkpoint after its child's evidence is gone).
+    invalidated_ancestors: Vec<Key>,
+    /// Catalogued ancestors whose local-only recoverability this target depends
+    /// on (both `invalidated_ancestors` and any other catalogued ancestors of a
+    /// catalog-less child). Revalidated under `IMMEDIATE` so foreign evidence
+    /// arriving on an ancestor after `plan()` never orphans a child or demotes
+    /// a foreign parent.
+    local_ancestors: Vec<Key>,
 }
 
-/// Delegation edges: parent to child and back, with the child's transcript.
-#[derive(Default)]
-struct Family {
-    children: HashMap<Key, Vec<Key>>,
-    parents: HashMap<Key, Vec<Key>>,
-    locators: HashMap<Key, Vec<String>>,
-}
-
-impl Family {
-    fn load(conn: &Connection) -> anyhow::Result<Self> {
-        let mut family = Family::default();
-        let mut statement = conn.prepare(
-            "SELECT source, parent_session_id, child_session_id, evidence_locator \
-             FROM session_relationships \
-             WHERE relationship = ? AND child_session_id IS NOT NULL",
-        )?;
-        let mut rows = statement.query([crate::relationships::RELATIONSHIP_DELEGATED])?;
-        while let Some(row) = rows.next()? {
-            let source: String = row.get(0)?;
-            let parent = (source.clone(), row.get::<_, String>(1)?);
-            let child = (source, row.get::<_, String>(2)?);
-            if parent == child {
-                continue;
-            }
-            if let Some(locator) = row.get::<_, Option<String>>(3)? {
-                family
-                    .locators
-                    .entry(child.clone())
-                    .or_default()
-                    .push(locator);
-            }
-            family
-                .children
-                .entry(parent.clone())
-                .or_default()
-                .push(child.clone());
-            family.parents.entry(child).or_default().push(parent);
-        }
-        Ok(family)
-    }
-
-    /// The nearest catalogued ancestors of `key`: up through its parents,
-    /// stopping on each path at the first catalogued session.
-    fn catalogued_ancestors(&self, key: &Key, catalog: &HashSet<Key>) -> Vec<Key> {
-        let mut found = Vec::new();
-        let mut visited = HashSet::from([key.clone()]);
-        let mut frontier = vec![key.clone()];
-        while let Some(node) = frontier.pop() {
-            for parent in self.parents.get(&node).into_iter().flatten() {
-                if !visited.insert(parent.clone()) {
-                    continue;
-                }
-                if catalog.contains(parent) {
-                    found.push(parent.clone());
-                } else {
-                    frontier.push(parent.clone());
-                }
-            }
-        }
-        found
-    }
-
-    /// `start` and every descendant reached through children `descend`
-    /// admits.
-    fn closure(&self, start: BTreeSet<Key>, descend: impl Fn(&Key) -> bool) -> BTreeSet<Key> {
-        let mut reached = start;
-        let mut frontier: Vec<Key> = reached.iter().cloned().collect();
-        while let Some(node) = frontier.pop() {
-            for child in self.children.get(&node).into_iter().flatten() {
-                if !reached.contains(child) && descend(child) {
-                    reached.insert(child.clone());
-                    frontier.push(child.clone());
-                }
-            }
-        }
-        reached
-    }
-}
+use recovery::Family;
 
 /// The sessions to forget, in key order, and how many in scope holding
 /// evidence were skipped as unrecoverable.
@@ -461,11 +401,24 @@ fn plan(
     let mut targets = Vec::with_capacity(forget.len());
     for key in &forget {
         let child_locators = family.locators.get(key).cloned().unwrap_or_default();
-        let kept_parents = recovery.kept_parents(key, &child_locators, &forget, &scope)?;
+        let mut invalidated_ancestors =
+            recovery.kept_parents(key, &child_locators, &forget, &scope)?;
+        let mut local_ancestors = invalidated_ancestors.clone();
+        if !catalog.contains(key) {
+            for ancestor in recovery.vouching_ancestors(key, &child_locators)? {
+                if forget.contains(&ancestor) && !invalidated_ancestors.contains(&ancestor) {
+                    invalidated_ancestors.push(ancestor.clone());
+                }
+                if !local_ancestors.contains(&ancestor) {
+                    local_ancestors.push(ancestor);
+                }
+            }
+        }
         targets.push(Target {
             key: key.clone(),
             child_locators,
-            kept_parents,
+            invalidated_ancestors,
+            local_ancestors,
         });
     }
     Ok((targets, skipped))
@@ -497,6 +450,7 @@ fn scope(
 fn forget_batch<'a>(
     conn: &mut Connection,
     pending: &mut std::iter::Peekable<impl Iterator<Item = &'a Target>>,
+    include_unrecoverable: bool,
     report: &mut ForgetReport,
 ) -> anyhow::Result<()> {
     let Some(source) = pending.peek().map(|target| target.key.0.clone()) else {
@@ -526,6 +480,16 @@ fn forget_batch<'a>(
         let Some(target) = pending.next() else {
             break;
         };
+        // Revalidate under IMMEDIATE: a remote connector or plugin intake does
+        // not hold `SyncRunLock` and may have attached foreign evidence to this
+        // session or to a catalogued ancestor after `plan()` ran or between
+        // earlier batches.
+        if !include_unrecoverable && target_has_foreign_evidence(&tx, target)? {
+            if recovery::holds_evidence(&tx, &target.key)? {
+                report.skipped_unrecoverable += 1;
+            }
+            continue;
+        }
         let removed = forget_session(&tx, target, &cursor_sources)?;
         rows += removed.rows();
         if removed.changed {
@@ -547,6 +511,20 @@ fn forget_batch<'a>(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Whether `target` or any catalogued ancestor whose local recoverability it
+/// depends on now has remote or plugin-supplied evidence.
+fn target_has_foreign_evidence(tx: &Connection, target: &Target) -> anyhow::Result<bool> {
+    if recovery::has_foreign_evidence(tx, &target.key)? {
+        return Ok(true);
+    }
+    for ancestor in &target.local_ancestors {
+        if recovery::has_foreign_evidence(tx, ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Default)]
@@ -580,10 +558,12 @@ fn forget_session(
         changed: false,
     };
     let mut state = forget_hydration_state(tx, target, cursor_sources)?;
-    // A kept parent's checkpoint vouches for this child's evidence too. Without
-    // it, and marked shallow like any session missing evidence, the parent's
-    // next hydration re-reads its related transcripts.
-    for (parent_source, parent_id) in &target.kept_parents {
+    // A delegating parent's checkpoint vouches for this child's evidence too.
+    // Invalidating every kept or co-planned ancestor atomically inside this
+    // IMMEDIATE transaction ensures neither child-before-parent batching nor a
+    // concurrent `hydrate(parent)` between batches can strand a parent at
+    // `full` with missing child evidence.
+    for (parent_source, parent_id) in &target.invalidated_ancestors {
         delete_rows(
             tx,
             "session_hydration_checkpoints",
@@ -652,25 +632,7 @@ fn forget_hydration_state(
 
 /// Set the session's catalog rows to `shallow`; the number of rows changed.
 fn mark_shallow(tx: &Connection, source: &str, session_id: &str) -> anyhow::Result<u64> {
-    let mut changed = tx
-        .prepare_cached(
-            "UPDATE sessions SET discovery_state = 'shallow' \
-             WHERE source = ? AND session_id = ? AND discovery_state IS NOT 'shallow'",
-        )?
-        .execute(params![source, session_id])? as u64;
-    changed += tx
-        .prepare_cached(
-            "UPDATE session_presences SET discovery_state = 'shallow' \
-             WHERE source = ? AND session_id = ? AND discovery_state IS NOT 'shallow'",
-        )?
-        .execute(params![source, session_id])? as u64;
-    changed += tx
-        .prepare_cached(
-            "UPDATE session_observations SET discovery_state = 'shallow', updated_ms = ? \
-             WHERE source = ? AND session_id = ? AND discovery_state = 'full'",
-        )?
-        .execute(params![crate::now_ms(), source, session_id])? as u64;
-    Ok(changed)
+    crate::discovery_state::demote_session_to_shallow(tx, source, session_id)
 }
 
 /// New observation revisions fence an acquisition that started before this:

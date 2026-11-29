@@ -28,7 +28,7 @@ impl SessionStore {
     /// Persist the returned generation only after refreshing the named sessions.
     pub fn retention_changes_since(&self, generation: u64) -> Result<RetentionChanges, Error> {
         let conn = self.read_conn()?;
-        let tx = conn.unchecked_transaction().map_err(Error::sql)?;
+        let tx = crate::store::read_snapshot(&conn).map_err(Error::sql)?;
         let head = super::generation::read(&tx).map_err(Error::query)?;
         let sessions = read(&tx, generation, head).map_err(Error::query)?;
         tx.commit().map_err(Error::sql)?;

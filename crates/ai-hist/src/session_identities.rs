@@ -171,7 +171,7 @@ impl SessionStore {
         roots: &[SessionIdentity],
     ) -> std::result::Result<Vec<SessionIdentity>, Error> {
         let conn = self.read_conn()?;
-        let tx = conn.unchecked_transaction().map_err(Error::sql)?;
+        let tx = crate::store::read_snapshot(&conn).map_err(Error::sql)?;
         delegated_descendants(&tx, roots).map_err(Error::query)
     }
 
@@ -332,7 +332,7 @@ pub(crate) fn identity_exists(conn: &Connection, source: &str, session_id: &str)
         return Ok(false);
     }
     if conn.is_autocommit() {
-        let snapshot = conn.unchecked_transaction()?;
+        let snapshot = crate::store::read_snapshot(conn)?;
         let found = probe_identity(&snapshot, source, session_id)?;
         snapshot.commit()?;
         return Ok(found);
@@ -371,7 +371,7 @@ pub(crate) fn identities_after(
     exclude_delegated: bool,
 ) -> Result<Vec<Identity>> {
     if conn.is_autocommit() {
-        let snapshot = conn.unchecked_transaction()?;
+        let snapshot = crate::store::read_snapshot(conn)?;
         let page = merge_page(&snapshot, after, limit, exclude_delegated)?;
         snapshot.commit()?;
         return Ok(page);

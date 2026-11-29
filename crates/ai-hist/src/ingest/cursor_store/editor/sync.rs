@@ -122,7 +122,7 @@ impl Pass {
         seen: &mut Map<String, Value>,
         coverage: &mut crate::ingest::SweepCoverage,
     ) -> Result<()> {
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::store::immediate_transaction(conn)?;
         let (inserted, records, _) = rebuild(&tx, locator, composer)?;
         tx.commit().context("commit Cursor editor sync")?;
         self.conversations += 1;

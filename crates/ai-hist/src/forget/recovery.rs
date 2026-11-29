@@ -1,10 +1,93 @@
 //! Whether a local hydration reads a session's evidence back.
 
-use super::{Family, Key};
+use super::Key;
 use crate::ingest::check_capture_cancelled;
 use crate::ProviderRoots;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Delegation edges: parent to child and back, with the child's transcript.
+#[derive(Default)]
+pub(super) struct Family {
+    pub(super) children: HashMap<Key, Vec<Key>>,
+    pub(super) parents: HashMap<Key, Vec<Key>>,
+    pub(super) locators: HashMap<Key, Vec<String>>,
+}
+
+impl Family {
+    pub(super) fn load(conn: &Connection) -> anyhow::Result<Self> {
+        let mut family = Family::default();
+        let mut statement = conn.prepare(
+            "SELECT source, parent_session_id, child_session_id, evidence_locator \
+             FROM session_relationships \
+             WHERE relationship = ? AND child_session_id IS NOT NULL",
+        )?;
+        let mut rows = statement.query([crate::relationships::RELATIONSHIP_DELEGATED])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let parent = (source.clone(), row.get::<_, String>(1)?);
+            let child = (source, row.get::<_, String>(2)?);
+            if parent == child {
+                continue;
+            }
+            if let Some(locator) = row.get::<_, Option<String>>(3)? {
+                family
+                    .locators
+                    .entry(child.clone())
+                    .or_default()
+                    .push(locator);
+            }
+            family
+                .children
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
+            family.parents.entry(child).or_default().push(parent);
+        }
+        Ok(family)
+    }
+
+    /// The nearest catalogued ancestors of `key`: up through its parents,
+    /// stopping on each path at the first catalogued session.
+    pub(super) fn catalogued_ancestors(&self, key: &Key, catalog: &HashSet<Key>) -> Vec<Key> {
+        let mut found = Vec::new();
+        let mut visited = HashSet::from([key.clone()]);
+        let mut frontier = vec![key.clone()];
+        while let Some(node) = frontier.pop() {
+            for parent in self.parents.get(&node).into_iter().flatten() {
+                if !visited.insert(parent.clone()) {
+                    continue;
+                }
+                if catalog.contains(parent) {
+                    found.push(parent.clone());
+                } else {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// `start` and every descendant reached through children `descend`
+    /// admits.
+    pub(super) fn closure(
+        &self,
+        start: BTreeSet<Key>,
+        descend: impl Fn(&Key) -> bool,
+    ) -> BTreeSet<Key> {
+        let mut reached = start;
+        let mut frontier: Vec<Key> = reached.iter().cloned().collect();
+        while let Some(node) = frontier.pop() {
+            for child in self.children.get(&node).into_iter().flatten() {
+                if !reached.contains(child) && descend(child) {
+                    reached.insert(child.clone());
+                    frontier.push(child.clone());
+                }
+            }
+        }
+        reached
+    }
+}
 
 /// Claude transcripts the sweep's cursors know, by the session id their
 /// records carry.
@@ -25,7 +108,10 @@ fn claude_transcripts(conn: &Connection) -> anyhow::Result<HashMap<String, Vec<S
 
 /// Whether the session has evidence rows, as against only a catalog row that
 /// claims a hydrated state.
-fn holds_evidence(conn: &Connection, (source, session_id): &Key) -> anyhow::Result<bool> {
+pub(super) fn holds_evidence(
+    conn: &Connection,
+    (source, session_id): &Key,
+) -> anyhow::Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM session_events WHERE source = ?1 AND session_id = ?2) \
@@ -33,6 +119,24 @@ fn holds_evidence(conn: &Connection, (source, session_id): &Key) -> anyhow::Resu
              OR EXISTS(SELECT 1 FROM file_edits WHERE source = ?1 AND session_id = ?2) \
              OR EXISTS(SELECT 1 FROM session_markers WHERE source = ?1 AND session_id = ?2) \
              OR EXISTS(SELECT 1 FROM observation_evidence WHERE source = ?1 AND session_id = ?2)",
+        )?
+        .query_row(params![source, session_id], |row| row.get(0))?)
+}
+
+/// Evidence a remote connector or plugin intake supplied: local
+/// hydration reads only the builtin local adapter's source.
+pub(super) fn has_foreign_evidence(
+    conn: &Connection,
+    (source, session_id): &Key,
+) -> anyhow::Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_presences \
+               WHERE source = ?1 AND session_id = ?2 AND location <> 'local') \
+             OR EXISTS(SELECT 1 FROM session_observations \
+               WHERE source = ?1 AND session_id = ?2 AND (location <> 'local' \
+               OR (connector_id NOT IN (?1, 'legacy-unknown') \
+               OR connector_instance <> 'default')))",
         )?
         .query_row(params![source, session_id], |row| row.get(0))?)
 }
@@ -118,6 +222,26 @@ impl<'a> Recovery<'a> {
         Ok(kept)
     }
 
+    /// Catalogued ancestors that pass [`catalogued_recoverable`] and whose
+    /// hydration re-reads every one of `locators` — the exact ancestors that
+    /// vouch for a catalog-less child's local recoverability at plan time.
+    pub(super) fn vouching_ancestors(
+        &mut self,
+        key: &Key,
+        locators: &[String],
+    ) -> anyhow::Result<Vec<Key>> {
+        if locators.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut vouching = Vec::new();
+        for ancestor in self.family.catalogued_ancestors(key, self.catalog) {
+            if self.rereads(&ancestor, locators)? {
+                vouching.push(ancestor);
+            }
+        }
+        Ok(vouching)
+    }
+
     fn recoverable(&mut self, key: &Key) -> anyhow::Result<bool> {
         if self.catalog.contains(key) {
             return self.catalogued_recoverable(key);
@@ -192,17 +316,7 @@ impl<'a> Recovery<'a> {
 
     /// Evidence a remote connector or plugin intake supplied: local
     /// hydration reads only the builtin local adapter's source.
-    fn foreign(&self, (source, session_id): &Key) -> anyhow::Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM session_presences \
-                   WHERE source = ?1 AND session_id = ?2 AND location <> 'local') \
-                 OR EXISTS(SELECT 1 FROM session_observations \
-                   WHERE source = ?1 AND session_id = ?2 AND (location <> 'local' \
-                   OR (connector_id NOT IN (?1, 'legacy-unknown') \
-                   OR connector_instance <> 'default')))",
-            )?
-            .query_row(params![source, session_id], |row| row.get(0))?)
+    fn foreign(&self, key: &Key) -> anyhow::Result<bool> {
+        has_foreign_evidence(self.conn, key)
     }
 }

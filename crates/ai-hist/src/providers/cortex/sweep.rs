@@ -73,7 +73,7 @@ fn retire_missing_native(conn: &Connection, roots: &ProviderRoots) -> Result<()>
             }
         }
         if all_missing {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(conn)?;
             crate::providers::file_history::retire_local_session(&tx, ID, &sid)?;
             tx.commit()?;
         }
@@ -108,7 +108,7 @@ pub(super) fn run(ctx: SweepContext<'_>) -> Result<SweepResult> {
         }
         let ingest = || -> Result<(usize, bool, String)> {
             let snapshot = snapshot(path, &AcquisitionContext::new(ID, ctx.roots))?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let inserted = normalize::write(&tx, &snapshot.payload, path)?;
             tx.commit()?;
             Ok((

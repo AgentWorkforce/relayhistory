@@ -38,33 +38,8 @@ pub(super) fn invalidate_relocated_local_capture(
     sid: &str,
     path: &Path,
 ) -> Result<()> {
-    let moved = conn.execute(
-        "UPDATE session_presences SET discovery_state='shallow' \
-         WHERE source=?1 AND session_id=?2 AND location='local' \
-         AND discovery_state='full' AND raw_locator IS NOT NULL AND raw_locator<>?3",
-        rusqlite::params![ID, sid, path.to_string_lossy()],
-    )?;
-    if moved > 0 {
-        // The observation projection otherwise promotes the just-demoted
-        // presence back to `full` from the old observation during this same
-        // discovery transaction. Neither row proves capture at the new path.
-        conn.execute(
-            "UPDATE session_observations SET discovery_state='shallow' \
-             WHERE source=?1 AND session_id=?2 AND location='local' \
-             AND discovery_state='full' AND raw_locator IS NOT ?3",
-            rusqlite::params![ID, sid, path.to_string_lossy()],
-        )?;
-        conn.execute(
-            "UPDATE sessions SET discovery_state=CASE WHEN EXISTS ( \
-               SELECT 1 FROM session_presences p WHERE p.source=?1 \
-               AND p.session_id=?2 AND p.location='remote' AND p.discovery_state='full' \
-             ) OR EXISTS ( \
-               SELECT 1 FROM session_observations o WHERE o.source=?1 \
-               AND o.session_id=?2 AND o.location='remote' AND o.discovery_state='full' \
-             ) THEN 'full' ELSE 'shallow' END \
-             WHERE source=?1 AND session_id=?2",
-            rusqlite::params![ID, sid],
-        )?;
+    let locator = path.to_string_lossy();
+    if crate::discovery_state::demote_relocated_local(conn, ID, sid, &locator)? {
         // A remote presence may own the merged catalog cwd. Only retract the
         // old local projection when there is no independent remote presence.
         conn.execute(

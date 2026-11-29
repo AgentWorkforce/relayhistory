@@ -52,10 +52,7 @@ fn marker(
     Ok(())
 }
 pub(super) fn session(conn: &Connection, s: &Session, path: &Path) -> Result<usize> {
-    let transaction = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     let shared = crate::providers::shared_evidence::Snapshot::capture(conn, ID, &s.id)?;
     let inserted = write(conn, s, path)?;
     shared.ensure_unchanged(conn, &s.id)?;

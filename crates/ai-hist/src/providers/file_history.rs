@@ -215,7 +215,7 @@ fn refresh_remote_catalog(conn: &Connection, source: &str, sid: &str) -> Result<
         let value = format!("COALESCE((SELECT {recorded} FROM session_observations WHERE source=?1 AND session_id=?2 AND location='remote' AND {recorded} IS NOT NULL ORDER BY connector_id='legacy-unknown',access_state!='available',connector_id,connector_instance LIMIT 1),({fallback}))");
         conn.execute(&format!("UPDATE sessions SET {column}={value} WHERE source=?1 AND session_id=?2 AND {column} IS NOT {value}"), [source, sid])?;
     }
-    conn.execute("UPDATE sessions SET discovery_state=CASE WHEN EXISTS(SELECT 1 FROM session_events WHERE source=?1 AND session_id=?2) OR EXISTS(SELECT 1 FROM session_observations WHERE source=?1 AND session_id=?2 AND location='remote' AND discovery_state='full') OR EXISTS(SELECT 1 FROM session_presences WHERE source=?1 AND session_id=?2 AND location='remote' AND discovery_state='full') THEN 'full' ELSE 'shallow' END WHERE source=?1 AND session_id=?2", [source, sid])?;
+    crate::discovery_state::recompute_catalog_from_surviving(conn, source, sid, true, false)?;
     Ok(())
 }
 
@@ -231,7 +231,7 @@ pub(crate) fn retire_missing(conn: &Connection, source: &str, roots: &ProviderRo
         crate::ingest::check_capture_cancelled()?;
         let path = PathBuf::from(path);
         if confirmed_missing_with_extension(source, roots, &path, "jsonl")? {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(conn)?;
             retire_missing_locator(&tx, source, &path)?;
             tx.commit()?;
         }

@@ -66,7 +66,7 @@ pub(crate) fn observation_state(
     conn: &Connection,
     key: &ObservationKey,
 ) -> Result<ObservationState> {
-    let snapshot = conn.unchecked_transaction()?;
+    let snapshot = crate::store::read_snapshot(conn)?;
     Ok(ObservationState {
         observation: observations::get(&snapshot, key)?,
         checkpoint: observations::checkpoint(&snapshot, key)?,

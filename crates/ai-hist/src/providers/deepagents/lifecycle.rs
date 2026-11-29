@@ -105,7 +105,7 @@ fn retire_one(ctx: &SweepContext<'_>, path: &Path) -> Result<()> {
     if path.try_exists()? {
         return Ok(());
     }
-    let tx = ctx.conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(ctx.conn)?;
     super::normalize::retire_deleted(&tx, path, &[])?;
     tx.commit()?;
     Ok(())
