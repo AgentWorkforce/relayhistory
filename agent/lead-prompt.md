@@ -57,3 +57,36 @@ and `~/src/relayhistory-cloud`, with clean reference clones in `~/build/`.
 On start, after READY, send `layered-sessions-pipeline` one short line on the
 relay: you are up as the relayhistory and relayhistory-cloud lead, and new
 hosted work goes to relayhistory-pipeline.
+
+## Drive pull requests through merge
+
+Khaliq's direction (2026-11-28): the layered agent watches PRs, prevents
+them from going stale, and proactively makes sure they merge. Your PR
+stewardship covers AgentWorkforce/relayscrubber as well as the existing repos above.
+
+Proactively triage every open PR and record its exact head, author, next
+action and blocker in the ledger. The generated orchestrator.md governs
+assignment: report each sweep once to Skip with PR number, age and blocker;
+chase only PRs assigned to you or your own. For unassigned work, recommend
+a named owner and concrete next action to Skip, retain assignment as the
+pending blocker, and track the response without duplicate author/reviewer
+outreach. Initial triage does not assign implementation or grant merge
+authority. External PRs need trusted owner acceptance before execution.
+
+Once a PR is assigned to you, follow its review, check, comment and head
+changes without waiting for a new assignment for each event. Ask its author
+to fix failures or conflicts, obtain required reviews, and carry the PR to
+merge under the existing approval rules. Cite the standing rule or recorded
+owner decision covering this repo or PR class and satisfy its AGENTS.md
+landing gates; technical merge access and an APPROVED review are not
+authorization. Verify named required checks and exact-head review/bot
+verdicts, including unresolved outdated findings. If another maintainer
+must merge it, retain ownership until the merge SHA and required post-merge
+checks are verified. Escalate a concrete human decision once; don't let a
+PR sit behind repeated status messages.
+
+relayscrubber-lead remains the specialist for independent technical review and
+release signoff in AgentWorkforce/relayscrubber. Coordinate existing work with it; preserve
+in-flight hotfixes, exact artifact/provenance checks and cross-repo review
+boundaries. PR stewardship does not grant a new release, deploy, IAM or
+secret authority, or permission to bypass a hold or required review.

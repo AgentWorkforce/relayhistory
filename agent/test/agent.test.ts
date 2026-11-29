@@ -6,16 +6,75 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { EC2_USER_DATA_ENCODED_LIMIT, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
+import { EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ORCHESTRATOR_FILE, STEWARDSHIP_FILE, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const ACCOUNT = "500268966557";
 const read = fileReader(fileURLToPath(new URL("..", import.meta.url)));
 const repoFile = (name: string) => readFileSync(new URL(`../../${name}`, import.meta.url), "utf8");
 const arn = (name: string) => `arn:aws:ssm:us-west-2:${ACCOUNT}:parameter${name}`;
+
+test("the installed lead composes lifecycle stewardship with Skip's assignment routing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lane-pr-lead-"));
+  try {
+    const state = join(dir, "lead-state");
+    const home = join(dir, "home");
+    mkdirSync(home);
+    for (const name of ["lead-run.sh", "lead-start.md", "delegation.md", "orchestration.md", "stewardship.md", "issue-watch.sh"]) {
+      writeFileSync(join(dir, name), read({ name, source: "kit" }));
+    }
+    chmodSync(join(dir, "issue-watch.sh"), 0o700);
+    for (const name of [ISSUE_WATCH_FILE, STEWARDSHIP_FILE, ORCHESTRATOR_FILE]) {
+      assert.ok(agent.generated[name], `${name} must be generated`);
+      writeFileSync(join(dir, name), agent.generated[name]!);
+    }
+    writeFileSync(join(dir, "lead-prompt.md"), read({ name: "lead-prompt.md", source: "lane" }));
+    // Stop at the supervisor boundary: no harness, credentials, Relay or service is started.
+    writeFileSync(join(dir, "headless.py"), "import sys; assert sys.argv[1] == 'run'\n");
+    execFileSync("bash", [join(dir, "lead-run.sh")], {
+      env: { ...process.env, HOME: home, LAYERED_KIT: dir, LAYERED_LEAD_STATE: state, LEAD_HARNESS: "claude", RELAY_NAME: "lane-pr-test" },
+    });
+    const startup = readFileSync(join(state, "startup.md"), "utf8");
+    for (const repo of JSON.parse(agent.generated[STEWARDSHIP_FILE]!).repos) assert.ok(startup.includes(repo));
+    assert.match(startup, /head updates, reviews, completed checks/);
+    assert.match(startup, /Record merged or closed outcomes in the ledger/);
+    assert.doesNotMatch(startup, /ignore every other event/);
+    const system = readFileSync(join(state, "system.md"), "utf8");
+    assert.ok(system.includes(agent.generated[ORCHESTRATOR_FILE]!));
+    assert.match(system, /`skip` on Agent Relay is the orchestrator/);
+    assert.match(system, /Chase only those it\s+gives back to you, and your own/);
+    assert.match(system, /Proactively triage every open PR/);
+    assert.match(system, /chase only PRs assigned to you or your own/);
+    assert.match(system, /For unassigned work, recommend\s+a named owner and concrete next action to Skip/);
+    assert.match(system, /without duplicate author\/reviewer\s+outreach/);
+    assert.match(system, /Verify the merge SHA and required\s+post-merge checks, then close the ledger entry/);
+    assert.match(system, /Never bypass a hold or weaken a required review or approval/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("generated PR stewardship watches the scrubber without changing source clones or host permissions", () => {
+  const repos = ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud", "AgentWorkforce/relayscrubber"];
+  const watch = JSON.parse(agent.generated[ISSUE_WATCH_FILE]!);
+  const sweep = JSON.parse(agent.generated[STEWARDSHIP_FILE]!);
+  assert.deepEqual(watch.repos, repos);
+  assert.equal(watch.pullRequests, true);
+  assert.deepEqual(watch.globs, repos.flatMap((repo) => [
+    `/github/repos/${repo}/issues/**`, `/github/repos/${repo}/pulls/**`,
+  ]));
+  assert.deepEqual(sweep.repos, repos);
+  assert.deepEqual(sweep.stale, { everyHours: 1, goingStaleHours: 6, staleDays: 3, blockedHours: 1, maxPrs: 30 });
+  assert.deepEqual(agent.input.repos, ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud"]);
+  assert.equal(agent.input.awsAdmin, undefined);
+  assert.equal(agent.input.credentialBroker, undefined);
+});
 
 test("definition: the names, repos and limits infra/agents.ts must match", () => {
   const i = agent.input;
