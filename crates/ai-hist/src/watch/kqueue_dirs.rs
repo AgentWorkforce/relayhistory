@@ -51,8 +51,10 @@ pub(super) const MAX_DIRS: usize = 128;
 /// A directory that has not changed for this long is left to FSEvents.
 pub(super) const RECENT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
-/// The directories to watch under `roots`, roots first, then the rest newest
-/// first, at most `cap` in all.
+/// The directories to watch under `roots`: every root, however many, then
+/// the rest newest first while the total stays within `cap`. Roots are never
+/// dropped for the cap; the index's [`MAX_DIRS`] limit is what bounds the
+/// descriptors actually opened.
 pub(super) fn plan(roots: &[PathBuf], cap: usize, now: SystemTime) -> Vec<(PathBuf, usize)> {
     let mut chosen: Vec<(PathBuf, usize)> = Vec::new();
     let mut seen = HashSet::new();
@@ -76,7 +78,7 @@ pub(super) fn plan(roots: &[PathBuf], cap: usize, now: SystemTime) -> Vec<(PathB
 /// The recently changed directories under `root`, to [`MAX_DEPTH`].
 ///
 /// Only a recent directory is descended into, and the newest one in each
-/// directory walked, however old. Creating an entry changes its parent's
+/// directory walked, however old (one only: ties go to the first by path). Creating an entry changes its parent's
 /// mtime, so a directory that appeared within [`RECENT`] -- a new project, a
 /// new session's sidecar directory -- always has a recent parent. The newest
 /// child covers a chain whose upper level changes less often than its lower:
@@ -98,9 +100,14 @@ fn walk(
         let mut next = Vec::new();
         for dir in &frontier {
             let children = subdirectories(dir);
-            let newest = children.iter().map(|(_, modified)| *modified).max();
+            // One newest child, ties broken by path: an imported tree whose
+            // siblings all kept the same old mtime must not count as all new.
+            let newest = children
+                .iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(path, _)| path.clone());
             for (path, modified) in children {
-                let recent = Some(modified) == newest
+                let recent = newest.as_ref() == Some(&path)
                     || now
                         .duration_since(modified)
                         .map_or(true, |age| age <= RECENT);
@@ -284,9 +291,18 @@ const MAX_REPORTED: usize = 256;
 /// after whatever write it describes -- that write is one the sweep already
 /// covers. Anything that moved the stat, any removal or rename, any rescan
 /// notice, or a path kqueue never reported goes through as before.
+#[derive(Debug)]
+struct ReportedFile {
+    print: Fingerprint,
+    at: std::time::Instant,
+    roots: std::collections::BTreeSet<PathBuf>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Reported {
-    files: std::sync::Mutex<HashMap<PathBuf, (Fingerprint, std::time::Instant)>>,
+    /// Each reported file's fingerprint, when it was recorded, and the roots
+    /// kqueue's report named for it.
+    files: std::sync::Mutex<HashMap<PathBuf, ReportedFile>>,
     /// How many reports kqueue recorded, and how many FSEvents events were
     /// dropped as their repeats: what a test or trace can tell the two
     /// sources apart by.
@@ -295,33 +311,45 @@ pub(super) struct Reported {
 }
 
 impl Reported {
-    /// Remember that `path` was reported with this `stat`. Called before the
-    /// loop is signalled.
-    pub(super) fn record(&self, path: &Path) {
+    /// Remember that `path` was reported with this `stat`, for these `roots`.
+    /// Called before the loop is signalled.
+    pub(super) fn record(&self, path: &Path, roots: &std::collections::BTreeSet<PathBuf>) {
         let Some(print) = Fingerprint::of(path) else {
             return;
         };
         let now = std::time::Instant::now();
         let mut files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if files.len() >= MAX_REPORTED {
-            files.retain(|_, (_, at)| now.duration_since(*at) < REPORTED_TTL);
+            files.retain(|_, file| now.duration_since(file.at) < REPORTED_TTL);
             if files.len() >= MAX_REPORTED {
                 return;
             }
         }
-        files.insert(crate::discover::watch_path(path), (print, now));
+        files.insert(
+            crate::discover::watch_path(path),
+            ReportedFile {
+                print,
+                at: now,
+                roots: roots.clone(),
+            },
+        );
         self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether `event` only repeats reports kqueue already made: a create or
-    /// a content change, naming only files kqueue reported within
-    /// [`REPORTED_TTL`] whose fingerprint has not moved since.
-    pub(super) fn repeats(&self, event: &notify::Event) -> bool {
+    /// Whether `event`, delivered as `scope`, only repeats reports kqueue
+    /// already made: a create or a content change, naming only files kqueue
+    /// reported within [`REPORTED_TTL`] whose fingerprint has not moved since,
+    /// for every root `scope` names. A root added since kqueue's report -- an
+    /// alias of the same directory -- was never signalled, so it is news.
+    pub(super) fn repeats(&self, event: &notify::Event, scope: &crate::watch::ChangeScope) -> bool {
         use notify::event::{EventKind, ModifyKind};
         let repeatable = matches!(
             event.kind,
             EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any)
         );
+        let crate::watch::ChangeScope::Roots { roots, .. } = scope else {
+            return false;
+        };
         if !repeatable || event.need_rescan() || event.paths.is_empty() {
             return false;
         }
@@ -331,11 +359,13 @@ impl Reported {
         }
         let repeat = event.paths.iter().all(|path| {
             let key = crate::discover::watch_path(path);
-            let Some((print, at)) = files.get(&key) else {
+            let Some(file) = files.get(&key) else {
                 return false;
             };
-            if at.elapsed() < REPORTED_TTL && Fingerprint::of(&key) == Some(*print) {
-                return true;
+            if file.at.elapsed() < REPORTED_TTL && Fingerprint::of(&key) == Some(file.print) {
+                // Still a repeat for the roots kqueue named; a root it did not
+                // name keeps the entry for a later, matching callback.
+                return roots.is_subset(&file.roots);
             }
             // Moved or expired: this report is news, and so is every later one.
             files.remove(&key);
@@ -542,18 +572,17 @@ mod macos {
             if self.watcher.watch().is_err() {
                 // One bad entry fails the batch: fall back to one at a time,
                 // so only the directories that cannot be watched are dropped.
-                // The whole batch comes out first: `watch` resubmits every
-                // registration it holds, so a bad entry left in would fail
-                // each good one retried before it.
-                let retry: Vec<(PathBuf, usize)> = added
-                    .iter()
-                    .map(|dir| (dir.clone(), self.index.depth(dir).unwrap_or(0)))
-                    .collect();
-                for (dir, _) in &retry {
-                    self.forget(dir);
+                // The whole batch comes out of the watcher first: `watch`
+                // resubmits every registration it holds, so a bad entry left
+                // in would fail each good one retried before it. The index
+                // keeps each directory's snapshot from before the batch, so
+                // a file created since is still reported by the retry's
+                // rescan rather than recorded as already there.
+                for dir in &added {
+                    let _ = self.watcher.remove_filename(dir, EventFilter::EVFILT_VNODE);
                 }
-                for (dir, depth) in &retry {
-                    self.watch(dir, *depth, false);
+                for dir in &added {
+                    self.register(dir);
                 }
                 return;
             }
@@ -576,6 +605,13 @@ mod macos {
             if !self.index.add(dir, depth, fresh) {
                 return false;
             }
+            self.register(dir)
+        }
+
+        /// Register the watch on a directory the index already tracks, then
+        /// rescan it against the snapshot taken before. One that cannot be
+        /// registered is dropped from the index.
+        fn register(&mut self, dir: &Path) -> bool {
             let flags = FilterFlag::NOTE_WRITE | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_RENAME;
             let registered = self
                 .watcher
@@ -635,7 +671,11 @@ mod macos {
                 self.report(&[file]);
                 return;
             }
-            let flags = FilterFlag::NOTE_WRITE | FilterFlag::NOTE_EXTEND | FilterFlag::NOTE_DELETE;
+            // Rename too: an empty file moved away must free its pending slot.
+            let flags = FilterFlag::NOTE_WRITE
+                | FilterFlag::NOTE_EXTEND
+                | FilterFlag::NOTE_DELETE
+                | FilterFlag::NOTE_RENAME;
             if self
                 .watcher
                 .add_filename(&file, EventFilter::EVFILT_VNODE, flags)
@@ -706,7 +746,9 @@ mod macos {
                 if let Some(scope) = event_scope(&event, &self.roots) {
                     // Before the signal, so the sweep it guarantees reads at
                     // least the bytes this fingerprint describes.
-                    self.reported.record(file);
+                    if let ChangeScope::Roots { roots, .. } = &scope {
+                        self.reported.record(file, roots);
+                    }
                     (self.on_change)(scope);
                 }
             }
@@ -767,6 +809,27 @@ mod tests {
         #[cfg(not(windows))]
         let dir = fs::File::open(path);
         dir.unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn plan_takes_one_newest_child_when_old_siblings_share_an_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("projects");
+        let old = SystemTime::now() - RECENT * 3;
+        for name in ["a", "b", "c", "d"] {
+            let project = root.join(name);
+            fs::create_dir_all(project.join("session")).unwrap();
+            set_dir_modified(&project.join("session"), old);
+            set_dir_modified(&project, old);
+        }
+        let planned = plan(std::slice::from_ref(&root), MAX_DIRS, SystemTime::now());
+        let below: Vec<_> = planned.iter().filter(|(_, depth)| *depth > 0).collect();
+        // `a` wins the tie, and its own newest child with it; nothing else.
+        assert_eq!(
+            below,
+            vec![&(root.join("a"), 1), &(root.join("a").join("session"), 2)],
+            "{planned:?}"
+        );
     }
 
     #[test]
@@ -923,6 +986,38 @@ mod tests {
             .fold(notify::Event::new(kind), |event, path| event.add_path(path.to_path_buf()))
     }
 
+    /// The roots a report under `root` names, and the scope FSEvents would
+    /// deliver for it.
+    fn scope_of(root: &Path) -> (std::collections::BTreeSet<PathBuf>, crate::watch::ChangeScope) {
+        let roots = std::collections::BTreeSet::from([root.to_path_buf()]);
+        let scope = crate::watch::ChangeScope::Roots {
+            roots: roots.clone(),
+            paths: std::collections::BTreeSet::new(),
+        };
+        (roots, scope)
+    }
+
+    #[test]
+    fn a_callback_for_a_root_kqueue_did_not_name_is_news() {
+        use notify::event::{CreateKind, EventKind};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        fs::write(&file, "{}\n").unwrap();
+        let reported = Reported::default();
+        let (roots, scope) = scope_of(dir.path());
+        reported.record(&file, &roots);
+        let create = event(EventKind::Create(CreateKind::File), &[&file]);
+        // An alias root added after kqueue's report: FSEvents names both.
+        let crate::watch::ChangeScope::Roots { roots: mut both, paths } = scope.clone() else {
+            unreachable!()
+        };
+        both.insert(PathBuf::from("/alias"));
+        let wider = crate::watch::ChangeScope::Roots { roots: both, paths };
+        assert!(!reported.repeats(&create, &wider), "the alias root was never signalled");
+        assert!(reported.repeats(&create, &scope), "the entry survives for a matching callback");
+        assert!(!reported.repeats(&create, &crate::watch::ChangeScope::Everything));
+    }
+
     #[test]
     fn a_repeat_of_a_reported_file_is_recognised_until_its_stat_moves() {
         use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind};
@@ -932,32 +1027,36 @@ mod tests {
         fs::write(&file, "{}\n").unwrap();
         fs::write(&other, "{}\n").unwrap();
         let reported = Reported::default();
+        let (roots, scope) = scope_of(dir.path());
         let create = event(EventKind::Create(CreateKind::File), &[&file]);
-        assert!(!reported.repeats(&create), "nothing reported yet");
+        assert!(!reported.repeats(&create, &scope), "nothing reported yet");
 
-        reported.record(&file);
-        assert!(reported.repeats(&create));
+        reported.record(&file, &roots);
+        assert!(reported.repeats(&create, &scope));
         let modify = event(EventKind::Modify(ModifyKind::Data(DataChange::Content)), &[&file]);
-        assert!(reported.repeats(&modify), "a second callback for the same write");
+        assert!(reported.repeats(&modify, &scope), "a second callback for the same write");
         assert!(
-            !reported.repeats(&event(EventKind::Create(CreateKind::File), &[&file, &other])),
+            !reported.repeats(&event(EventKind::Create(CreateKind::File), &[&file, &other]), &scope),
             "a path kqueue never reported makes the event news"
         );
-        assert!(!reported.repeats(&event(EventKind::Remove(RemoveKind::File), &[&file])));
+        assert!(!reported.repeats(&event(EventKind::Remove(RemoveKind::File), &[&file]), &scope));
         assert!(!reported.repeats(&event(
             EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Any)),
             &[&file]
-        )));
-        assert!(!reported.repeats(&create.clone().set_flag(notify::event::Flag::Rescan)));
+        ), &scope));
+        assert!(!reported.repeats(&create.clone().set_flag(notify::event::Flag::Rescan), &scope));
 
         // An append after kqueue's report is a write its sweep may not
         // have read, so FSEvents' report of it goes through -- and so does
         // every later one, even once the stat stops moving.
         fs::write(&file, "{}\n{}\n").unwrap();
-        assert!(!reported.repeats(&modify));
-        assert!(!reported.repeats(&modify));
+        assert!(!reported.repeats(&modify, &scope));
+        assert!(!reported.repeats(&modify, &scope));
     }
 
+    /// Unix only: Windows' fingerprint has no inode or change time, so a
+    /// same-size replacement within the volume's mtime resolution matches.
+    #[cfg(unix)]
     #[test]
     fn a_file_replaced_under_the_same_name_and_size_is_news() {
         use notify::event::{CreateKind, EventKind};
@@ -965,21 +1064,23 @@ mod tests {
         let file = dir.path().join("session.jsonl");
         fs::write(&file, "{}\n").unwrap();
         let reported = Reported::default();
-        reported.record(&file);
+        let (roots, scope) = scope_of(dir.path());
+        reported.record(&file, &roots);
         let replacement = dir.path().join("next.jsonl");
         fs::write(&replacement, "[]\n").unwrap();
         fs::rename(&replacement, &file).unwrap();
-        assert!(!reported.repeats(&event(EventKind::Create(CreateKind::File), &[&file])));
+        assert!(!reported.repeats(&event(EventKind::Create(CreateKind::File), &[&file]), &scope));
     }
 
     #[test]
     fn the_ledger_stays_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let reported = Reported::default();
+        let (roots, _) = scope_of(dir.path());
         for n in 0..MAX_REPORTED + 10 {
             let file = dir.path().join(format!("{n}.jsonl"));
             fs::write(&file, "{}\n").unwrap();
-            reported.record(&file);
+            reported.record(&file, &roots);
         }
         assert_eq!(reported.files.lock().unwrap().len(), MAX_REPORTED);
     }
@@ -1020,9 +1121,33 @@ mod tests {
                 ledger.dropped.load(Relaxed)
             );
         };
-        // Past FSEvents' replay of the directory's creation.
-        std::thread::sleep(Duration::from_millis(500));
+        let wait = |within: Duration, until: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + within;
+            while !until() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Ready once kqueue itself records a probe file in `project`; a sleep
+        // cannot tell a slow worker start from FSEvents getting there first.
+        // Each probe's own FSEvents repeat is let through the drop before the
+        // counts are taken, so it cannot stand in for the test file's.
+        let mut ready = false;
+        for attempt in 0..50 {
+            let before = ledger.recorded.load(Relaxed);
+            let dropped = ledger.dropped.load(Relaxed);
+            fs::write(project.join(format!("probe-{attempt}.jsonl")), "{}\n").unwrap();
+            wait(Duration::from_millis(200), &|| ledger.recorded.load(Relaxed) > before);
+            if ledger.recorded.load(Relaxed) > before {
+                wait(Duration::from_secs(2), &|| ledger.dropped.load(Relaxed) > dropped);
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "kqueue's watch on the project never came up");
+        std::thread::sleep(Duration::from_millis(100));
         while rx.try_recv().is_ok() {}
+        let recorded = ledger.recorded.load(Relaxed);
+        let dropped = ledger.dropped.load(Relaxed);
         let file = project.join("00000000-0000-4000-8000-000000000001.jsonl");
         let names = |scope: &crate::watch::ChangeScope| match scope {
             crate::watch::ChangeScope::Roots { paths, .. } => paths
@@ -1030,24 +1155,18 @@ mod tests {
                 .any(|path| path.ends_with(file.file_name().unwrap())),
             _ => false,
         };
-        let wait = |within: Duration, until: &dyn Fn() -> bool| {
-            let deadline = std::time::Instant::now() + within;
-            while !until() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
 
         trace("write a new file, closed");
         fs::write(&file, "{}\n").unwrap();
         let first = rx.recv_timeout(Duration::from_secs(2)).expect("reported");
         trace(&format!("notification 1: {first:?}"));
         assert!(names(&first), "{first:?}");
-        assert_eq!(ledger.recorded.load(Relaxed), 1, "kqueue made the first report");
+        assert_eq!(ledger.recorded.load(Relaxed), recorded + 1, "kqueue made the first report");
         // FSEvents' own report of that create reaches the callback 14-19 ms
         // later, and is dropped there.
-        wait(Duration::from_secs(2), &|| ledger.dropped.load(Relaxed) > 0);
+        wait(Duration::from_secs(2), &|| ledger.dropped.load(Relaxed) > dropped);
         trace("FSEvents' report of the same create");
-        assert!(ledger.dropped.load(Relaxed) > 0, "FSEvents' repeat reached the drop");
+        assert!(ledger.dropped.load(Relaxed) > dropped, "FSEvents' repeat reached the drop");
         let mut repeats = 0;
         let quiet = std::time::Instant::now() + Duration::from_millis(500);
         while let Ok(scope) = rx.recv_timeout(quiet.saturating_duration_since(std::time::Instant::now())) {
@@ -1057,6 +1176,15 @@ mod tests {
         trace(&format!("quiet window over: {repeats} repeat notification(s)"));
         assert_eq!(repeats, 0, "FSEvents repeated kqueue's report");
 
+        // The quiet window may have run the entry past REPORTED_TTL, and an
+        // expired entry lets the append through whatever its stat says.
+        // Recorded again now, as kqueue would, so the append is judged
+        // against a live entry and gets through only because it moved the
+        // stat.
+        let crate::watch::ChangeScope::Roots { roots, .. } = &first else {
+            unreachable!("{first:?}")
+        };
+        ledger.record(&file, roots);
         // Closed before waiting: FSEvents reports a write to a file still
         // held open late, or not at all.
         trace("append to the same file, closed");
@@ -1074,8 +1202,8 @@ mod tests {
         trace(&format!("notification 2: {appended:?}"));
         assert!(appended.is_some(), "an append after kqueue's report is still delivered");
         // kqueue reports new files only: this one came from FSEvents, past
-        // the ledger because the append moved the file's stat.
-        assert_eq!(ledger.recorded.load(Relaxed), 1, "{:?}", appended);
+        // the live entry because the append moved the file's stat.
+        assert_eq!(ledger.recorded.load(Relaxed), recorded + 2, "{:?}", appended);
         drop(watch);
     }
 

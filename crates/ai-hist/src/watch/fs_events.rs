@@ -397,7 +397,10 @@ pub(super) fn attach(
             on_registration_lost();
         }
         #[cfg(target_os = "macos")]
-        if matched.is_some() && reported_for_events.repeats(&event) {
+        if matched
+            .as_ref()
+            .is_some_and(|scope| reported_for_events.repeats(&event, scope))
+        {
             return;
         }
         if let Some(scope) = matched {
