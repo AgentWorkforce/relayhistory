@@ -6,7 +6,10 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, STEWARDSHIP_FILE, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
@@ -16,6 +19,27 @@ const ACCOUNT = "500268966557";
 const read = fileReader(fileURLToPath(new URL("..", import.meta.url)));
 const repoFile = (name: string) => readFileSync(new URL(`../../${name}`, import.meta.url), "utf8");
 const arn = (name: string) => `arn:aws:ssm:us-west-2:${ACCOUNT}:parameter${name}`;
+
+test("the installed kit follows PR lifecycle events with this lane's generated watch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lane-pr-watch-"));
+  try {
+    writeFileSync(join(dir, ISSUE_WATCH_FILE), agent.generated[ISSUE_WATCH_FILE]!);
+    writeFileSync(join(dir, STEWARDSHIP_FILE), agent.generated[STEWARDSHIP_FILE]!);
+    writeFileSync(join(dir, "issue-watch.sh"), read({ name: "issue-watch.sh", source: "kit" }));
+    const prompt = execFileSync("bash", [join(dir, "issue-watch.sh"), "--prompt"], {
+      env: { ...process.env, LAYERED_KIT: dir }, encoding: "utf8",
+    });
+    for (const repo of JSON.parse(agent.generated[STEWARDSHIP_FILE]!).repos) assert.ok(prompt.includes(repo));
+    assert.match(prompt, /head updates, reviews, completed checks/);
+    assert.match(prompt, /Record merged or closed outcomes in the ledger/);
+    assert.doesNotMatch(prompt, /ignore every other event/);
+    const policy = read({ name: "stewardship.md", source: "kit" });
+    assert.match(policy, /Verify the merge SHA and required\s+post-merge checks, then close the ledger entry/);
+    assert.match(policy, /Never bypass a hold or weaken a required review or approval/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("generated PR stewardship watches the scrubber without changing source clones or host permissions", () => {
   const repos = ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud", "AgentWorkforce/relayscrubber"];
