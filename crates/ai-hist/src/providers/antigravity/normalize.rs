@@ -45,6 +45,56 @@ pub(super) fn check_identity(conn: &Connection, sid: &str, path: &Path) -> Resul
     }
     file_history::check_identity(conn, ID, "ANTIGRAVITY", sid, path)
 }
+fn record_user_prompt<'a>(
+    conn: &Connection,
+    sid: &str,
+    row: &Value,
+    ts: i64,
+    text: &'a str,
+    keys: &mut Keys,
+    preview: &mut Option<&'a str>,
+) -> Result<usize> {
+    if row["status"] == "DONE" {
+        preview.get_or_insert(text);
+    }
+    let hash = crate::prompt_hash(text);
+    keys.prompts.insert(format!("{ts}:{hash}"));
+    insert_history(
+        conn,
+        &HistoryEntry {
+            event_uid: None,
+            id: 0,
+            source: ID.into(),
+            session_id: Some(sid.into()),
+            project: None,
+            prompt: text.into(),
+            prompt_hash: Some(hash),
+            timestamp_ms: ts,
+        },
+    )
+}
+
+fn retire_previous_evidence(
+    conn: &Connection,
+    sid: &str,
+    path: &Path,
+    payload: &Value,
+    keys: &Keys,
+    complete: bool,
+) -> Result<()> {
+    if complete {
+        file_history::retire(conn, ID, sid, keys)?;
+        file_history::retire_locator_sessions(conn, ID, path, Some(sid))?;
+    }
+    if let Some(legacy_sid) = payload["legacySid"]
+        .as_str()
+        .filter(|legacy| *legacy != sid)
+    {
+        retire_legacy_root_session(conn, legacy_sid)?;
+    }
+    Ok(())
+}
+
 pub(super) fn write(conn: &Connection, payload: &Value) -> Result<usize> {
     let sid = format::string(payload, "sid")?;
     let path = Path::new(format::string(payload, "path")?);
@@ -73,37 +123,12 @@ pub(super) fn write(conn: &Connection, payload: &Value) -> Result<usize> {
             continue;
         };
         if role == "user" {
-            if row["status"] == "DONE" {
-                preview.get_or_insert(text);
-            }
-            let hash = crate::prompt_hash(text);
-            keys.prompts.insert(format!("{ts}:{hash}"));
-            inserted += insert_history(
-                conn,
-                &HistoryEntry {
-                    event_uid: None,
-                    id: 0,
-                    source: ID.into(),
-                    session_id: Some(sid.into()),
-                    project: None,
-                    prompt: text.into(),
-                    prompt_hash: Some(hash),
-                    timestamp_ms: ts,
-                },
-            )?;
+            inserted += record_user_prompt(conn, sid, row, ts, text, &mut keys, &mut preview)?;
         } else {
             last_assistant = Some(text);
         }
     }
-    if complete {
-        file_history::retire(conn, ID, sid, &keys)?;
-        file_history::retire_locator_sessions(conn, ID, path, Some(sid))?;
-    }
-    if let Some(legacy_sid) = payload["legacySid"].as_str() {
-        if legacy_sid != sid {
-            retire_legacy_root_session(conn, legacy_sid)?;
-        }
-    }
+    retire_previous_evidence(conn, sid, path, payload, &keys, complete)?;
     // Only the two projections of the same conversation may transfer a live
     // locator; ordinary duplicate identities still fail above.
     conn.execute(
