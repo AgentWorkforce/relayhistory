@@ -141,6 +141,9 @@ async function relayRequest(
     throw new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.');
   }
   const paths = await relaySocketCandidates(runtime);
+  if (runtime.signal?.aborted) {
+    throw new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.');
+  }
   const perCandidateMs = runtime.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const overallBudgetMs = runtime.overallTimeoutMs
     ?? (runtime.timeoutMs === undefined ? DEFAULT_OVERALL_TIMEOUT_MS : undefined);

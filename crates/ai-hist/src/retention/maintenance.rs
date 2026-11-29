@@ -290,8 +290,10 @@ pub(super) fn evict(
     if let Some(activity) = targets::activity(conn, key)? {
         conn.execute("INSERT INTO retention_pending VALUES (?1,?2,?3) ON CONFLICT(source,session_id) DO UPDATE SET last_activity_ms=MAX(last_activity_ms,excluded.last_activity_ms)", params![key.0,key.1,activity])?;
     }
-    clear_hydration_checkpoints(conn, key)?;
     let mut remaining = budget;
+    if !drain_hydration_checkpoints(conn, key, &mut remaining, report, affected)? {
+        return Ok((false, false));
+    }
     for (table, _) in targets::PAYLOADS {
         if !delete_part(
             conn,
@@ -330,22 +332,29 @@ pub(super) fn evict(
     Ok((true, catalog_changed))
 }
 
-/// Clear hydration checkpoints before deleting payload rows so a concurrent
-/// `hydrate` between multi-batch eviction commits cannot short-circuit as
-/// `unchanged` over a partially-evicted session. Neither checkpoint table is
-/// in the change feed, so this does not advance `sessions.revision` past the
-/// retention upload floor.
-fn clear_hydration_checkpoints(conn: &Connection, key: &targets::Key) -> anyhow::Result<()> {
-    for table in [
-        "session_hydration_checkpoints",
-        "observation_hydration_checkpoints",
-    ] {
-        conn.prepare_cached(&format!(
-            "DELETE FROM {table} WHERE source=?1 AND session_id=?2"
-        ))?
-        .execute(params![key.0, key.1])?;
+const CHECKPOINTS: &[&str] = &[
+    "session_hydration_checkpoints",
+    "observation_hydration_checkpoints",
+];
+
+/// Drain hydration checkpoints within the transaction row budget before any
+/// payload rows are deleted, so a concurrent `hydrate` between multi-batch
+/// eviction commits cannot short-circuit as `unchanged` over a partially
+/// evicted session. Neither checkpoint table is in the change feed, so this
+/// does not advance `sessions.revision` past the retention upload floor.
+fn drain_hydration_checkpoints(
+    conn: &Connection,
+    key: &targets::Key,
+    remaining: &mut u64,
+    report: &mut RetentionReport,
+    affected: &mut super::changes::Affected,
+) -> anyhow::Result<bool> {
+    for table in CHECKPOINTS {
+        if !delete_part(conn, table, "session_id", key, remaining, report, affected)? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Remove any lazily-created `registered_agent_names` row when evicting a
@@ -384,6 +393,9 @@ fn warm_connection(conn: &Connection) -> anyhow::Result<()> {
     let unused = ("[retention-warmup]".into(), String::new());
     targets::activity(conn, &unused)?;
     targets::uploaded(conn, &unused, 0)?;
+    for table in CHECKPOINTS {
+        drop(conn.prepare_cached(&delete_sql(table, "session_id"))?);
+    }
     for (table, _) in targets::PAYLOADS {
         drop(conn.prepare_cached(&delete_sql(table, "session_id"))?);
     }
@@ -394,13 +406,7 @@ fn warm_connection(conn: &Connection) -> anyhow::Result<()> {
     super::anonymous::warm(conn)?;
     super::replay::warm(conn)?;
     drop(conn.prepare_cached(SUPPRESS_TOMBSTONES)?);
-    for table in [
-        "session_hydration_checkpoints",
-        "observation_hydration_checkpoints",
-        "sessions",
-        "session_presences",
-        "retention_pending",
-    ] {
+    for table in ["sessions", "session_presences", "retention_pending"] {
         drop(conn.prepare_cached(&format!(
             "DELETE FROM {table} WHERE source=?1 AND session_id=?2"
         ))?);

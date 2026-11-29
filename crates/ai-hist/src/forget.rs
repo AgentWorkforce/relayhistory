@@ -405,7 +405,7 @@ fn plan(
             recovery.kept_parents(key, &child_locators, &forget, &scope)?;
         let mut local_ancestors = invalidated_ancestors.clone();
         if !catalog.contains(key) {
-            for ancestor in family.catalogued_ancestors(key, &catalog) {
+            for ancestor in recovery.vouching_ancestors(key, &child_locators)? {
                 if forget.contains(&ancestor) && !invalidated_ancestors.contains(&ancestor) {
                     invalidated_ancestors.push(ancestor.clone());
                 }

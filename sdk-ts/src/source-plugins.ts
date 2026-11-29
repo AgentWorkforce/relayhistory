@@ -86,7 +86,6 @@ async function acquire<T>(
   const cancel = () => stop('SOURCE_ACQUISITION_CANCELLED');
   signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => stop('SOURCE_ACQUISITION_TIMEOUT'), timeoutMs);
-  timer.unref?.();
   try {
     return await Promise.race([run(controller.signal, timeoutMs), aborted]);
   } finally {

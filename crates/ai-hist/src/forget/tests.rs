@@ -229,3 +229,97 @@ fn forget_batch_invalidates_planned_parent_checkpoint_when_child_forgets_first()
         .unwrap();
     assert_eq!(parent_state, "shallow");
 }
+
+#[test]
+fn plan_only_tracks_vouching_local_ancestors_not_unrelated_remote_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude/sidecar-subagent/.claude/projects/corpus"
+    ));
+    let project = dir.path().join(".claude/projects/corpus");
+    std::fs::create_dir_all(project.join("claude-sidecar-parent/subagents")).unwrap();
+    std::fs::copy(
+        from.join("claude-sidecar-parent.jsonl"),
+        project.join("claude-sidecar-parent.jsonl"),
+    )
+    .unwrap();
+    for file in ["agent-plan01.jsonl", "agent-plan01.meta.json"] {
+        std::fs::copy(
+            from.join("claude-sidecar-parent/subagents").join(file),
+            project.join("claude-sidecar-parent/subagents").join(file),
+        )
+        .unwrap();
+    }
+    let db_path = dir.path().join("multi-parent.db");
+    let roots = crate::ProviderRoots::from_home(
+        dir.path().to_path_buf(),
+        dir.path().join(".local/share/opencode/opencode.db"),
+    );
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(db_path.clone())
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    store.discover(crate::DiscoveryOptions::default()).unwrap();
+    let parent_ref = crate::SessionRef::id(crate::Source::Claude, "claude-sidecar-parent");
+    store
+        .hydrate(&parent_ref, crate::HydrateOptions::default())
+        .unwrap();
+
+    // Add a second unrelated remote-backed catalogued parent `p2` pointing at the same child.
+    let mut conn = crate::open_db(&db_path).unwrap();
+    let (child_id, child_loc): (String, String) = conn
+        .query_row(
+            "SELECT child_session_id, evidence_locator FROM session_relationships \
+             WHERE source='claude' AND parent_session_id='claude-sidecar-parent' AND relationship='delegated' LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO sessions(source, session_id, discovery_state) VALUES('claude', 'p2', 'full')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_presences(source, session_id, location, discovery_state) \
+         VALUES('claude', 'p2', 'remote', 'full')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_relationships(relationship_uid, source, parent_session_id, child_session_id, relationship, identity_status, evidence_kind, evidence_locator, created_ms, updated_ms) \
+         VALUES('rel-p2', 'claude', 'p2', ?1, 'delegated', 'observed', 'sidecar', ?2, 1, 1)",
+        params![child_id, child_loc],
+    )
+    .unwrap();
+
+    let named =
+        std::collections::BTreeSet::from([("claude".into(), "claude-sidecar-parent".into())]);
+    let (targets, skipped) = plan(&conn, &roots, named, false, false).unwrap();
+    assert_eq!(skipped, 0);
+    let child_target = targets
+        .iter()
+        .find(|t| t.key == ("claude".into(), child_id.clone()))
+        .expect("child must be selected via local vouching parent");
+    assert!(
+        !child_target
+            .local_ancestors
+            .contains(&("claude".into(), "p2".into())),
+        "unrelated remote parent p2 must NOT be in local_ancestors"
+    );
+
+    // Running forget_batch MUST forget the child rather than false-skipping on p2.
+    let mut pending = targets.iter().peekable();
+    let mut report = ForgetReport::default();
+    forget_batch(&mut conn, &mut pending, false, &mut report).unwrap();
+    assert_eq!(report.skipped_unrecoverable, 0);
+    assert_eq!(
+        crate::session_events(&conn, &child_id, Some("claude"))
+            .unwrap()
+            .len(),
+        0
+    );
+}

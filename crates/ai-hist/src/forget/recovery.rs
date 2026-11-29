@@ -222,6 +222,26 @@ impl<'a> Recovery<'a> {
         Ok(kept)
     }
 
+    /// Catalogued ancestors that pass [`catalogued_recoverable`] and whose
+    /// hydration re-reads every one of `locators` — the exact ancestors that
+    /// vouch for a catalog-less child's local recoverability at plan time.
+    pub(super) fn vouching_ancestors(
+        &mut self,
+        key: &Key,
+        locators: &[String],
+    ) -> anyhow::Result<Vec<Key>> {
+        if locators.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut vouching = Vec::new();
+        for ancestor in self.family.catalogued_ancestors(key, self.catalog) {
+            if self.rereads(&ancestor, locators)? {
+                vouching.push(ancestor);
+            }
+        }
+        Ok(vouching)
+    }
+
     fn recoverable(&mut self, key: &Key) -> anyhow::Result<bool> {
         if self.catalog.contains(key) {
             return self.catalogued_recoverable(key);

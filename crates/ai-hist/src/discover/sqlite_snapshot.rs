@@ -42,12 +42,12 @@ pub(super) fn open_sqlite_snapshot<T>(
         conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED")?;
         let schema_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
         let store_identity = format!("{generation_before}:{schema_version}");
-        let snapshot = build(conn, store_identity)?;
+        let built = build(conn, store_identity);
         let generation_after = sqlite_store_generation(store)?;
         if generation_before != generation_after {
             continue;
         }
-        return Ok(snapshot);
+        return built;
     }
     anyhow::bail!(
         "{label} database {} was repeatedly replaced while discovery opened it",

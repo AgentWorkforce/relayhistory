@@ -222,7 +222,7 @@ function scanRust(source) {
  */
 export function stripRustTestTail(source) {
   const tokens = scanRust(source);
-  const chars = [...source];
+  const chars = source.split('');
   const blankRange = (start, end) => {
     for (let k = start; k < end; k += 1) {
       if (chars[k] !== '\n') chars[k] = ' ';
@@ -293,15 +293,74 @@ export function stripRustTestTail(source) {
   return chars.join('');
 }
 
-/** Check whether a SQL string mutates `discovery_state` via SET (before WHERE/RETURNING) or INSERT OR REPLACE. */
+/**
+ * Check whether a SQL string mutates `discovery_state` via a top-level SET
+ * assignment (ignoring comparisons inside `CASE ... END`, parenthesized
+ * subqueries, and `WHERE`/`RETURNING` clauses) or `INSERT OR REPLACE`.
+ */
 function sqlMutatesDiscoveryState(sql) {
   for (const stmt of sql.split(';')) {
     if (/\bINSERT\s+OR\s+REPLACE\b[\s\S]*\bdiscovery_state\b/i.test(stmt)) {
       return true;
     }
-    const setMatches = stmt.matchAll(/\bSET\b([\s\S]*?)(?:\bWHERE\b|\bRETURNING\b|$)/gi);
-    for (const m of setMatches) {
-      if (/\bdiscovery_state\s*=/i.test(m[1])) {
+    const setRe = /\bSET\b/gi;
+    let m;
+    while ((m = setRe.exec(stmt)) !== null) {
+      let idx = m.index + m[0].length;
+      let parenDepth = 0;
+      let caseDepth = 0;
+      let inSingle = false;
+      let topLevel = '';
+      while (idx < stmt.length) {
+        const ch = stmt[idx];
+        if (inSingle) {
+          if (ch === '\'' && stmt[idx + 1] === '\'') {
+            idx += 2;
+            continue;
+          }
+          if (ch === '\'') inSingle = false;
+          idx += 1;
+          continue;
+        }
+        if (ch === '\'') {
+          inSingle = true;
+          idx += 1;
+          continue;
+        }
+        if (ch === '(') {
+          parenDepth += 1;
+          idx += 1;
+          continue;
+        }
+        if (ch === ')' && parenDepth > 0) {
+          parenDepth -= 1;
+          idx += 1;
+          continue;
+        }
+        if (parenDepth === 0 && !isIdentChar(stmt[idx - 1])) {
+          const tail = stmt.slice(idx);
+          if (caseDepth === 0 && /^(?:WHERE|RETURNING)\b/i.test(tail)) {
+            break;
+          }
+          if (/^CASE\b/i.test(tail)) {
+            caseDepth += 1;
+            idx += 4;
+            continue;
+          }
+          if (/^END\b/i.test(tail) && caseDepth > 0) {
+            caseDepth -= 1;
+            idx += 3;
+            continue;
+          }
+        }
+        if (parenDepth === 0 && caseDepth === 0) {
+          topLevel += ch;
+        }
+        idx += 1;
+      }
+      // In SQLite SET clauses, an assignment target is an unqualified column
+      // name immediately following `SET` (start of clause) or `,`.
+      if (/(?:^|,)\s*discovery_state\s*=/i.test(topLevel)) {
         return true;
       }
     }
@@ -328,23 +387,31 @@ export function checkDiscoveryStateOwner(repoRoot = DEFAULT_ROOT) {
   return violations;
 }
 
+function lineNumberAt(text, offset) {
+  let line = 1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text[i] === '\n') line += 1;
+  }
+  return line;
+}
+
 /** Check 2: No raw `.unchecked_transaction()`, `.transaction()`, or `Transaction::new_unchecked()` in production `crates/ai-hist/src/`. */
 export function checkExplicitTransactions(repoRoot = DEFAULT_ROOT) {
   const srcRoot = join(repoRoot, 'crates', 'ai-hist', 'src');
   const violations = [];
   const files = walkFiles(srcRoot, (p) => p.endsWith('.rs'));
   const forbidden = [
-    { re: /(?:\.|::)unchecked_transaction\s*\(/, label: 'raw unchecked_transaction()' },
-    { re: /\.transaction\s*\(/, label: 'raw .transaction()' },
-    { re: /\bTransaction::new_unchecked\s*\(/, label: 'raw Transaction::new_unchecked()' },
+    { re: /(?:\.|::)unchecked_transaction\s*\(/g, label: 'raw unchecked_transaction()' },
+    { re: /\.transaction\s*\(/g, label: 'raw .transaction()' },
+    { re: /\bTransaction::new_unchecked\s*\(/g, label: 'raw Transaction::new_unchecked()' },
   ];
   for (const file of files) {
     const rel = relative(repoRoot, file).replace(/\\/g, '/');
     if (rel === 'crates/ai-hist/src/store/tx.rs') continue;
     if (isRustTestFile(rel)) continue;
     const prod = stripRustTestTail(readFileSync(file, 'utf8'));
-    // Strip strings and comments so only actual Rust code is inspected
-    const codeChars = [...prod];
+    // Strip strings and comments using UTF-16 code-unit offsets so astral chars never shift indices
+    const codeChars = prod.split('');
     for (const tok of scanRust(prod)) {
       if (tok.kind !== 'code') {
         for (let k = tok.start; k < tok.end; k += 1) {
@@ -352,13 +419,12 @@ export function checkExplicitTransactions(repoRoot = DEFAULT_ROOT) {
         }
       }
     }
-    const lines = codeChars.join('').split('\n');
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      for (const { re, label } of forbidden) {
-        if (re.test(line)) {
-          violations.push(`${rel}:${i + 1}: ${label} — use store::immediate_transaction*, store::with_write_savepoint, or store::read_snapshot*`);
-        }
+    const cleaned = codeChars.join('');
+    for (const { re, label } of forbidden) {
+      re.lastIndex = 0;
+      for (const m of cleaned.matchAll(re)) {
+        const lineNo = lineNumberAt(cleaned, m.index ?? 0);
+        violations.push(`${rel}:${lineNo}: ${label} — use store::immediate_transaction*, store::with_write_savepoint, or store::read_snapshot*`);
       }
     }
   }
@@ -417,14 +483,21 @@ function stripTsComments(source) {
   return out;
 }
 
-/** Strip both TS comments and string literal contents (preserving line numbers) for typing checks. */
+/**
+ * Strip TS comments and string literal text while preserving exact line numbers
+ * AND keeping executable `${...}` template interpolations visible for typing checks.
+ */
 function stripTsCommentsAndStrings(source) {
   let out = '';
   let i = 0;
   const n = source.length;
+  // Stack of brace depths for active template `${...}` interpolations.
+  const templateBraceStack = [];
+
   while (i < n) {
     const ch = source[i];
     const next = source[i + 1];
+
     if (ch === '/' && next === '/') {
       while (i < n && source[i] !== '\n') {
         out += ' ';
@@ -445,7 +518,7 @@ function stripTsCommentsAndStrings(source) {
       }
       continue;
     }
-    if (ch === '\'' || ch === '"' || ch === '`') {
+    if (ch === '\'' || ch === '"') {
       const quote = ch;
       out += ' ';
       i += 1;
@@ -463,6 +536,66 @@ function stripTsCommentsAndStrings(source) {
         i += 1;
       }
       continue;
+    }
+    if (ch === '`') {
+      // Blank template text, but re-enter code scanning on `${`.
+      out += ' ';
+      i += 1;
+      while (i < n) {
+        if (source[i] === '\\' && i + 1 < n) {
+          out += source[i + 1] === '\n' ? ' \n' : '  ';
+          i += 2;
+          continue;
+        }
+        if (source[i] === '`') {
+          out += ' ';
+          i += 1;
+          break;
+        }
+        if (source[i] === '$' && source[i + 1] === '{') {
+          out += '  ';
+          i += 2;
+          templateBraceStack.push(0);
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (templateBraceStack.length > 0) {
+      if (ch === '{') {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+      } else if (ch === '}') {
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          // End of `${...}` interpolation: resume scanning template text
+          templateBraceStack.pop();
+          out += ' ';
+          i += 1;
+          while (i < n) {
+            if (source[i] === '\\' && i + 1 < n) {
+              out += source[i + 1] === '\n' ? ' \n' : '  ';
+              i += 2;
+              continue;
+            }
+            if (source[i] === '`') {
+              out += ' ';
+              i += 1;
+              break;
+            }
+            if (source[i] === '$' && source[i + 1] === '{') {
+              out += '  ';
+              i += 2;
+              templateBraceStack.push(0);
+              break;
+            }
+            out += source[i] === '\n' ? '\n' : ' ';
+            i += 1;
+          }
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] -= 1;
+      }
     }
     out += ch;
     i += 1;

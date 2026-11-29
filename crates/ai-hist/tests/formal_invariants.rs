@@ -421,11 +421,17 @@ enum ForgetProtocol {
     BuggyTargetOnlyRevalidation,
     /// Buggy Wave 1 intermediate: revalidates `local_ancestors`, but `forget_session`
     /// only invalidates `kept_parents` (not ancestors that are also in `forget`).
-    /// Fails under ChildFirst + RemoteAttach(parent) AND under ParentFirst + LocalHydrate(parent).
+    /// Fails under ChildFirst (Batch 1 immediately orphans child under full parent
+    /// checkpoint) AND under ParentFirst + LocalHydrate(parent).
     BuggyKeptParentsOnly,
+    /// Buggy mutant: keeps atomic invalidation of `invalidated_ancestors`, but
+    /// drops the `parent_has_remote` skip check on the child batch, allowing a
+    /// child batch to delete local child evidence after its parent gained remote
+    /// evidence.
+    BuggyDropParentRemoteSkip,
     /// Hardened production implementation (`forget.rs` after Wave 3 fix):
     /// revalidates `target.key + local_ancestors` under `IMMEDIATE` AND atomically
-    /// invalidates `invalidated_ancestors` (`kept_parents ∪ (ancestors ∩ forget)`).
+    /// invalidates `invalidated_ancestors` (`kept_parents ∪ (vouching_ancestors ∩ forget)`).
     FixedTargetAndPlannedAncestors,
 }
 
@@ -453,6 +459,9 @@ struct StoreModelState {
     child_remote_intact: bool,
     parent_checkpoint_full: bool,
     child_local_evidence: bool,
+    /// Tracks whether a child batch deleted local child evidence while its
+    /// planned parent already held remote evidence (must stay `false`).
+    child_deleted_while_parent_remote: bool,
     /// Bound concurrent local hydrate triggers so the state space is finite and crisp.
     hydrates_remaining: u8,
 }
@@ -468,6 +477,7 @@ impl StoreModelState {
             child_remote_intact: true,
             parent_checkpoint_full: true,
             child_local_evidence: true,
+            child_deleted_while_parent_remote: false,
             hydrates_remaining: 1,
         }
     }
@@ -480,7 +490,14 @@ impl StoreModelState {
             return Err("I1 violated: child remote evidence destroyed");
         }
         if self.parent_checkpoint_full && !self.parent_has_remote && !self.child_local_evidence {
-            return Err("I2 violated: catalog-less child forgotten while parent keeps full local checkpoint");
+            return Err(
+                "I2 violated: catalog-less child forgotten while parent keeps full local checkpoint",
+            );
+        }
+        if self.child_deleted_while_parent_remote {
+            return Err(
+                "I3 violated: child batch deleted local evidence while planned ancestor held remote evidence",
+            );
         }
         Ok(())
     }
@@ -490,6 +507,7 @@ impl StoreModelState {
             ForgetProtocol::BuggyNoRevalidation => false,
             ForgetProtocol::BuggyTargetOnlyRevalidation
             | ForgetProtocol::BuggyKeptParentsOnly
+            | ForgetProtocol::BuggyDropParentRemoteSkip
             | ForgetProtocol::FixedTargetAndPlannedAncestors => self.parent_has_remote,
         };
         if !skip {
@@ -504,18 +522,26 @@ impl StoreModelState {
     fn apply_forget_child(mut self, protocol: ForgetProtocol) -> Self {
         let skip = match protocol {
             ForgetProtocol::BuggyNoRevalidation => false,
-            ForgetProtocol::BuggyTargetOnlyRevalidation => self.child_has_remote,
+            ForgetProtocol::BuggyTargetOnlyRevalidation
+            | ForgetProtocol::BuggyDropParentRemoteSkip => self.child_has_remote,
             ForgetProtocol::BuggyKeptParentsOnly
             | ForgetProtocol::FixedTargetAndPlannedAncestors => {
                 self.child_has_remote || self.parent_has_remote
             }
         };
         if !skip {
+            if self.parent_has_remote {
+                self.child_deleted_while_parent_remote = true;
+            }
             self.child_local_evidence = false;
             if self.child_has_remote {
                 self.child_remote_intact = false;
             }
-            if protocol == ForgetProtocol::FixedTargetAndPlannedAncestors {
+            if matches!(
+                protocol,
+                ForgetProtocol::FixedTargetAndPlannedAncestors
+                    | ForgetProtocol::BuggyDropParentRemoteSkip
+            ) {
                 // Atomic invalidation of `invalidated_ancestors` inside child's IMMEDIATE tx
                 self.parent_checkpoint_full = false;
             }
@@ -643,20 +669,20 @@ fn bfs_forget_interleavings_buggy_models_reproduce_concrete_toctou_counterexampl
         "unexpected reason: {reason1}; trace={trace1:?}"
     );
 
-    // 2. Target-only revalidation violates I2 (orphaned child under full parent checkpoint)
+    // 2. Target-only revalidation violates I3 (forgets child after parent gains remote evidence)
     let (reason2, trace2) = bfs_explore(
         ForgetProtocol::BuggyTargetOnlyRevalidation,
         BatchOrder::ParentFirst,
     )
     .expect_err("BuggyTargetOnlyRevalidation MUST fail");
     assert!(
-        reason2.contains("I2 violated"),
+        reason2.contains("I3 violated") && trace2.contains(&"RemoteAttach(parent)"),
         "unexpected reason: {reason2}; trace={trace2:?}"
     );
 
     // 3. Kept-parents-only invalidation (Wave 1 intermediate) fails under BOTH:
     //    (a) ParentFirst + LocalHydrate(parent) between Batch 1 and Batch 2
-    //    (b) ChildFirst + RemoteAttach(parent) between Batch 1 and Batch 2
+    //    (b) ChildFirst: immediately after Batch 1 forgets child while parent keeps full checkpoint
     let (reason3a, trace3a) = bfs_explore(
         ForgetProtocol::BuggyKeptParentsOnly,
         BatchOrder::ParentFirst,
@@ -671,8 +697,21 @@ fn bfs_forget_interleavings_buggy_models_reproduce_concrete_toctou_counterexampl
         bfs_explore(ForgetProtocol::BuggyKeptParentsOnly, BatchOrder::ChildFirst)
             .expect_err("BuggyKeptParentsOnly MUST fail under ChildFirst");
     assert!(
-        reason3b.contains("I2 violated"),
-        "unexpected counterexample: {reason3b}; trace={trace3b:?}"
+        reason3b.contains("I2 violated")
+            && trace3b == vec!["ForgetPlan({parent, child})", "ForgetBatch1(child)"],
+        "unexpected child-first counterexample: {reason3b}; trace={trace3b:?}"
+    );
+
+    // 4. Dropping the `parent_has_remote` skip guard on the child batch fails I3
+    //    even when atomic ancestor checkpoint invalidation is kept.
+    let (reason4, trace4) = bfs_explore(
+        ForgetProtocol::BuggyDropParentRemoteSkip,
+        BatchOrder::ChildFirst,
+    )
+    .expect_err("BuggyDropParentRemoteSkip MUST fail");
+    assert!(
+        reason4.contains("I3 violated") && trace4.contains(&"RemoteAttach(parent)"),
+        "unexpected counterexample: {reason4}; trace={trace4:?}"
     );
 }
 
@@ -735,8 +774,8 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
 
     let keys = [&local_a, &local_b, &remote_a, &remote_b];
     let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
-    let mut ever_full = [false; 4];
-    let mut ever_demoted_local = false;
+    // Track per-key sticky-Full expectation since its last explicit demotion.
+    let mut sticky_full = [false; 4];
     let mut observed_catalog_full = false;
     let mut observed_catalog_shallow_after_demote = false;
 
@@ -744,7 +783,7 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
         let op = rng.next() % 6;
         match op {
             0 | 1 => {
-                // Upsert one of the 4 connectors; sticky Full holds unless explicitly demoted.
+                // Upsert one of the 4 connectors; sticky Full holds until explicitly demoted.
                 let idx = (rng.next() % 4) as usize;
                 let key = keys[idx];
                 let incoming_full = (rng.next() % 2) == 1;
@@ -766,12 +805,10 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
                 };
                 observations::upsert(&conn, &obs).unwrap();
                 if incoming_full {
-                    ever_full[idx] = true;
+                    sticky_full[idx] = true;
                 }
                 let persisted = observations::get(&conn, key).unwrap().unwrap();
-                if ever_full[idx]
-                    && (key.location == SessionLocation::Remote || !ever_demoted_local)
-                {
+                if sticky_full[idx] {
                     assert_eq!(
                         persisted.discovery_state, "full",
                         "step {step}: sticky Full regressed on {key:?}"
@@ -788,7 +825,7 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
                 );
             }
             2 => {
-                // Atomic access_state toggle + idempotency check
+                // Atomic access_state toggle + stored value + idempotency check
                 let idx = (rng.next() % 4) as usize;
                 let key = keys[idx];
                 if observations::get(&conn, key).unwrap().is_some() {
@@ -796,6 +833,12 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
                     let rev1 = observations::revision(&conn, key).unwrap();
                     let prev_access = observations::get(&conn, key).unwrap().unwrap().access_state;
                     observations::set_access(&conn, key, target).unwrap();
+                    let stored_access =
+                        observations::get(&conn, key).unwrap().unwrap().access_state;
+                    assert_eq!(
+                        stored_access, target,
+                        "step {step}: set_access stored wrong state on {key:?}"
+                    );
                     let rev2 = observations::revision(&conn, key).unwrap();
                     if prev_access == target {
                         assert_eq!(rev1, rev2, "step {step}: no-op set_access bumped revision");
@@ -830,9 +873,30 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
                     demote_relocated_local(&conn, "claude", "chaos-1", "/tmp/relocated-new.jsonl")
                         .unwrap();
                 if moved {
-                    ever_demoted_local = true;
-                    ever_full[0] = false;
-                    ever_full[1] = false;
+                    sticky_full[0] = false;
+                    sticky_full[1] = false;
+                    // Immediately verify catalog stayed `full` whenever any remote full view survives.
+                    let any_remote_full: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM session_observations WHERE source='claude' AND session_id='chaos-1' AND location='remote' AND discovery_state='full') \
+                             OR EXISTS(SELECT 1 FROM session_presences WHERE source='claude' AND session_id='chaos-1' AND location='remote' AND discovery_state='full')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    if any_remote_full {
+                        let cat_after: String = conn
+                            .query_row(
+                                "SELECT discovery_state FROM sessions WHERE source='claude' AND session_id='chaos-1'",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            cat_after, "full",
+                            "step {step}: local relocation demoted catalog despite surviving full remote state"
+                        );
+                    }
                 }
             }
             _ => {
@@ -886,7 +950,7 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
 
         // 3. Remote observations are NEVER demoted by local relocation.
         for &r_idx in &[2usize, 3usize] {
-            if ever_full[r_idx] {
+            if sticky_full[r_idx] {
                 let remote_obs = observations::get(&conn, keys[r_idx]).unwrap().unwrap();
                 assert_eq!(
                     remote_obs.discovery_state, "full",
@@ -906,6 +970,30 @@ fn chaos_seeded_multi_connector_discovery_and_catalog_invariants() {
         )
         .unwrap();
     assert_eq!(final_cat, "shallow");
+    let non_shallow_presences: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_presences \
+             WHERE source='claude' AND session_id='chaos-1' AND discovery_state IS NOT 'shallow'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        non_shallow_presences, 0,
+        "demote_session_to_shallow must leave zero non-shallow presences"
+    );
+    let non_shallow_observations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_observations \
+             WHERE source='claude' AND session_id='chaos-1' AND discovery_state IS NOT 'shallow'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        non_shallow_observations, 0,
+        "demote_session_to_shallow must leave zero non-shallow observations"
+    );
     assert!(
         observed_catalog_full,
         "chaos run must exercise catalog full promotion"

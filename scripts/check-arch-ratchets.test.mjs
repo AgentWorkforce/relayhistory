@@ -21,8 +21,9 @@ test('all architectural ratchets pass on the current repository', () => {
   assert.deepEqual(runAllRatchets(), []);
 });
 
-test('stripRustTestTail handles braces in literals, block comments, single-line cfg(test), array types, and cfg(all(test, ...))', () => {
+test('stripRustTestTail handles braces in literals, block comments, single-line cfg(test), array types, cfg(all(test, ...)), and astral Unicode', () => {
   const sample = [
+    '// ' + '🚀'.repeat(40),
     '#[cfg(test)] mod external_tests;',
     'fn prod_before() { let _ = 1; }',
     '#[cfg(test)]',
@@ -50,24 +51,27 @@ test('stripRustTestTail handles braces in literals, block comments, single-line 
   assert.equal(stripped.split('\n').length, sample.split('\n').length);
 });
 
-test('ratchets detect multiline discovery_state SQL, INSERT OR REPLACE, non-WHERE predicates, raw tx forms, and TS typing regressions', () => {
+test('ratchets detect multiline/subquery discovery_state SQL, INSERT OR REPLACE, multiline raw tx, astral offsets, and template-literal TS typing regressions', () => {
   const root = mkdtempSync(join(tmpdir(), 'arch-ratchet-neg-'));
   try {
     mkdirSync(join(root, 'crates', 'ai-hist', 'src'), { recursive: true });
     mkdirSync(join(root, 'sdk-ts', 'src'), { recursive: true });
 
-    // Non-owner multiline discovery_state SQL, INSERT OR REPLACE, safe WHERE predicate, and raw tx forms
+    // Non-owner multiline + subquery discovery_state SQL, INSERT OR REPLACE, safe WHERE predicate, astral comment, and multiline raw tx forms
     writeFileSync(
       join(root, 'crates', 'ai-hist', 'src', 'bad.rs'),
       [
+        '// ' + '🧪'.repeat(40),
         'pub fn rogue(conn: &mut rusqlite::Connection) {',
         '  let tx1 = conn.unchecked_transaction().unwrap();',
-        '  let tx2 = conn.transaction().unwrap();',
+        '  let tx2 = conn.transaction',
+        '    ().unwrap();',
         '  let _ = Transaction::new_unchecked(conn, b);',
         '  let _ = Connection::unchecked_transaction(conn);',
         '  tx1.execute("UPDATE sessions SET \\',
         '    discovery_state = \'full\' WHERE source = ?1", []).unwrap();',
         '  tx2.execute("INSERT OR REPLACE INTO sessions(source, discovery_state) VALUES(\'a\', \'full\')", []).unwrap();',
+        '  tx1.execute("UPDATE sessions SET title=(SELECT title FROM sessions WHERE session_id=?1), discovery_state=\'full\' WHERE session_id=?2", []).unwrap();',
         '  // Safe: WHERE predicate must NOT false-positive',
         '  tx1.execute("UPDATE sessions SET title = ?1 WHERE discovery_state = \'full\'", []).unwrap();',
         '}',
@@ -79,7 +83,7 @@ test('ratchets detect multiline discovery_state SQL, INSERT OR REPLACE, non-WHER
       'pub fn ok() { let _ = "UPDATE sessions SET discovery_state = \'full\'"; }\n',
     );
 
-    // TS strict typing violations (generic any, arrow any, @ts-ignore, as never, parenthesized double casts)
+    // TS strict typing violations including template literal `${...}` interpolations
     writeFileSync(
       join(root, 'sdk-ts', 'tsconfig.json'),
       JSON.stringify({ compilerOptions: { noUnusedLocals: false } }),
@@ -90,25 +94,28 @@ test('ratchets detect multiline discovery_state SQL, INSERT OR REPLACE, non-WHER
         '// @ts-ignore',
         'export const m: Record<string, any> = {};',
         'export const fn = (): any => 1;',
+        'export const tplAny = `prefix ${m as any} suffix`;',
+        'export const tplNever = `prefix ${m as never} suffix`;',
         'export const b = m as never;',
         'export const c = (m as unknown) as number;',
-        'export const d = m as unknown as string;',
+        'export const d = `${m as unknown as string}`;',
       ].join('\n'),
     );
 
     const dsViolations = checkDiscoveryStateOwner(root);
-    assert.equal(dsViolations.length, 2, `expected multiline SET + INSERT OR REPLACE only, got: ${dsViolations}`);
-    assert.match(dsViolations[0], /bad\.rs:6/);
-    assert.match(dsViolations[1], /bad\.rs:8/);
+    assert.equal(dsViolations.length, 3, `expected multiline SET + INSERT OR REPLACE + subquery SET only, got: ${dsViolations}`);
+    assert.match(dsViolations[0], /bad\.rs:8/);
+    assert.match(dsViolations[1], /bad\.rs:10/);
+    assert.match(dsViolations[2], /bad\.rs:11/);
 
     const txViolations = checkExplicitTransactions(root);
-    assert.equal(txViolations.length, 4, `expected 4 raw tx violations, got: ${txViolations}`);
+    assert.equal(txViolations.length, 4, `expected 4 raw tx violations including multiline .transaction(), got: ${txViolations}`);
 
     const tsViolations = checkTypeScriptTypingRatchet(root);
     assert.ok(tsViolations.some((v) => v.includes('noUnusedLocals')));
     assert.ok(tsViolations.some((v) => v.includes('@ts-ignore')));
-    assert.ok(tsViolations.filter((v) => v.includes('forbidden `any`')).length === 2);
-    assert.ok(tsViolations.some((v) => v.includes('forbidden `as never`')));
+    assert.equal(tsViolations.filter((v) => v.includes('forbidden `any`')).length, 3);
+    assert.equal(tsViolations.filter((v) => v.includes('forbidden `as never`')).length, 2);
     assert.ok(tsViolations.some((v) => v.includes('exceeds ratchet baseline')));
   } finally {
     rmSync(root, { recursive: true, force: true });
