@@ -535,8 +535,8 @@ fn compact_database_measured(
     // Not `open_db`: compacting rewrites the pages as they are, and a schema
     // migration on open would be a write -- one that can grow the live pages
     // -- after the space was vouched for.
-    let conn = Connection::open(db_path)?;
-    crate::store::configure_busy_retry(&conn)?;
+    let mut conn = Connection::open(db_path)?;
+    crate::store::configure_busy_retry(&mut conn)?;
     // The sync lock keeps sweeps out, but a hydration or discovery takes no
     // such lock and can commit between the measurement above and the first
     // write here. So the space is vouched for again on this handle, holding

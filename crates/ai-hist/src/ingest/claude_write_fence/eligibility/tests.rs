@@ -10,7 +10,7 @@ fn insert(conn: &Connection, session: &str, uid: &str, rank: Option<i64>) {
 #[test]
 fn repeated_file_checks_inspect_only_revision_touched_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = crate::open_db(&dir.path().join("history.db")).unwrap();
+    let mut conn = crate::open_db(&dir.path().join("history.db")).unwrap();
     conn.execute_batch("BEGIN; WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000) INSERT INTO session_events(source,session_id,event_uid,role,kind,text,ts_ms,source_order) SELECT 'claude','archive-'||i,'one','user','text','text',1,0 FROM n; COMMIT;").unwrap();
     let guard = acquire(&conn, "claude").unwrap();
     let instructions = Arc::new(AtomicUsize::new(0));
@@ -21,14 +21,15 @@ fn repeated_file_checks_inspect_only_revision_touched_sessions() {
             count.fetch_add(1, Ordering::Relaxed);
             false
         }),
-    );
+    )
+    .unwrap();
     assert!(!stage_complete(&conn, None, &guard).unwrap());
     let archive_scan = instructions.swap(0, Ordering::Relaxed);
     insert(&conn, "new-file", "one", Some(0));
     instructions.store(0, Ordering::Relaxed);
     assert!(!stage_complete(&conn, None, &guard).unwrap());
     let refresh = instructions.swap(0, Ordering::Relaxed);
-    conn.progress_handler(0, None::<fn() -> bool>);
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     assert!(archive_scan > 1000);
     assert!(
         refresh < archive_scan / 10,
