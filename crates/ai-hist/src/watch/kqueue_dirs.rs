@@ -236,6 +236,8 @@ impl DirIndex {
 }
 
 mod reported;
+// Only macOS code (this module's worker and the FSEvents callback) uses it.
+#[cfg(target_os = "macos")]
 pub(super) use reported::Reported;
 
 #[cfg(target_os = "macos")]
