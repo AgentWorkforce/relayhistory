@@ -132,10 +132,6 @@ pub(super) fn invalidate(conn: &Connection) {
 }
 
 fn lock_contended(error: &std::io::Error) -> bool {
-    #[cfg(windows)]
-    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-        return true;
-    }
     error.kind() == std::io::ErrorKind::WouldBlock
 }
 

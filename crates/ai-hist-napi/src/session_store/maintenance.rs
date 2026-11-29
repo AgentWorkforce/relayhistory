@@ -194,7 +194,6 @@ mod tests {
     }
     #[test]
     fn compact_refuses_a_held_sync_lock_without_migrating_an_old_schema() {
-        use fs2::FileExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
@@ -211,7 +210,7 @@ mod tests {
             .write(true)
             .open(dir.path().join("history.db.sync.lock"))
             .unwrap();
-        lock.try_lock_exclusive().unwrap();
+        lock.try_lock().unwrap();
         let failure =
             super::super::dispatch(OP_COMPACT, &json!({"dbPath":path}).to_string()).unwrap_err();
         assert!(failure.reason.contains("SYNC_LOCKED"), "{}", failure.reason);

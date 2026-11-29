@@ -43,7 +43,7 @@ url = { version = "2", optional = true }
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-# Safe wrappers for the statfs/statvfs and kill(pid, 0) calls the crate
+# Safe wrappers for the statfs/statvfs, flock and kill(pid, 0) calls the crate
 # makes, so it needs no `unsafe` of its own.
 rustix = { version = "1", features = ["fs", "process"] }
 

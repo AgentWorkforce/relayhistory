@@ -12,12 +12,12 @@ const ZSTD_LEVEL: i32 = 3;
 /// Lowercase hex encoding without an extra crate dependency.
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(DIGITS[(b >> 4) as usize]);
-        out.push(DIGITS[(b & 0x0f) as usize]);
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
     }
-    String::from_utf8(out).expect("hex digits are ASCII")
+    out
 }
 
 /// Decode an even-length ASCII hex string (case-insensitive).

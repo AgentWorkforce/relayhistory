@@ -13,26 +13,26 @@ const DECODE_TABLE: [u8; 256] = {
 };
 
 pub(crate) fn encode(input: &[u8]) -> String {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
         let b2 = *chunk.get(2).unwrap_or(&0) as u32;
         let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ENCODE_TABLE[((triple >> 18) & 0x3F) as usize]);
-        out.push(ENCODE_TABLE[((triple >> 12) & 0x3F) as usize]);
+        out.push(ENCODE_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(ENCODE_TABLE[((triple >> 12) & 0x3F) as usize] as char);
         out.push(if chunk.len() > 1 {
-            ENCODE_TABLE[((triple >> 6) & 0x3F) as usize]
+            ENCODE_TABLE[((triple >> 6) & 0x3F) as usize] as char
         } else {
-            b'='
+            '='
         });
         out.push(if chunk.len() > 2 {
-            ENCODE_TABLE[(triple & 0x3F) as usize]
+            ENCODE_TABLE[(triple & 0x3F) as usize] as char
         } else {
-            b'='
+            '='
         });
     }
-    String::from_utf8(out).expect("base64 table is ASCII")
+    out
 }
 
 pub(crate) fn decode(input: &str) -> Option<Vec<u8>> {
