@@ -95,7 +95,7 @@ use updates::first_number;
 #[cfg(test)]
 pub(crate) use updates::ChunkGroup;
 pub(crate) use updates::{
-    line_timestamp_ms, parse_updates, GrokUpdates, GROK_USAGE_CACHE_READ_KEYS,
+    line_timestamp_ms, parse_updates, GrokUpdates, TurnTiming, GROK_USAGE_CACHE_READ_KEYS,
     GROK_USAGE_CACHE_WRITE_KEYS, GROK_USAGE_INPUT_KEYS, GROK_USAGE_OUTPUT_KEYS,
     GROK_USAGE_REASONING_KEYS,
 };
