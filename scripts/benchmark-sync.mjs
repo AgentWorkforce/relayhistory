@@ -66,6 +66,20 @@ function option(argv, name, fallback) {
   return fallback;
 }
 
+/**
+ * An option that takes a value, or `undefined` when it was not given. Given
+ * without one (`--seed` last, `--seed=`, `--seed --keep`) it is refused: the
+ * run would otherwise go on with the profile's value, or with zero, and say
+ * nothing.
+ */
+export function valued(argv, name) {
+  const raw = option(argv, name, undefined);
+  if (raw === "" || (raw === undefined && argv.includes(`--${name}`))) {
+    throw new Error(`--${name} needs a value`);
+  }
+  return raw;
+}
+
 function flag(argv, name) {
   return argv.includes(`--${name}`);
 }
@@ -150,10 +164,21 @@ export function findHarnessExecutable(stdout) {
  * makes `getrusage(RUSAGE_SELF)` a per-phase figure and makes the harness's
  * own `set_var("HOME", …)` safe.
  */
+/**
+ * The environment without a developer's own store locations. The harness
+ * points `HOME` at the synthetic store; with one of these set, a provider
+ * would be read from wherever it names, and the phase would time a store the
+ * run did not generate.
+ */
+export function withoutStoreOverrides(env) {
+  const { CODEX_HOME, CODEX_SQLITE_HOME, CLAUDE_CONFIG_DIR, GROK_HOME, ...rest } = env;
+  return rest;
+}
+
 function runPhase(phase, context) {
   const reportPath = join(context.work, `${phase}.json`);
   const env = {
-    ...process.env,
+    ...withoutStoreOverrides(process.env),
     AI_HIST_BENCH_PHASE: phase,
     AI_HIST_BENCH_HOME: context.storeRoot,
     AI_HIST_BENCH_DB: context.dbPath,
@@ -357,7 +382,7 @@ function loadThresholds() {
 export function resolveStore(profile, argv) {
   const stored = profile?.store ?? {};
   const number = (name, fallback) => {
-    const raw = option(argv, name, undefined);
+    const raw = valued(argv, name);
     if (raw === undefined) return fallback;
     const value = Number(raw);
     if (!Number.isSafeInteger(value) || value < 0) throw new Error(`--${name} must be an integer`);

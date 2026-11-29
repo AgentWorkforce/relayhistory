@@ -316,3 +316,74 @@ fn unarchiving_a_thread_clears_when_it_was_archived() {
     assert_eq!((facts.archived, facts.archived_at_ms), (Some(false), None));
     assert_eq!(facts.pinned, Some(true), "the other facts stay");
 }
+
+/// A sync of one source cannot seal the full sweep's fingerprint, and the
+/// one already sealed must not outlive what that sync changed. The Cursor
+/// editor's place in the fingerprint is a digest of its archive flags, so a
+/// chat archived and then unarchived digests as it did when the full sweep
+/// sealed: without the sealed fingerprint giving way, the full sweep was
+/// skipped and the chat stayed archived.
+#[test]
+fn an_unarchive_after_a_one_source_sync_is_not_skipped() {
+    const CHAT: &str = "3b7f6a52-9f0e-4d0a-a2c5-6f6f1d2a9e10";
+    let home = tempfile::tempdir().unwrap();
+    let transcript = home.path().join(format!(
+        ".cursor/projects/app/agent-transcripts/{CHAT}/{CHAT}.jsonl"
+    ));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let line = |role: &str, text: &str| {
+        serde_json::json!({"role": role, "message": {"content": [{"type": "text", "text": text}]}})
+            .to_string()
+    };
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            line("user", "<user_query>\nhello\n</user_query>"),
+            line("assistant", "hi")
+        ),
+    )
+    .unwrap();
+    let editor = if cfg!(target_os = "macos") {
+        home.path()
+            .join("Library/Application Support/Cursor/User/globalStorage")
+    } else if cfg!(windows) {
+        home.path()
+            .join("AppData/Roaming/Cursor/User/globalStorage")
+    } else {
+        home.path().join(".config/Cursor/User/globalStorage")
+    };
+    fs::create_dir_all(&editor).unwrap();
+    let state = Connection::open(editor.join("state.vscdb")).unwrap();
+    state
+        .execute_batch(&format!(
+            "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, isArchived INTEGER);
+             INSERT INTO composerHeaders VALUES ('{CHAT}', 0);"
+        ))
+        .unwrap();
+    let archive = |flag: i64| {
+        state
+            .execute("UPDATE composerHeaders SET isArchived = ?1", [flag])
+            .unwrap();
+    };
+    let store = store(home.path());
+    sync_until_settled(&store);
+    assert_eq!(
+        lifecycle(&store, Source::Cursor, CHAT).archived,
+        Some(false)
+    );
+
+    archive(1);
+    store
+        .sync(ai_hist::SyncOptions::default().sources([Source::Cursor]))
+        .unwrap();
+    assert_eq!(lifecycle(&store, Source::Cursor, CHAT).archived, Some(true));
+
+    archive(0);
+    store.sync(Default::default()).unwrap();
+    assert_eq!(
+        lifecycle(&store, Source::Cursor, CHAT).archived,
+        Some(false)
+    );
+    sync_until_settled(&store);
+}

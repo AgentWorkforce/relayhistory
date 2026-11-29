@@ -13,7 +13,7 @@
 //! `time_compacting` and `time_suspended` are timestamps of a state the
 //! session is in right now, not durable facts, and are not read.
 
-use super::{column_or_null, open_read_only, sqlite_stamp, table_columns, Facts, Plan};
+use super::{column_or_null, open_read_only, sqlite_stamp, table_columns, Facts, Plan, Reading};
 use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -28,7 +28,7 @@ pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
     }
     Ok(Plan {
         stamp: Some(stamps.join("|")),
-        read: Box::new(move || Ok(read_stores(&stores)?.into())),
+        read: Box::new(move || Ok(read_stores(&stores))),
     })
 }
 
@@ -36,28 +36,58 @@ pub(super) fn plan(roots: &crate::ProviderRoots) -> Result<Plan> {
 /// it: the store its catalog row was indexed from
 /// ([`crate::ingest::opencode_sweep::sync_opencode_dbs`]), so a copy of the
 /// session in a later release channel's database says nothing about it.
-fn read_stores(stores: &[PathBuf]) -> Result<Facts> {
-    let mut facts = Vec::new();
+///
+/// A store that cannot be read is counted unread and the others are still
+/// applied: one locked channel database does not hold back the rest. The
+/// sessions it holds are not known, so a later store may describe one of
+/// them until it reads again.
+fn read_stores(stores: &[PathBuf]) -> Reading {
+    let mut reading = Reading::default();
     let mut claimed: HashSet<String> = HashSet::new();
     for db in stores.iter().filter(|db| db.exists()) {
-        let src = open_read_only(db)?;
-        // V1 first, so a session in both tables ends on its OpenCode 2 row.
-        let mut store = read_v1(&src)?;
-        store.extend(read_v2(&src)?);
-        store.retain(|(session_id, _)| !claimed.contains(session_id));
-        claimed.extend(store.iter().map(|(session_id, _)| session_id.clone()));
-        facts.extend(store);
+        let Ok(store) = read_store(db) else {
+            reading.unread += 1;
+            continue;
+        };
+        for (session_id, facts) in store {
+            if claimed.insert(session_id.clone()) {
+                reading.facts.push((session_id, facts));
+            }
+        }
     }
-    Ok(facts)
+    reading
 }
 
+/// One store's sessions, each once. A session OpenCode 2 has copied into
+/// `session_v2` is described by that row alone: the lifecycle write merges,
+/// so applying its `session` row first would leave a parent OpenCode 2 no
+/// longer records.
+fn read_store(db: &std::path::Path) -> Result<Facts> {
+    let src = open_read_only(db)?;
+    let v2 = read_v2(&src)?;
+    let in_v2: HashSet<&str> = v2
+        .iter()
+        .map(|(session_id, _)| session_id.as_str())
+        .collect();
+    let mut store = read_v1(&src)?;
+    store.retain(|(session_id, _)| !in_v2.contains(session_id.as_str()));
+    drop(in_v2);
+    store.extend(v2);
+    Ok(store)
+}
+
+/// Every session of the OpenCode 1 table, which is what makes this store
+/// the one a session belongs to; its parent where the table has the column.
 fn read_v1(src: &Connection) -> Result<Facts> {
     let columns = table_columns(src, "session")?;
-    if !columns.contains("id") || !columns.contains("parent_id") {
+    if !columns.contains("id") {
         return Ok(Vec::new());
     }
-    let mut stmt =
-        src.prepare("SELECT id, parent_id FROM session WHERE id IS NOT NULL AND id <> ''")?;
+    let sql = format!(
+        "SELECT id, {} FROM session WHERE id IS NOT NULL AND id <> ''",
+        column_or_null(&columns, "parent_id"),
+    );
+    let mut stmt = src.prepare(&sql)?;
     let rows = stmt.query_map([], |row| {
         let facts = SessionLifecycle {
             parent_session_id: non_empty_id(row.get::<_, Option<String>>(1)?.as_deref()),

@@ -18,8 +18,10 @@ import {
   REPORT_COLUMNS,
   unsupportedPhases,
 } from "./benchmark-sync-lib.mjs";
-import { generateStore, opencodeAvailable } from "./gen-synthetic-history.mjs";
+import { generateStore, integer, opencodeAvailable } from "./gen-synthetic-history.mjs";
 import {
+  resolveStore,
+  withoutStoreOverrides,
   CALIBRATION_PHASE, PHASE_ORDER, failureFooter, findHarnessExecutable, offClassBanner,
   renderCheck, updatedProfile,
 } from "./benchmark-sync.mjs";
@@ -162,6 +164,28 @@ test("listing Claude is not the same as writing one, and the manifest decides", 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("an option given without its value is refused, not defaulted", () => {
+  const profile = { store: { seed: 5, lifecycleRows: 1000 } };
+  assert.equal(resolveStore(profile, ["--lifecycle-rows", "250"]).lifecycleRows, 250);
+  assert.equal(resolveStore(profile, ["--lifecycle-rows=0"]).lifecycleRows, 0);
+  assert.equal(resolveStore(profile, []).lifecycleRows, 1000);
+  for (const argv of [["--lifecycle-rows"], ["--lifecycle-rows="], ["--seed", "--keep"], ["--target-bytes="]]) {
+    assert.throws(() => resolveStore(profile, argv), /needs a value/, argv.join(" "));
+  }
+  assert.equal(integer(["--seed", "9"], "seed", 176), 9);
+  assert.equal(integer([], "seed", 176), 176);
+  assert.throws(() => integer(["--lifecycle-rows"], "lifecycle-rows", 0), /needs a value/);
+  assert.throws(() => integer(["--lifecycle-rows="], "lifecycle-rows", 0), /needs a value/);
+});
+
+test("a phase is not given a developer's own store locations", () => {
+  const env = withoutStoreOverrides({
+    HOME: "/home/dev", CODEX_HOME: "/elsewhere", CODEX_SQLITE_HOME: "/elsewhere/sqlite",
+    CLAUDE_CONFIG_DIR: "/c", GROK_HOME: "/g", PATH: "/bin",
+  });
+  assert.deepEqual(env, { HOME: "/home/dev", PATH: "/bin" });
 });
 
 test("a plan carries its lifecycle rows, and both profiles ask for some", async () => {

@@ -49,6 +49,20 @@ pub(super) fn sweep_only_stamped(roots: &crate::ProviderRoots) -> Vec<Candidate>
         .collect()
 }
 
+/// What the sealed fingerprint is replaced with when a sweep that cannot
+/// seal one changed what it vouches for. No real fingerprint equals it, so
+/// the next full sweep runs and seals again.
+const UNSEALED: &str = "unsealed:lifecycle";
+
+fn unseal(state: &mut Map<String, Value>) {
+    if state.contains_key(super::SOURCE_FINGERPRINT_KEY) {
+        state.insert(
+            super::SOURCE_FINGERPRINT_KEY.to_string(),
+            Value::from(UNSEALED),
+        );
+    }
+}
+
 /// The local sources a sweep reads. `None` is every one of them.
 ///
 /// `paths` narrows a source to the transcripts under those paths. `None`
@@ -199,7 +213,15 @@ impl SweepPhases<'_, '_> {
             // After the phase, so the rows its facts describe exist.
             let full = scope.paths().is_none();
             let pass = lifecycle::apply_for_source(self.conn, self.state, self.roots, source, full);
-            if pass.checkpoint {
+            // A sweep that is not a full one cannot seal the fingerprint, and
+            // the one already sealed says the catalog holds what the stores
+            // held then. Facts it has just changed break that: a flag put
+            // back to its old value (a chat archived, then unarchived) would
+            // match the sealed fingerprint and never be read again.
+            if pass.changed && *scope != SweepScope::everything() {
+                unseal(self.state);
+                self.checkpoints.save(self.state);
+            } else if pass.checkpoint {
                 self.checkpoints.save(self.state);
             }
             // Its stores are in the fingerprint; sealing it over a store that

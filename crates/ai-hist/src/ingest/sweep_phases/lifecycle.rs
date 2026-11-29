@@ -61,6 +61,8 @@ impl From<Facts> for Reading {
 pub(super) struct Pass {
     /// The sync state moved and wants checkpointing.
     pub(super) checkpoint: bool,
+    /// Catalog rows changed.
+    pub(super) changed: bool,
     /// A store that exists was not read, in whole or in part: the sweep has
     /// not seen everything its fingerprint counted.
     pub(super) unread: bool,
@@ -101,17 +103,20 @@ pub(super) fn apply_for_source(
             }
             Pass {
                 checkpoint: applied.unread == 0,
+                changed: applied.changed > 0,
                 unread: applied.unread > 0,
             }
         }
         Ok(None) => Pass {
             checkpoint: false,
+            changed: false,
             unread: false,
         },
         Err(error) => {
             sync_note!("  [{source}] lifecycle unavailable: {error:#}");
             Pass {
                 checkpoint: false,
+                changed: false,
                 unread: true,
             }
         }

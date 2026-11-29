@@ -154,22 +154,36 @@ pub(super) fn fingerprint_candidates(env: &DiscoveryEnv<'_>) -> Result<Vec<Candi
 }
 
 fn validated_summary_db(brain_root: &Path, context: &AcquisitionContext<'_>) -> Option<PathBuf> {
-    let db = roots::summary_db_for_brain(brain_root)?;
-    if !db.try_exists().ok()? {
-        return None;
+    checked_summary_db(brain_root, context).ok().flatten()
+}
+
+/// The summary store of `brain_root`, when it is there and is this root's
+/// own. `Ok(None)` is an answer: no store, or one this root does not own.
+/// An error is not: the filesystem could not say, so what the store holds
+/// is unread.
+fn checked_summary_db(
+    brain_root: &Path,
+    context: &AcquisitionContext<'_>,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(db) = roots::summary_db_for_brain(brain_root) else {
+        return Ok(None);
+    };
+    if !db.try_exists()? {
+        return Ok(None);
     }
-    let parent = std::fs::canonicalize(db.parent()?).ok()?;
+    let Some(parent) = db.parent() else {
+        return Ok(None);
+    };
+    let parent = std::fs::canonicalize(parent)?;
     for path in roots::summary_db_paths(brain_root) {
-        if !path.try_exists().ok()? {
+        if !path.try_exists()? {
             continue;
         }
-        let canonical = std::fs::canonicalize(&path).ok()?;
-        if !canonical.starts_with(&parent) {
-            return None;
+        if !std::fs::canonicalize(&path)?.starts_with(&parent) || context.validate(&path).is_err() {
+            return Ok(None);
         }
-        context.validate(&path).ok()?;
     }
-    Some(db)
+    Ok(Some(db))
 }
 
 fn has_summaries_table(conn: &Connection) -> Result<bool> {
@@ -200,8 +214,13 @@ pub(super) fn reconcile_lifecycle(
     brain_root: &Path,
     context: &AcquisitionContext<'_>,
 ) -> Result<Option<usize>> {
-    let Some(db) = validated_summary_db(brain_root, context) else {
-        return Ok(Some(0));
+    let db = match checked_summary_db(brain_root, context) {
+        Ok(Some(db)) => db,
+        Ok(None) => return Ok(Some(0)),
+        Err(error) => {
+            eprintln!("Antigravity {} lifecycle: {error}", brain_root.display());
+            return Ok(None);
+        }
     };
     let facts = match crate::providers::sqlite_snapshot(context, &db, read_lifecycle) {
         Ok(facts) => facts,
@@ -221,6 +240,12 @@ pub(super) fn reconcile_lifecycle(
         let Ok(sid) = catalog_id(&native_id) else {
             continue;
         };
+        // The app and the IDE keep a store each and may both name one
+        // conversation id: only the store the session was catalogued from
+        // describes it, as for its title.
+        if !session_belongs_to_brain(conn, &sid, brain_root)? {
+            continue;
+        }
         // The parent is named by its native id; the catalog knows it by this.
         facts.parent_session_id = facts
             .parent_session_id
@@ -255,7 +280,9 @@ fn read_lifecycle(conn: &Connection) -> Result<LifecycleFacts> {
             let flags: (Option<i64>, Option<i64>) = (row.get(1)?, row.get(2)?);
             Ok((row.get::<_, String>(0)?, flags))
         })?;
-        for (id, (low, high)) in rows.flatten() {
+        for row in rows {
+            // A row that cannot be read fails the read: its fact is unread.
+            let (id, (low, high)) = row?;
             if low == high {
                 out.entry(id).or_default().archived = low.map(|flag| flag != 0);
             }

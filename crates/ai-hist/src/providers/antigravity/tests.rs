@@ -1446,3 +1446,78 @@ fn cross_root_summary_title_reconciliation_ignores_other_root_sessions() {
         .unwrap();
     assert_eq!(title.as_deref(), Some("App Title"));
 }
+
+#[test]
+fn cross_root_lifecycle_reconciliation_ignores_other_root_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let app_variant = home.path().join(".gemini/antigravity");
+    let ide_variant = home.path().join(".gemini/antigravity-ide");
+    let app_logs = app_variant.join("brain/conv-same/.system_generated/logs");
+    std::fs::create_dir_all(&app_logs).unwrap();
+    std::fs::create_dir_all(ide_variant.join("brain")).unwrap();
+    let step = serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"hello"}).to_string() + "\n";
+    std::fs::write(app_logs.join("transcript_full.jsonl"), &step).unwrap();
+    // The app has the conversation unarchived; the IDE's store, which the
+    // session was not catalogued from, has it archived under a parent.
+    for (variant, archived, parent) in [(&app_variant, 0, ""), (&ide_variant, 1, "conv-ide-parent")]
+    {
+        Connection::open(variant.join("conversation_summaries.db"))
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '');
+                 INSERT INTO conversation_summaries (conversation_id, parent_conversation_id) VALUES ('conv-same', '{parent}');
+                 CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED, archived UNINDEXED, title);
+                 INSERT INTO conversations_fts (conversation_id, chunk_index, archived, title) VALUES ('conv-same', 0, {archived}, 't');"
+            ))
+            .unwrap();
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    crate::init_db(&conn).unwrap();
+    let context = AcquisitionContext::new(ID, &roots);
+    let captured = storage::capture(&app_logs.join("transcript_full.jsonl"), &context).unwrap();
+    normalize::write(&conn, &captured.payload).unwrap();
+    let sid = captured.payload["sid"].as_str().unwrap().to_string();
+    for root in roots.for_provider(ID) {
+        summary::reconcile_lifecycle(&conn, root, &context).unwrap();
+    }
+    let facts = crate::SessionLifecycle::from_column(
+        conn.query_row(
+            "SELECT lifecycle_json FROM sessions WHERE source='antigravity' AND session_id=?1",
+            [&sid],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        (facts.archived, facts.parent_session_id),
+        (Some(false), None)
+    );
+}
+
+#[test]
+fn an_archive_row_that_cannot_be_read_is_unread_lifecycle() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let variant = home.path().join(".gemini/antigravity");
+    std::fs::create_dir_all(variant.join("brain")).unwrap();
+    // A store whose index holds the flag as text: its facts cannot be read.
+    Connection::open(variant.join("conversation_summaries.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT NOT NULL DEFAULT '');
+             CREATE TABLE conversations_fts (conversation_id TEXT, archived);
+             INSERT INTO conversations_fts VALUES ('conv-1', 'yes');",
+        )
+        .unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::init_db(&conn).unwrap();
+    let context = AcquisitionContext::new(ID, &roots);
+    let read: Vec<Option<usize>> = roots
+        .for_provider(ID)
+        .iter()
+        .map(|root| summary::reconcile_lifecycle(&conn, root, &context).unwrap())
+        .collect();
+    assert!(read.contains(&None), "{read:?}");
+}

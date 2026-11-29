@@ -197,6 +197,16 @@ fn isolate_home(home: &Path) {
         home.join(".local/share/opencode/opencode.db"),
     );
     std::env::remove_var("AI_HIST_DB");
+    // A developer's own store overrides would have the phases read that
+    // store, and not the synthetic one the lifecycle stores are written to.
+    for name in [
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "GROK_HOME",
+    ] {
+        std::env::remove_var(name);
+    }
 }
 
 /// Where a desktop app keeps its data under `home` on this platform.
@@ -292,7 +302,7 @@ fn write_lifecycle_stores(home: &Path, manifest: &Value, rows: usize) {
 }
 
 /// The lifecycle stores a cold run starts with, when the driver asked for
-/// them. Outside the timed region.
+/// them. Outside the timed region and the read counters.
 fn prepare_lifecycle_stores(home: &Path) {
     let rows = std::env::var("AI_HIST_BENCH_LIFECYCLE_ROWS")
         .ok()
@@ -528,7 +538,6 @@ fn run_phase(phase: &str, home: &Path, db_path: &Path) -> Measurement {
                 "cold_sync needs a database that does not exist yet: {}",
                 db_path.display()
             );
-            prepare_lifecycle_stores(home);
             let (store_bytes, store_files) = store_size(home);
             let before = row_count(db_path);
             let started = Instant::now();
@@ -626,6 +635,11 @@ fn benchmark_phase() {
     let db_path = env_path("AI_HIST_BENCH_DB");
     isolate_home(&home);
 
+    // Setup, before the read counters are sampled: reading the manifest is
+    // not the phase's work, and the clock does not cover it either.
+    if phase == "cold_sync" {
+        prepare_lifecycle_stores(&home);
+    }
     let io_before = proc_io();
     let measurement = run_phase(&phase, &home, &db_path);
     let io_after = proc_io();

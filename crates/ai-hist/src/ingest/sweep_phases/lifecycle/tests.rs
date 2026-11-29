@@ -517,6 +517,73 @@ fn an_opencode_session_in_two_stores_takes_its_facts_from_the_first() {
 }
 
 #[test]
+fn an_opencode_session_copied_to_v2_is_described_by_its_v2_row_alone() {
+    let mut home = Home::new();
+    harness_db(
+        &home.path().join(".local/share/opencode/opencode.db"),
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT,
+            fork_session_id TEXT, share_url TEXT, time_archived INTEGER);
+         INSERT INTO session VALUES ('ses_moved', 'ses_old_parent'), ('ses_v1_only', 'ses_parent');
+         INSERT INTO session_v2 (id) VALUES ('ses_moved');",
+    );
+    home.catalog("opencode", "ses_moved");
+    home.catalog("opencode", "ses_v1_only");
+    assert!(home.apply("opencode"));
+    // OpenCode 2 records no parent for it: the OpenCode 1 row's is not kept.
+    assert_eq!(home.facts("opencode", "ses_moved").parent_session_id, None);
+    assert_eq!(
+        home.facts("opencode", "ses_v1_only")
+            .parent_session_id
+            .as_deref(),
+        Some("ses_parent")
+    );
+}
+
+#[test]
+fn an_unreadable_opencode_store_keeps_the_others_and_is_retried() {
+    let mut home = Home::new();
+    let dir = home.path().join(".local/share/opencode");
+    harness_db(
+        &dir.join("opencode.db"),
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT,
+            fork_session_id TEXT, share_url TEXT, time_archived INTEGER);
+         INSERT INTO session_v2 (id, time_archived) VALUES ('ses_ok', 1700000001234);",
+    );
+    std::fs::write(dir.join("opencode-dev.db"), b"this is not a database").unwrap();
+    home.catalog("opencode", "ses_ok");
+    let pass = home.pass("opencode");
+    assert!(pass.unread, "the sweep must not seal over the unread store");
+    assert!(!pass.checkpoint, "and its stamp is not recorded");
+    assert_eq!(home.facts("opencode", "ses_ok").archived, Some(true));
+    assert!(home.pass("opencode").unread, "still unread, so read again");
+    std::fs::remove_file(dir.join("opencode-dev.db")).unwrap();
+    let pass = home.pass("opencode");
+    assert_eq!((pass.checkpoint, pass.unread), (true, false));
+}
+
+#[test]
+fn an_opencode_store_without_parent_ids_still_owns_its_sessions() {
+    let mut home = Home::new();
+    let dir = home.path().join(".local/share/opencode");
+    // An OpenCode 1 table from before `parent_id`: it says nothing of the
+    // session, and it is still the store the session was indexed from.
+    harness_db(
+        &dir.join("opencode.db"),
+        "CREATE TABLE session (id TEXT PRIMARY KEY); INSERT INTO session VALUES ('ses_first');",
+    );
+    harness_db(
+        &dir.join("opencode-dev.db"),
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT,
+            fork_session_id TEXT, share_url TEXT, time_archived INTEGER);
+         INSERT INTO session_v2 (id, parent_id, time_archived) VALUES ('ses_first', 'ses_elsewhere', 1700000001234);",
+    );
+    home.catalog("opencode", "ses_first");
+    assert!(home.apply("opencode"));
+    assert!(home.facts("opencode", "ses_first").is_empty());
+}
+
+#[test]
 fn the_cursor_fingerprint_stamp_moves_with_archive_flags_and_nothing_else() {
     let home = Home::new();
     let roots = home.roots();
