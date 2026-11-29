@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn whole_session_turn_headers_do_not_read_transcript_bodies() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
         conn.execute("INSERT INTO session_events(source,session_id,event_uid,ts_ms,message_id,role,kind,text) VALUES('claude','headers','u',100,'m','user','text',?1)", ["x".repeat(1024 * 1024)]).unwrap();
         conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -125,7 +125,8 @@ mod tests {
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
-        }));
+        }))
+        .unwrap();
         let headers = grouped_turn_headers(&conn, "claude", "headers").unwrap();
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0].message_id.as_deref(), Some("m"));

@@ -81,11 +81,11 @@ fn pi_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
         FIXTURE.replace("custom-history-session", "other-session"),
     )
     .unwrap();
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::only([ID]).with_paths(
         crate::ingest::path_scope::PathScope::from_paths([path.clone()]),
     );
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let read = |id| {
         store
             .session(
@@ -97,7 +97,7 @@ fn pi_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
     assert!(read("custom-history-session").is_some());
     assert!(read("other-session").is_none());
     crate::ingest::sync_basic(
-        &conn,
+        &mut conn,
         store.db_path(),
         store.roots(),
         true,
@@ -106,7 +106,7 @@ fn pi_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
     .unwrap();
     assert!(read("other-session").is_some());
     std::fs::write(sibling, "not readable Pi").unwrap();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     assert!(read("other-session").is_some());
 }
 #[test]
@@ -558,10 +558,10 @@ fn pi_cache_preserves_unvisited_files_and_partial_tails_retry() {
 #[test]
 fn pi_unchanged_sync_repairs_lost_events_despite_file_cache() {
     let (_temp, store, _path) = fixture();
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::everything();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
-    let count = || {
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    let count = |conn: &rusqlite::Connection| {
         conn.query_row(
             "SELECT count(*) FROM session_events WHERE source='pi'",
             [],
@@ -569,15 +569,15 @@ fn pi_unchanged_sync_repairs_lost_events_despite_file_cache() {
         )
         .unwrap()
     };
-    let original = count();
+    let original = count(&conn);
     conn.execute(
         "DELETE FROM session_events WHERE source='pi' AND role='assistant'",
         [],
     )
     .unwrap();
-    assert!(count() < original);
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
-    assert_eq!(count(), original);
+    assert!(count(&conn) < original);
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    assert_eq!(count(&conn), original);
 }
 
 #[test]

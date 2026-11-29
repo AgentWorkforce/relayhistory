@@ -25,11 +25,11 @@ fn omp_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
         FIXTURE.replace("019b76da-a800-7000-8000-000000000001", "other-session"),
     )
     .unwrap();
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::only([ID]).with_paths(
         crate::ingest::path_scope::PathScope::from_paths([path.clone()]),
     );
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let read = |id| {
         store
             .session(
@@ -41,7 +41,7 @@ fn omp_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
     assert!(read("019b76da-a800-7000-8000-000000000001").is_some());
     assert!(read("other-session").is_none());
     crate::ingest::sync_basic(
-        &conn,
+        &mut conn,
         store.db_path(),
         store.roots(),
         true,
@@ -50,7 +50,7 @@ fn omp_scoped_tick_skips_sibling_and_full_backstop_preserves_it() {
     .unwrap();
     assert!(read("other-session").is_some());
     std::fs::write(sibling, "not readable Pi").unwrap();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     assert!(read("other-session").is_some());
 }
 #[test]
