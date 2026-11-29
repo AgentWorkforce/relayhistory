@@ -4,14 +4,10 @@ use ai_hist::{
     DiscoveryOptions, HydrateOptions, ProviderRoots, Role, SessionEvidence, SessionQuery,
     SessionRef, SessionStore, Source, StoreOptions, SyncOptions,
 };
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 const NATIVE: &str = "00000000000000000000000000000001";
-fn sid(native: &str, variant: &str) -> String {
-    format!(
-        "root:{:x}:{native}",
-        Sha256::digest(format!(".gemini/{variant}/brain").as_bytes())
-    )
+fn sid(native: &str) -> String {
+    native.to_owned()
 }
 fn stage(home: &Path, case: &str) -> PathBuf {
     fn copy(from: &Path, to: &Path) {
@@ -51,7 +47,7 @@ fn open(home: &Path) -> SessionStore {
     .unwrap()
 }
 fn reference() -> SessionRef {
-    SessionRef::id(Source::Antigravity, sid(NATIVE, "antigravity"))
+    SessionRef::id(Source::Antigravity, sid(NATIVE))
 }
 fn hydrate(store: &SessionStore) {
     store
@@ -72,7 +68,7 @@ fn antigravity_discover_hydrate_reopen_export_and_sync() {
         home.path(),
         provider_support::HistoryCase {
             source: Source::Antigravity,
-            session_id: &sid(NATIVE, "antigravity"),
+            session_id: &sid(NATIVE),
             messages: &[
                 (Role::User, "Remember the synthetic fixture color blue."),
                 (Role::Assistant, "The synthetic fixture answer is blue."),
@@ -164,27 +160,46 @@ fn antigravity_compact_to_full_then_compact_fallback_keeps_identity() {
     }
 }
 #[test]
-fn antigravity_variant_roots_keep_reused_native_ids_separate() {
+fn antigravity_variant_roots_index_native_ids_and_reject_collisions() {
     let home = tempfile::tempdir().unwrap();
     let full = stage(home.path(), "ordinary");
-    let other = home
+    let cli_id = "00000000000000000000000000000099";
+    let cli_distinct = home
         .path()
         .join(".gemini/antigravity-cli/brain")
-        .join(NATIVE)
+        .join(cli_id)
         .join(".system_generated/logs/transcript_full.jsonl");
-    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-    std::fs::copy(&full, &other).unwrap();
+    std::fs::create_dir_all(cli_distinct.parent().unwrap()).unwrap();
+    std::fs::copy(&full, &cli_distinct).unwrap();
     let store = open(home.path());
     store.sync(SyncOptions::default().force(true)).unwrap();
-    for variant in ["antigravity", "antigravity-cli"] {
+    for id in [NATIVE, cli_id] {
         assert!(store
             .session(
-                &SessionRef::id(Source::Antigravity, sid(NATIVE, variant)),
+                &SessionRef::id(Source::Antigravity, sid(id)),
                 SessionQuery::default()
             )
             .unwrap()
             .is_some());
     }
+    // A second live root reusing an already-owned native ID fails closed
+    // instead of silently overwriting the first conversation.
+    let colliding = home
+        .path()
+        .join(".gemini/antigravity-ide/brain")
+        .join(NATIVE)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(colliding.parent().unwrap()).unwrap();
+    std::fs::copy(&full, &colliding).unwrap();
+    let discover_report = store
+        .discover(DiscoveryOptions::default().sources([Source::Antigravity]))
+        .unwrap();
+    assert!(
+        !discover_report.diagnostics.is_empty(),
+        "cross-root native ID collision must surface a discovery diagnostic"
+    );
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    assert_eq!(read(&store).session.raw_path, Some(full));
 }
 #[test]
 #[cfg(unix)]
@@ -211,10 +226,7 @@ fn antigravity_truncated_compact_is_observable_without_destroying_full_text() {
     let home = tempfile::tempdir().unwrap();
     let full = stage(home.path(), "long");
     let store = open(home.path());
-    let reference = SessionRef::id(
-        Source::Antigravity,
-        sid("00000000000000000000000000000005", "antigravity"),
-    );
+    let reference = SessionRef::id(Source::Antigravity, sid("00000000000000000000000000000005"));
     store.sync(SyncOptions::default().force(true)).unwrap();
     let before = store
         .session(&reference, SessionQuery::default())
@@ -335,7 +347,7 @@ fn antigravity_partial_survivor_allows_unrelated_retirement_but_failed_capture_d
     std::fs::create_dir_all(deleted.parent().unwrap()).unwrap();
     std::fs::write(&deleted, &original).unwrap();
     let store = open(home.path());
-    let other = SessionRef::id(Source::Antigravity, sid("deleted-native", "antigravity"));
+    let other = SessionRef::id(Source::Antigravity, sid("deleted-native"));
     store.sync(SyncOptions::default().force(true)).unwrap();
     assert!(store
         .session(&other, SessionQuery::default())

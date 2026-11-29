@@ -73,27 +73,68 @@ pub(super) fn locate<'a>(roots: &'a ProviderRoots, path: &Path) -> Result<(&'a P
     Ok((root.as_path(), native.to_owned()))
 }
 
+pub(super) fn relative_root(roots: &ProviderRoots, root: &Path) -> Result<String> {
+    Ok(root
+        .strip_prefix(&roots.home)
+        .unwrap_or(root)
+        .to_str()
+        .context("ANTIGRAVITY_INVALID_PATH: non-UTF8 root")?
+        .replace('\\', "/"))
+}
+
 pub(super) fn identity_for_native(
+    _roots: &ProviderRoots,
+    _root: &Path,
+    native: &str,
+) -> Result<String> {
+    Ok(native.to_owned())
+}
+
+/// Previous root-namespaced conversation ID (`root:<sha256>:<native>`) used
+/// through `antigravity_transcript_v4`, computed only to retire legacy local
+/// rows during upgrade to native conversation IDs.
+pub(super) fn legacy_root_identity(
     roots: &ProviderRoots,
     root: &Path,
     native: &str,
 ) -> Result<String> {
-    // A root namespace prevents App, CLI, IDE and explicitly supplied roots
-    // from collapsing distinct conversations that happen to reuse an ID.
     Ok(format!(
         "root:{:x}:{native}",
-        Sha256::digest(
-            root.strip_prefix(&roots.home)
-                .unwrap_or(root)
-                .to_str()
-                .context("ANTIGRAVITY_INVALID_PATH: non-UTF8 root")?
-                .replace('\\', "/")
-                .as_bytes()
-        )
+        Sha256::digest(relative_root(roots, root)?.as_bytes())
     ))
 }
 
 pub(super) fn identity(roots: &ProviderRoots, path: &Path) -> Result<String> {
     let (root, native) = locate(roots, path)?;
     identity_for_native(roots, root, &native)
+}
+
+/// Extract `<brain_root>` from `<brain_root>/<conv>/.system_generated/logs/<transcript>`.
+pub(super) fn brain_root_of(path: &Path) -> Option<&Path> {
+    let logs = path.parent()?;
+    let sys = logs.parent()?;
+    let conv = sys.parent()?;
+    (logs.file_name() == Some(std::ffi::OsStr::new("logs"))
+        && sys.file_name() == Some(std::ffi::OsStr::new(".system_generated")))
+    .then(|| conv.parent())
+    .flatten()
+}
+
+/// Extract `<brain_root>` from `<brain_root>/<conv>/.system_generated/subagents/<child>.json`.
+pub(super) fn brain_root_of_subagent_locator(path: &Path) -> Option<&Path> {
+    let subagents = path.parent()?;
+    let sys = subagents.parent()?;
+    let conv = sys.parent()?;
+    (subagents.file_name() == Some(std::ffi::OsStr::new("subagents"))
+        && sys.file_name() == Some(std::ffi::OsStr::new(".system_generated")))
+    .then(|| conv.parent())
+    .flatten()
+}
+
+pub(super) fn same_brain_root(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(ca, cb)| ca == cb)
 }
