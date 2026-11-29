@@ -12,10 +12,7 @@ use anyhow::{ensure, Context};
 use std::collections::BTreeSet;
 
 pub(super) fn session(conn: &Connection, session: &Session, path: &Path) -> Result<usize> {
-    let transaction = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     file_history::check_identity(conn, ID, "KILO", &session.id, path)?;
     let shared = Snapshot::capture(conn, ID, &session.id)?;
     let mut keys = Keys::default();

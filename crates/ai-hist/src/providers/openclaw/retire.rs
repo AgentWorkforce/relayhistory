@@ -46,7 +46,7 @@ pub(super) fn retire_missing_locators(
         };
         if proven && in_scope(&path, ctx.paths) && confirmed_missing(ctx.roots, &path)? {
             crate::ingest::check_capture_cancelled()?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             if path.file_name().is_some_and(|n| n == storage::DATABASE) {
                 retire_absent(&tx, &path, &[])?;
             } else {

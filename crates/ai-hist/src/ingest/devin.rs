@@ -282,17 +282,7 @@ pub(crate) fn list_session_ids(src: &Connection) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a, the same non-cryptographic fold the opencode stamp uses: it only
-/// has to change when the bytes change.
-fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+use super::stamp_hash::{fnv, FNV_OFFSET};
 
 /// Register `ai_hist_fnv` on a read-only Devin connection.
 ///
@@ -611,15 +601,9 @@ pub(crate) fn normalize(
     loaded: &DevinSession,
     raw_path: &str,
 ) -> Result<DevinIngestCounts> {
-    conn.execute_batch("SAVEPOINT ai_hist_devin_session")?;
-    let result = normalize_inner(conn, loaded, raw_path);
-    if result.is_ok() {
-        conn.execute_batch("RELEASE ai_hist_devin_session")?;
-    } else {
-        let _ =
-            conn.execute_batch("ROLLBACK TO ai_hist_devin_session; RELEASE ai_hist_devin_session;");
-    }
-    result
+    crate::store::with_write_savepoint(conn, "ai_hist_devin_session", |conn| {
+        normalize_inner(conn, loaded, raw_path)
+    })
 }
 
 fn normalize_inner(
@@ -833,16 +817,9 @@ fn reassign_shared_prompts(
 /// canonical tables, so the canonical rows removed here are always the local
 /// pass's own output.
 fn retire_session(conn: &Connection, session_id: &str) -> Result<()> {
-    conn.execute_batch("SAVEPOINT ai_hist_devin_retirement")?;
-    let result = retire_session_inner(conn, session_id);
-    if result.is_ok() {
-        conn.execute_batch("RELEASE ai_hist_devin_retirement")?;
-    } else {
-        conn.execute_batch(
-            "ROLLBACK TO ai_hist_devin_retirement; RELEASE ai_hist_devin_retirement",
-        )?;
-    }
-    result
+    crate::store::with_write_savepoint(conn, "ai_hist_devin_retirement", |conn| {
+        retire_session_inner(conn, session_id)
+    })
 }
 
 fn retire_session_inner(conn: &Connection, session_id: &str) -> Result<()> {
@@ -943,17 +920,12 @@ fn retire_session_inner(conn: &Connection, session_id: &str) -> Result<()> {
                  (SELECT source_stamp FROM session_presences \
                   WHERE source = 'devin' AND session_id = ?1 \
                     AND location = 'remote' AND source_stamp IS NOT NULL \
-                  LIMIT 1)), \
-               discovery_state = CASE \
-                 WHEN EXISTS(SELECT 1 FROM session_observations \
-                             WHERE source = 'devin' AND session_id = ?1 \
-                               AND location = 'remote' AND discovery_state = 'full') \
-                   OR EXISTS(SELECT 1 FROM session_presences \
-                             WHERE source = 'devin' AND session_id = ?1 \
-                               AND location = 'remote' AND discovery_state = 'full') \
-                 THEN 'full' ELSE 'shallow' END \
+                  LIMIT 1)) \
              WHERE source = 'devin' AND session_id = ?1",
             [session_id],
+        )?;
+        crate::discovery_state::recompute_catalog_from_surviving(
+            conn, "devin", session_id, false, false,
         )?;
     } else {
         // No surviving remote view of the session: the catalog row goes, and

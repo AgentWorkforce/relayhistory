@@ -309,7 +309,7 @@ fn sweep_database(
         Ok(conversations.into_iter().map(|c| c.id).collect::<Vec<_>>())
     })?;
     ids.extend(kept);
-    let tx = ctx.conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(ctx.conn)?;
     retire::retire_absent(&tx, path, &ids)?;
     tx.commit()?;
     Ok((inserted, unread, stamps))
@@ -346,7 +346,7 @@ fn normalize_one(
             Read::Whole => events::events(context, conn, path, schema, window)?,
         };
     }
-    let tx = ctx.conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(ctx.conn)?;
     let n = match plan {
         Some(_) => normalize::append(&tx, conv, path)?,
         None => normalize::session(&tx, conv, path)?,

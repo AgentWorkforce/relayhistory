@@ -799,20 +799,12 @@ fn write_local_checkpoint(
     records_parsed: i64,
     source_diagnostics: &[HydrationDiagnostic],
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE sessions SET discovery_state = 'full', source_stamp = ?, parser_version = ? \
-         WHERE source = ? AND session_id = ?",
-        params![
-            snapshot.stamp,
-            HYDRATION_PARSER_VERSION,
-            options.source,
-            options.session_id
-        ],
-    )?;
-    tx.execute(
-        "UPDATE session_presences SET discovery_state = 'full' \
-         WHERE source = ? AND session_id = ? AND location = 'local'",
-        params![options.source, options.session_id],
+    crate::discovery_state::promote_local_hydrated(
+        tx,
+        &options.source,
+        &options.session_id,
+        Some(snapshot.stamp.as_str()),
+        HYDRATION_PARSER_VERSION,
     )?;
     let last_event_at_ms = max_event_time(tx, &options.source, &options.session_id)?;
     let last_tool_result_index = max_tool_result_index(tx, &options.source, &options.session_id)?;

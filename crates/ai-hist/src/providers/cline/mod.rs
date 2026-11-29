@@ -302,7 +302,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         let path = Path::new(&candidate.locator);
         let attempt = || -> Result<(usize, String)> {
             let snapshot = artifact(path, &AcquisitionContext::new(ID, ctx.roots))?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let n = normalize::write(&tx, &snapshot.payload, path)?;
             tx.commit()?;
             Ok((n, format::string(&snapshot.payload, "sessionId")?.into()))
@@ -386,7 +386,7 @@ fn retire_missing(conn: &Connection, roots: &ProviderRoots) -> Result<()> {
             }
         }
         if all_missing {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(conn)?;
             crate::providers::file_history::retire_local_session_with_prompts(
                 &tx,
                 ID,

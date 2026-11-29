@@ -137,7 +137,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
                 }
             };
             let write = || -> Result<usize> {
-                let tx = ctx.conn.unchecked_transaction()?;
+                let tx = crate::store::immediate_transaction(ctx.conn)?;
                 let count = normalize::session(&tx, &session, &path)?;
                 tx.commit()?;
                 Ok(count)
@@ -161,7 +161,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             }
         };
         let retire = || -> Result<()> {
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             normalize::retire_deleted(&tx, &path, &ids)?;
             tx.commit()?;
             Ok(())
@@ -191,7 +191,7 @@ fn retire_missing_databases(ctx: &SweepContext<'_>) -> Result<u64> {
         }
         let retire = || -> Result<()> {
             if storage::confirmed_missing(ctx.roots, &path)? {
-                let tx = ctx.conn.unchecked_transaction()?;
+                let tx = crate::store::immediate_transaction(ctx.conn)?;
                 normalize::retire_deleted(&tx, &path, &[])?;
                 tx.commit()?;
             }

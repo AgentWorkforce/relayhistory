@@ -378,7 +378,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         }
         let ingest = || -> Result<(usize, String)> {
             let snapshot = snapshot(path, &AcquisitionContext::new(ID, ctx.roots))?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let inserted = normalize::write(&tx, &snapshot.payload, path)?;
             tx.commit()?;
             Ok((

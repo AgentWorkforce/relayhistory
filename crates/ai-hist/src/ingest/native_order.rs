@@ -41,10 +41,7 @@ pub(crate) fn begin<'a>(
     session: Option<&str>,
 ) -> Result<Capture<'a>> {
     let claude_write = super::claude_write_fence::acquire(conn, source)?;
-    let transaction = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
     let id = Rc::new(());
     FRAMES.with(|frames| {
         frames.borrow_mut().push(Frame {

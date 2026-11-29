@@ -444,6 +444,38 @@ fn default_cooldown_prevents_back_to_back_writer_batches() {
     assert_eq!(maintenance::run(&store, &opts, now + 1000).unwrap().rows, 1);
 }
 
+#[test]
+fn partial_eviction_clears_hydration_checkpoints_and_removes_registered_agent_name() {
+    let (_dir, store, conn) = fixture();
+    session(&conn, "partial", 40, 6);
+    conn.execute(
+        "INSERT INTO session_hydration_checkpoints \
+         (source, session_id, location, source_stamp, parser_version, updated_ms) \
+         VALUES ('codex', 'partial', 'local', 'stamp-1', 1, 100)",
+        [],
+    )
+    .unwrap();
+    store
+        .set_registered_agent_name(crate::Source::Codex, "partial", Some("old-agent"))
+        .unwrap();
+    acknowledge(&store, "cloud");
+    let opts = RetentionOptions {
+        max_rows: 2,
+        ..Default::default()
+    };
+    let first = run(&store, &opts, NOW).unwrap();
+    assert_eq!(first.rows, 2);
+    assert_eq!(first.sessions, 0);
+    assert_eq!(
+        count(&conn, "session_hydration_checkpoints"),
+        0,
+        "hydration checkpoints must be cleared on the first partial eviction batch"
+    );
+    let report = drain(&store, opts);
+    assert_eq!(report.sessions, 1);
+    assert_eq!(count(&conn, "registered_agent_names"), 0);
+}
+
 mod changes;
 mod generation;
 mod plans;

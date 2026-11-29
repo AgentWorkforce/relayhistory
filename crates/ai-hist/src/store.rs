@@ -24,7 +24,12 @@ mod history_lines;
 pub use history_lines::{parse_claude, parse_codex};
 mod retired_sources;
 pub(crate) mod sync_connection;
+mod tx;
 pub use retired_sources::is_retired_source;
+pub(crate) use tx::{
+    immediate_transaction, immediate_transaction_if_autocommit, read_snapshot,
+    read_snapshot_if_autocommit, with_savepoint, with_write_savepoint,
+};
 mod schema_check;
 use schema_check::REQUIRED_SESSIONS_COLUMNS;
 mod query_filter;
@@ -2330,21 +2335,17 @@ pub fn upsert_session_presence(
     source_stamp: Option<&str>,
     discovery_state: Option<&str>,
 ) -> Result<()> {
-    // Discovery runs this once per freshly read session; the prepared
-    // statement rides the connection's cache.
-    conn.prepare_cached(
+    let sql = format!(
         "INSERT INTO session_presences \
          (source, session_id, location, raw_locator, source_stamp, discovery_state) \
          VALUES (?, ?, ?, ?, ?, ?) \
          ON CONFLICT(source, session_id, location) DO UPDATE SET \
          raw_locator = COALESCE(excluded.raw_locator, session_presences.raw_locator), \
          source_stamp = COALESCE(excluded.source_stamp, session_presences.source_stamp), \
-         discovery_state = CASE \
-             WHEN session_presences.discovery_state = 'full' THEN 'full' \
-             ELSE COALESCE(excluded.discovery_state, session_presences.discovery_state) \
-         END",
-    )?
-    .execute(params![
+         {}",
+        crate::discovery_state::PRESENCE_UPSERT_ASSIGN,
+    );
+    conn.prepare_cached(&sql)?.execute(params![
         source,
         session_id,
         location.as_str(),
@@ -2391,10 +2392,7 @@ pub fn session_markers(
     //
     // A caller that already holds a transaction supplies the snapshot itself;
     // opening a nested one would fail outright.
-    let snapshot = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let snapshot = read_snapshot_if_autocommit(conn)?;
     let mut markers = Vec::new();
     let mut cursor = None;
     loop {
@@ -3483,10 +3481,7 @@ fn read_user_turns(
     //
     // A caller that already holds a transaction supplies the snapshot itself;
     // opening a nested one would fail outright.
-    let snapshot = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
+    let snapshot = read_snapshot_if_autocommit(conn)?;
     let (headers, has_more) = match limit {
         Some(limit) => user_turn_page::page_headers(conn, source, session_id, limit, after)?,
         None => (grouped_turn_headers(conn, source, session_id)?, false),

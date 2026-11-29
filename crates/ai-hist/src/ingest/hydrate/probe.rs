@@ -61,7 +61,7 @@ impl HydrationProbe {
             include_related: !matches!(source, "codex" | "claude"),
             ..options
         };
-        let probe = conn.unchecked_transaction()?;
+        let probe = crate::store::read_snapshot(conn)?;
         let snapshot = source_snapshot(&probe, &options, &target, roots, None);
         probe.rollback()?;
         let snapshot = match snapshot {
@@ -135,7 +135,7 @@ impl HydrationProbe {
             return Ok(Vec::new());
         };
         if !self.claude_sidecars.contains_key(directory) {
-            let probe = conn.unchecked_transaction()?;
+            let probe = crate::store::read_snapshot(conn)?;
             let walked = claude_sidecars(&probe, directory);
             probe.rollback()?;
             let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();

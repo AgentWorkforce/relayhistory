@@ -125,7 +125,7 @@ fn sweep_dir(
                 return Ok((0, false, native));
             }
             let id = s.id.clone();
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let n = legacy::complete_or_append(&tx, s, path)?;
             // A rewritten file that now holds another session drops the old,
             // once the rewrite is complete.

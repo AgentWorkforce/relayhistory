@@ -139,7 +139,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         }
         crate::ingest::check_capture_cancelled()?;
         let sessions = storage::all(&context, &path)?;
-        let tx = ctx.conn.unchecked_transaction()?;
+        let tx = crate::store::immediate_transaction(ctx.conn)?;
         for session in &sessions {
             crate::ingest::check_capture_cancelled()?;
             inserted += normalize::session(&tx, session, &path)?;
@@ -166,7 +166,7 @@ fn retire_missing_databases(ctx: &SweepContext<'_>) -> Result<()> {
         let path = PathBuf::from(path);
         if storage::in_scope(&path, ctx.paths) && storage::confirmed_missing(ctx.roots, &path)? {
             crate::ingest::check_capture_cancelled()?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             normalize::retire_deleted(&tx, &path, &[])?;
             tx.commit()?;
         }

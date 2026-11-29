@@ -917,18 +917,7 @@ pub(crate) fn stamp_json_tree_session(
     Ok(stamp)
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a. Not a security primitive and not asked to be one: this only has to
-/// change when the bytes change, over files one process wrote and this process
-/// reads back.
-fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+use super::stamp_hash::{fnv, FNV_OFFSET};
 
 /// Visit every `*.json` in one directory, returning their stems. Sorted, so
 /// the fold is order-independent of the filesystem's own listing order; a

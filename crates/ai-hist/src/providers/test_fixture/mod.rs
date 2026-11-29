@@ -224,7 +224,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         let path = Path::new(&c.locator);
         let context = AcquisitionContext::new(ID, ctx.roots);
         let payload: Value = serde_json::from_slice(&context.read(path)?)?;
-        let tx = ctx.conn.unchecked_transaction()?;
+        let tx = crate::store::immediate_transaction(ctx.conn)?;
         inserted += normalize(&tx, &payload, path)?;
         tx.commit()?;
     }

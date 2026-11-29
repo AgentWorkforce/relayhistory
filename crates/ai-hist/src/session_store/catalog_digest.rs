@@ -149,7 +149,7 @@ fn comparable_floor(
 /// columns is then not a change.
 fn revisions_since(conn: &Connection, since: i64) -> Result<(Vec<SessionKey>, DigestMap), Error> {
     if conn.is_autocommit() {
-        let snapshot = conn.unchecked_transaction().map_err(Error::sql)?;
+        let snapshot = crate::store::read_snapshot(conn).map_err(Error::sql)?;
         let found = read_revisions(&snapshot, since)?;
         snapshot.commit().map_err(Error::sql)?;
         return Ok(found);

@@ -169,7 +169,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         crate::ingest::check_capture_cancelled()?;
         let run = || -> Result<(usize, bool)> {
             let captured = storage::capture(Path::new(&candidate.locator), &context)?;
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let n = normalize::write(&tx, &captured.payload)?;
             tx.commit()?;
             Ok((n, captured.payload["partial"] == true))

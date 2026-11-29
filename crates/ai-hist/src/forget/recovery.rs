@@ -25,7 +25,10 @@ fn claude_transcripts(conn: &Connection) -> anyhow::Result<HashMap<String, Vec<S
 
 /// Whether the session has evidence rows, as against only a catalog row that
 /// claims a hydrated state.
-fn holds_evidence(conn: &Connection, (source, session_id): &Key) -> anyhow::Result<bool> {
+pub(super) fn holds_evidence(
+    conn: &Connection,
+    (source, session_id): &Key,
+) -> anyhow::Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM session_events WHERE source = ?1 AND session_id = ?2) \
@@ -33,6 +36,24 @@ fn holds_evidence(conn: &Connection, (source, session_id): &Key) -> anyhow::Resu
              OR EXISTS(SELECT 1 FROM file_edits WHERE source = ?1 AND session_id = ?2) \
              OR EXISTS(SELECT 1 FROM session_markers WHERE source = ?1 AND session_id = ?2) \
              OR EXISTS(SELECT 1 FROM observation_evidence WHERE source = ?1 AND session_id = ?2)",
+        )?
+        .query_row(params![source, session_id], |row| row.get(0))?)
+}
+
+/// Evidence a remote connector or plugin intake supplied: local
+/// hydration reads only the builtin local adapter's source.
+pub(super) fn has_foreign_evidence(
+    conn: &Connection,
+    (source, session_id): &Key,
+) -> anyhow::Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_presences \
+               WHERE source = ?1 AND session_id = ?2 AND location <> 'local') \
+             OR EXISTS(SELECT 1 FROM session_observations \
+               WHERE source = ?1 AND session_id = ?2 AND (location <> 'local' \
+               OR (connector_id NOT IN (?1, 'legacy-unknown') \
+               OR connector_instance <> 'default')))",
         )?
         .query_row(params![source, session_id], |row| row.get(0))?)
 }
@@ -192,17 +213,7 @@ impl<'a> Recovery<'a> {
 
     /// Evidence a remote connector or plugin intake supplied: local
     /// hydration reads only the builtin local adapter's source.
-    fn foreign(&self, (source, session_id): &Key) -> anyhow::Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM session_presences \
-                   WHERE source = ?1 AND session_id = ?2 AND location <> 'local') \
-                 OR EXISTS(SELECT 1 FROM session_observations \
-                   WHERE source = ?1 AND session_id = ?2 AND (location <> 'local' \
-                   OR (connector_id NOT IN (?1, 'legacy-unknown') \
-                   OR connector_instance <> 'default')))",
-            )?
-            .query_row(params![source, session_id], |row| row.get(0))?)
+    fn foreign(&self, key: &Key) -> anyhow::Result<bool> {
+        has_foreign_evidence(self.conn, key)
     }
 }

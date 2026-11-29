@@ -218,7 +218,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         let run = || -> Result<usize> {
             let captured = storage::capture(path, &context)?;
             anyhow::ensure!(captured.payload["partial"] != true, "VIBE_PARTIAL_JOURNAL");
-            let tx = ctx.conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(ctx.conn)?;
             let written = normalize::write(&tx, &captured.payload, path)?;
             tx.commit()?;
             Ok(written)
@@ -274,7 +274,7 @@ fn retire_deleted_sessions(conn: &Connection, roots: &ProviderRoots) -> Result<(
         }
         std::fs::read_dir(root)?;
         if !directory.try_exists()? {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::store::immediate_transaction(conn)?;
             let mut owners = tx.prepare("SELECT session_id FROM (\
                 SELECT session_id FROM sessions WHERE source=?1 AND raw_path=?2 \
                 UNION SELECT session_id FROM session_observations WHERE source=?1 AND location='local' AND raw_locator=?2 \

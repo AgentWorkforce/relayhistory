@@ -231,7 +231,13 @@ impl SessionStore {
             let mut pending = targets.iter().peekable();
             while pending.peek().is_some() {
                 check_capture_cancelled().map_err(Error::sync)?;
-                forget_batch(&mut conn, &mut pending, &mut report).map_err(Error::query)?;
+                forget_batch(
+                    &mut conn,
+                    &mut pending,
+                    opts.include_unrecoverable,
+                    &mut report,
+                )
+                .map_err(Error::query)?;
             }
             let usage = diagnostics::read_page_usage(&conn).map_err(Error::sql)?;
             report.reclaimable_bytes = usage.free_bytes();
@@ -360,6 +366,11 @@ struct Target {
     child_locators: Vec<String>,
     /// Delegating parents that stay, whose checkpoints vouch for this child.
     kept_parents: Vec<Key>,
+    /// Catalogued ancestors whose local-only recoverability this target depends
+    /// on (both `kept_parents` and any catalogued ancestors of a catalog-less
+    /// child). Revalidated under `IMMEDIATE` so foreign evidence arriving on an
+    /// ancestor after `plan()` never orphans a child or demotes a foreign parent.
+    local_ancestors: Vec<Key>,
 }
 
 /// Delegation edges: parent to child and back, with the child's transcript.
@@ -462,10 +473,19 @@ fn plan(
     for key in &forget {
         let child_locators = family.locators.get(key).cloned().unwrap_or_default();
         let kept_parents = recovery.kept_parents(key, &child_locators, &forget, &scope)?;
+        let mut local_ancestors = kept_parents.clone();
+        if !catalog.contains(key) {
+            for ancestor in family.catalogued_ancestors(key, &catalog) {
+                if !local_ancestors.contains(&ancestor) {
+                    local_ancestors.push(ancestor);
+                }
+            }
+        }
         targets.push(Target {
             key: key.clone(),
             child_locators,
             kept_parents,
+            local_ancestors,
         });
     }
     Ok((targets, skipped))
@@ -497,6 +517,7 @@ fn scope(
 fn forget_batch<'a>(
     conn: &mut Connection,
     pending: &mut std::iter::Peekable<impl Iterator<Item = &'a Target>>,
+    include_unrecoverable: bool,
     report: &mut ForgetReport,
 ) -> anyhow::Result<()> {
     let Some(source) = pending.peek().map(|target| target.key.0.clone()) else {
@@ -526,6 +547,16 @@ fn forget_batch<'a>(
         let Some(target) = pending.next() else {
             break;
         };
+        // Revalidate under IMMEDIATE: a remote connector or plugin intake does
+        // not hold `SyncRunLock` and may have attached foreign evidence to this
+        // session or to a catalogued ancestor after `plan()` ran or between
+        // earlier batches.
+        if !include_unrecoverable && target_has_foreign_evidence(&tx, target)? {
+            if recovery::holds_evidence(&tx, &target.key)? {
+                report.skipped_unrecoverable += 1;
+            }
+            continue;
+        }
         let removed = forget_session(&tx, target, &cursor_sources)?;
         rows += removed.rows();
         if removed.changed {
@@ -547,6 +578,20 @@ fn forget_batch<'a>(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Whether `target` or any catalogued ancestor whose local recoverability it
+/// depends on now has remote or plugin-supplied evidence.
+fn target_has_foreign_evidence(tx: &Connection, target: &Target) -> anyhow::Result<bool> {
+    if recovery::has_foreign_evidence(tx, &target.key)? {
+        return Ok(true);
+    }
+    for ancestor in &target.local_ancestors {
+        if recovery::has_foreign_evidence(tx, ancestor)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Default)]
@@ -652,25 +697,7 @@ fn forget_hydration_state(
 
 /// Set the session's catalog rows to `shallow`; the number of rows changed.
 fn mark_shallow(tx: &Connection, source: &str, session_id: &str) -> anyhow::Result<u64> {
-    let mut changed = tx
-        .prepare_cached(
-            "UPDATE sessions SET discovery_state = 'shallow' \
-             WHERE source = ? AND session_id = ? AND discovery_state IS NOT 'shallow'",
-        )?
-        .execute(params![source, session_id])? as u64;
-    changed += tx
-        .prepare_cached(
-            "UPDATE session_presences SET discovery_state = 'shallow' \
-             WHERE source = ? AND session_id = ? AND discovery_state IS NOT 'shallow'",
-        )?
-        .execute(params![source, session_id])? as u64;
-    changed += tx
-        .prepare_cached(
-            "UPDATE session_observations SET discovery_state = 'shallow', updated_ms = ? \
-             WHERE source = ? AND session_id = ? AND discovery_state = 'full'",
-        )?
-        .execute(params![crate::now_ms(), source, session_id])? as u64;
-    Ok(changed)
+    crate::discovery_state::demote_session_to_shallow(tx, source, session_id)
 }
 
 /// New observation revisions fence an acquisition that started before this:

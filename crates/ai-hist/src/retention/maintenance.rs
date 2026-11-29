@@ -290,6 +290,7 @@ pub(super) fn evict(
     if let Some(activity) = targets::activity(conn, key)? {
         conn.execute("INSERT INTO retention_pending VALUES (?1,?2,?3) ON CONFLICT(source,session_id) DO UPDATE SET last_activity_ms=MAX(last_activity_ms,excluded.last_activity_ms)", params![key.0,key.1,activity])?;
     }
+    clear_hydration_checkpoints(conn, key)?;
     let mut remaining = budget;
     for (table, _) in targets::PAYLOADS {
         if !delete_part(
@@ -315,6 +316,7 @@ pub(super) fn evict(
     // Only fixed-size catalog/presence rows remain. All potentially large
     // trigger cascades were drained above. Keep user tags/commit links and
     // provider byte cursors: they are not session logs.
+    delete_registered_agent_name(conn, key)?;
     let mut catalog_changed = false;
     for table in ["sessions", "session_presences", "retention_pending"] {
         let removed = conn
@@ -328,9 +330,42 @@ pub(super) fn evict(
     Ok((true, catalog_changed))
 }
 
+/// Clear hydration checkpoints before deleting payload rows so a concurrent
+/// `hydrate` between multi-batch eviction commits cannot short-circuit as
+/// `unchanged` over a partially-evicted session. Neither checkpoint table is
+/// in the change feed, so this does not advance `sessions.revision` past the
+/// retention upload floor.
+fn clear_hydration_checkpoints(conn: &Connection, key: &targets::Key) -> anyhow::Result<()> {
+    for table in [
+        "session_hydration_checkpoints",
+        "observation_hydration_checkpoints",
+    ] {
+        conn.prepare_cached(&format!(
+            "DELETE FROM {table} WHERE source=?1 AND session_id=?2"
+        ))?
+        .execute(params![key.0, key.1])?;
+    }
+    Ok(())
+}
+
+/// Remove any lazily-created `registered_agent_names` row when evicting a
+/// session, covering stores created before the `AFTER DELETE` trigger existed.
+fn delete_registered_agent_name(conn: &Connection, key: &targets::Key) -> anyhow::Result<()> {
+    let exists: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registered_agent_names')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    if exists {
+        conn.prepare_cached(
+            "DELETE FROM registered_agent_names WHERE source=?1 AND session_id=?2",
+        )?
+        .execute(params![key.0, key.1])?;
+    }
+    Ok(())
+}
+
 const AUXILIARY: &[(&str, &str)] = &[
-    ("session_hydration_checkpoints", "session_id"),
-    ("observation_hydration_checkpoints", "session_id"),
     ("canonical_evidence_protection", "session_id"),
     ("session_continuity_evidence", "session_id"),
     ("session_observations", "session_id"),
@@ -359,11 +394,20 @@ fn warm_connection(conn: &Connection) -> anyhow::Result<()> {
     super::anonymous::warm(conn)?;
     super::replay::warm(conn)?;
     drop(conn.prepare_cached(SUPPRESS_TOMBSTONES)?);
-    for table in ["sessions", "session_presences", "retention_pending"] {
+    for table in [
+        "session_hydration_checkpoints",
+        "observation_hydration_checkpoints",
+        "sessions",
+        "session_presences",
+        "retention_pending",
+    ] {
         drop(conn.prepare_cached(&format!(
             "DELETE FROM {table} WHERE source=?1 AND session_id=?2"
         ))?);
     }
+    drop(conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='registered_agent_names')",
+    )?);
     for table in ["grok_unified_usage", "grok_session_turns"] {
         drop(conn.prepare_cached(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE session_id=?1 LIMIT ?2)"))?);
     }

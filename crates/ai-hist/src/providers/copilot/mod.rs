@@ -294,7 +294,7 @@ fn unchanged(ctx: &SweepContext<'_>, previous: Option<&Value>, stamp: &str) -> R
 
 fn sweep_one(ctx: &SweepContext<'_>, path: &Path) -> Result<(usize, bool, String)> {
     let snapshot = snapshot(path, &AcquisitionContext::new(ID, ctx.roots))?;
-    let tx = ctx.conn.unchecked_transaction()?;
+    let tx = crate::store::immediate_transaction(ctx.conn)?;
     let inserted = normalize::write(&tx, &snapshot.payload, path)?;
     tx.commit()?;
     Ok((

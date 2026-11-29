@@ -3675,7 +3675,7 @@ pub fn upsert_shallow_session_at_location(
     location: SessionLocation,
 ) -> Result<ShallowSession> {
     if conn.is_autocommit() {
-        let transaction = conn.unchecked_transaction()?;
+        let transaction = crate::store::immediate_transaction(conn)?;
         let row = upsert_shallow_session_in_transaction(&transaction, session, location, None)?;
         transaction.commit()?;
         return Ok(row);
