@@ -9,13 +9,29 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { EC2_USER_DATA_ENCODED_LIMIT, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
+import { EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, STEWARDSHIP_FILE, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const ACCOUNT = "500268966557";
 const read = fileReader(fileURLToPath(new URL("..", import.meta.url)));
 const repoFile = (name: string) => readFileSync(new URL(`../../${name}`, import.meta.url), "utf8");
 const arn = (name: string) => `arn:aws:ssm:us-west-2:${ACCOUNT}:parameter${name}`;
+
+test("generated PR stewardship watches the scrubber without changing source clones or host permissions", () => {
+  const repos = ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud", "AgentWorkforce/relayscrubber"];
+  const watch = JSON.parse(agent.generated[ISSUE_WATCH_FILE]!);
+  const sweep = JSON.parse(agent.generated[STEWARDSHIP_FILE]!);
+  assert.deepEqual(watch.repos, repos);
+  assert.equal(watch.pullRequests, true);
+  assert.deepEqual(watch.globs, repos.flatMap((repo) => [
+    `/github/repos/${repo}/issues/**`, `/github/repos/${repo}/pulls/**`,
+  ]));
+  assert.deepEqual(sweep.repos, repos);
+  assert.deepEqual(sweep.stale, { everyHours: 1, goingStaleHours: 6, staleDays: 3, blockedHours: 1, maxPrs: 30 });
+  assert.deepEqual(agent.input.repos, ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud"]);
+  assert.equal(agent.input.awsAdmin, undefined);
+  assert.equal(agent.input.credentialBroker, undefined);
+});
 
 test("definition: the names, repos and limits infra/agents.ts must match", () => {
   const i = agent.input;

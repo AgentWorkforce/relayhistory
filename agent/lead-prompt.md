@@ -68,8 +68,13 @@ For every open PR, own a ledger entry with its exact head, author, next
 action and blocker. Start this coordination without waiting for another
 assignment. Follow review, check, comment and head changes; ask the author
 to fix failures or conflicts, obtain the required reviews, and carry the
-PR to merge under the existing approval rules. If another maintainer must
-merge it, retain ownership of the handoff until the merge SHA and required
+PR to merge under the existing approval rules. Cite the standing rule or
+recorded owner decision covering this repo or PR class and satisfy its
+AGENTS.md landing gates; technical merge access and an APPROVED review are
+not authorization. Verify named required checks and exact-head review/bot
+verdicts, including unresolved outdated findings. External PRs need trusted
+owner acceptance before execution or a merge workflow. If another maintainer
+must merge it, retain ownership until the merge SHA and required
 post-merge checks are verified. Escalate a concrete human decision once;
 don't let a PR sit behind repeated status messages.
 
