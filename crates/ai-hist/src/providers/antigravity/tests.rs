@@ -840,7 +840,9 @@ fn legacy_upgrade_preserves_full_evidence_metadata_and_handles_truncated_compact
         "session_observations",
     ] {
         conn.execute(
-            &format!("UPDATE {table} SET session_id=?2 WHERE source='antigravity' AND session_id=?1"),
+            &format!(
+                "UPDATE {table} SET session_id=?2 WHERE source='antigravity' AND session_id=?1"
+            ),
             [native_id, legacy_sid.as_str()],
         )
         .unwrap();
@@ -851,7 +853,9 @@ fn legacy_upgrade_preserves_full_evidence_metadata_and_handles_truncated_compact
     )
     .unwrap();
     let tag_id: i64 = conn
-        .query_row("SELECT id FROM tags WHERE name='important'", [], |r| r.get(0))
+        .query_row("SELECT id FROM tags WHERE name='important'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     conn.execute(
         "INSERT INTO session_tags (source, session_id, tag_id, created_ms) VALUES ('antigravity', ?1, ?2, 1)",
@@ -901,7 +905,10 @@ fn legacy_upgrade_preserves_full_evidence_metadata_and_handles_truncated_compact
         .unwrap()
         .unwrap();
     assert_eq!(evidence.messages.len(), 2);
-    assert_eq!(evidence.messages[1].blocks[0].text.as_deref(), Some(full_text));
+    assert_eq!(
+        evidence.messages[1].blocks[0].text.as_deref(),
+        Some(full_text)
+    );
 
     // User metadata migrated cleanly with no orphans under the legacy ID.
     let migrated_tags: i64 = conn
@@ -1285,10 +1292,7 @@ fn cross_root_subagent_links_do_not_misattribute_other_root_conversation() {
         )
         .unwrap();
     store2
-        .discover(
-            crate::DiscoveryOptions::default()
-                .sources([crate::Source::Antigravity]),
-        )
+        .discover(crate::DiscoveryOptions::default().sources([crate::Source::Antigravity]))
         .unwrap();
     let conn2 = crate::open_db(store2.db_path()).unwrap();
     let count2: i64 = conn2
