@@ -7,6 +7,7 @@ use crate::EvidenceKind;
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 mod format;
+mod migrate;
 mod normalize;
 mod roots;
 mod storage;
@@ -38,7 +39,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
     usage: None,
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
-    generation: "antigravity_transcript_v4",
+    generation: "antigravity_transcript_v5",
     acquire,
     sweep,
     resolve_roots: roots::resolve,
@@ -148,10 +149,14 @@ impl ShallowSessionProvider for Provider {
         let context = AcquisitionContext::new(ID, scan.provider_roots);
         let path = storage::selected(&context, Path::new(&candidate.locator))?;
         let (rows, latest) = storage::shallow_rows(scan, &path)?;
-        let sid = roots::identity(scan.provider_roots, &path)?;
+        let (root, native) = roots::locate(scan.provider_roots, &path)?;
+        let sid = roots::identity_for_native(scan.provider_roots, root, &native)?;
+        let legacy_sid = roots::legacy_root_identity(scan.provider_roots, root, &native)?;
         let title = self.title_for(&path, &context);
         if let Some(conn) = conn {
             normalize::check_identity(conn, &sid, &path)?;
+            migrate::migrate_legacy_root_session(conn, &legacy_sid, &sid)?;
+            normalize::prune_cross_root_incoming_relationships(conn, &sid, &path)?;
             // `conversation_summaries.db` is Antigravity's current title
             // authority. The generic shallow upsert preserves existing full
             // titles for providers whose shallow reads may see stale prefixes;
