@@ -98,10 +98,10 @@ pub(super) fn write(conn: &Connection, payload: &Value) -> Result<usize> {
     if complete {
         file_history::retire(conn, ID, sid, &keys)?;
         file_history::retire_locator_sessions(conn, ID, path, Some(sid))?;
-        if let Some(legacy_sid) = payload["legacySid"].as_str() {
-            if legacy_sid != sid {
-                retire_legacy_root_session(conn, legacy_sid)?;
-            }
+    }
+    if let Some(legacy_sid) = payload["legacySid"].as_str() {
+        if legacy_sid != sid {
+            retire_legacy_root_session(conn, legacy_sid)?;
         }
     }
     // Only the two projections of the same conversation may transfer a live
