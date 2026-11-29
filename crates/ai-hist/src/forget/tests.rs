@@ -4,7 +4,7 @@ fn target(source: &str) -> Target {
     Target {
         key: (source.into(), "batch".into()),
         child_locators: Vec::new(),
-        kept_parents: Vec::new(),
+        invalidated_ancestors: Vec::new(),
         local_ancestors: Vec::new(),
     }
 }
@@ -144,7 +144,7 @@ fn forget_batch_skips_catalogless_child_when_ancestor_gains_foreign_evidence() {
     let child_target = Target {
         key: ("codex".into(), "child".into()),
         child_locators: Vec::new(),
-        kept_parents: vec![("codex".into(), "parent".into())],
+        invalidated_ancestors: vec![("codex".into(), "parent".into())],
         local_ancestors: vec![("codex".into(), "parent".into())],
     };
     let targets = [child_target];
@@ -169,4 +169,63 @@ fn forget_batch_skips_catalogless_child_when_ancestor_gains_foreign_evidence() {
         )
         .unwrap();
     assert_eq!(parent_remote_state, "full");
+}
+
+#[test]
+fn forget_batch_invalidates_planned_parent_checkpoint_when_child_forgets_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = crate::open_db(&dir.path().join("child-first.db")).unwrap();
+    conn.execute(
+        "INSERT INTO sessions(source, session_id, discovery_state) VALUES('codex', 'session-z', 'full')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_hydration_checkpoints(source, session_id, location, source_stamp, parser_version, updated_ms) \
+         VALUES('codex', 'session-z', 'local', 'st-1', 1, 100)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_events(source, session_id, event_uid, ts_ms, role, kind, text) \
+         VALUES('codex', 'agent-a', 'ev-a1', 10, 'user', 'text', 'child-only')",
+        [],
+    )
+    .unwrap();
+    // Simulate Batch 1 forgetting catalog-less child `agent-a` (which sorts before
+    // `session-z`), while `session-z` is also in `forget` (so it appears in
+    // `invalidated_ancestors`).
+    let child_target = Target {
+        key: ("codex".into(), "agent-a".into()),
+        child_locators: Vec::new(),
+        invalidated_ancestors: vec![("codex".into(), "session-z".into())],
+        local_ancestors: vec![("codex".into(), "session-z".into())],
+    };
+    let batch1 = [child_target];
+    let mut pending1 = batch1.iter().peekable();
+    let mut report = ForgetReport::default();
+    forget_batch(&mut conn, &mut pending1, false, &mut report).unwrap();
+    assert_eq!(report.sessions, 1);
+    assert_eq!(report.events, 1);
+
+    // Parent's stale local checkpoint MUST already be gone and catalog demoted
+    // atomically inside Batch 1 — even before Batch 2 runs (and even if remote
+    // evidence arrives on parent before Batch 2).
+    let checkpoints: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_hydration_checkpoints \
+             WHERE source='codex' AND session_id='session-z'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(checkpoints, 0);
+    let parent_state: String = conn
+        .query_row(
+            "SELECT discovery_state FROM sessions WHERE source='codex' AND session_id='session-z'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parent_state, "shallow");
 }

@@ -428,9 +428,17 @@ test('an abandoned export snapshot is released when its TTL elapses, with no fur
       };
       try { await ready; } finally { clearTimeout(timer); }
       assert.equal(checkpoint(1).busy, 1, 'a live snapshot holds the checkpoint back');
-      await pause(3_000);
+      const deadline = Date.now() + 4_000;
+      let probe = 2;
+      let busy = 1;
+      do {
+        await pause(50);
+        assert.equal(holder.exitCode, null, 'the holder process is still running');
+        busy = checkpoint(probe++).busy;
+        if (busy === 0) break;
+      } while (Date.now() < deadline);
       assert.equal(holder.exitCode, null, 'the holder process is still running');
-      assert.equal(checkpoint(2).busy, 0, 'the expired snapshot still holds its read transaction');
+      assert.equal(busy, 0, 'the expired snapshot still holds its read transaction');
     } finally { holder.kill(); writer.close(); }
   });
 });

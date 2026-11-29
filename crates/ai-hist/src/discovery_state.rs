@@ -175,36 +175,59 @@ pub const fn project_catalog(
 }
 
 /// SQL expression for sticky `sessions.discovery_state` merge on shallow upsert.
-pub(crate) const CATALOG_SHALLOW_UPSERT_ASSIGN: &str = "discovery_state = CASE \
+pub const CATALOG_SHALLOW_UPSERT_ASSIGN: &str = "discovery_state = CASE \
     WHEN sessions.discovery_state IS NULL OR sessions.discovery_state = 'full' \
     THEN 'full' ELSE 'shallow' END";
 
 /// SQL expression for sticky `session_presences.discovery_state` merge on upsert.
-pub(crate) const PRESENCE_UPSERT_ASSIGN: &str = "discovery_state = CASE \
+pub const PRESENCE_UPSERT_ASSIGN: &str = "discovery_state = CASE \
     WHEN session_presences.discovery_state = 'full' THEN 'full' \
     ELSE COALESCE(excluded.discovery_state, session_presences.discovery_state) END";
 
 /// SQL expression for sticky `session_observations.discovery_state` merge on upsert.
-pub(crate) const OBSERVATION_UPSERT_ASSIGN: &str = "discovery_state=CASE \
+pub const OBSERVATION_UPSERT_ASSIGN: &str = "discovery_state=CASE \
     WHEN session_observations.discovery_state='full' THEN 'full' \
     ELSE excluded.discovery_state END";
 
 /// SQL expression for full-ingest `sessions.discovery_state` promotion.
-pub(crate) const CATALOG_FULL_UPSERT_ASSIGN: &str = "discovery_state = 'full'";
+pub const CATALOG_FULL_UPSERT_ASSIGN: &str = "discovery_state = 'full'";
 
 /// SQL expression for sticky merge of two catalog rows during session-id migration.
 /// Treats legacy `NULL` on either row as `'full'`, matching `PersistedDiscoveryState`.
-pub(crate) const MIGRATE_CATALOG_MERGE_ASSIGN: &str = "discovery_state = CASE \
+pub const MIGRATE_CATALOG_MERGE_ASSIGN: &str = "discovery_state = CASE \
     WHEN COALESCE(discovery_state, 'full') = 'full' \
       OR (SELECT COALESCE(discovery_state, 'full') FROM sessions WHERE source=?1 AND session_id=?2) = 'full' \
     THEN 'full' ELSE discovery_state END";
 
 /// SQL expression computing `session_presences.discovery_state` in
-/// `observations::refresh_projection`.
-pub(crate) const OBSERVATION_PRESENCE_PROJECTION_EXPR: &str = "CASE \
+/// [`refresh_presence_projection`].
+const OBSERVATION_PRESENCE_PROJECTION_EXPR: &str = "CASE \
     WHEN EXISTS(SELECT 1 FROM session_observations o WHERE o.source=?1 AND o.session_id=?2 AND o.location=?3 AND o.discovery_state='full') \
       OR EXISTS(SELECT 1 FROM session_presences p WHERE p.source=?1 AND p.session_id=?2 AND p.location=?3 AND p.discovery_state='full') \
     THEN 'full' ELSE discovery_state END";
+
+/// Refresh the projected `session_presences` row for `(source, session_id, location)`
+/// from its `session_observations`, preserving sticky `'full'` discovery state.
+pub fn refresh_presence_projection(
+    conn: &Connection,
+    source: &str,
+    session_id: &str,
+    location: SessionLocation,
+) -> Result<()> {
+    let projection = OBSERVATION_PRESENCE_PROJECTION_EXPR;
+    conn.execute(
+        &format!(
+            "INSERT INTO session_presences(source,session_id,location,raw_locator,source_stamp,discovery_state) \
+             SELECT source,session_id,location,raw_locator,source_stamp,{projection} \
+             FROM session_observations WHERE source=?1 AND session_id=?2 AND location=?3 \
+             ORDER BY connector_id='legacy-unknown',access_state!='available',connector_id,connector_instance LIMIT 1 \
+             ON CONFLICT(source,session_id,location) DO UPDATE SET \
+             raw_locator=excluded.raw_locator,source_stamp=excluded.source_stamp,discovery_state=excluded.discovery_state"
+        ),
+        params![source, session_id, location.as_str()],
+    )?;
+    Ok(())
+}
 
 /// Promote a session and its local presence to `full` after local hydration,
 /// recording the stamp and parser version on `sessions`.
@@ -228,9 +251,30 @@ pub(crate) fn promote_local_hydrated(
     Ok(())
 }
 
+/// Promote a session and its remote presence to `full` after remote hydration,
+/// recording the remote presence stamp.
+#[cfg(test)]
+pub(crate) fn promote_remote_hydrated(
+    conn: &Connection,
+    source: &str,
+    session_id: &str,
+    source_stamp: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE sessions SET discovery_state = 'full' WHERE source = ? AND session_id = ?",
+    )?
+    .execute(params![source, session_id])?;
+    conn.prepare_cached(
+        "UPDATE session_presences SET discovery_state = 'full', source_stamp = ? \
+         WHERE source = ? AND session_id = ? AND location = 'remote'",
+    )?
+    .execute(params![source_stamp, source, session_id])?;
+    Ok(())
+}
+
 /// Promote a session's catalog row and local presence to `full` without
 /// altering any third-party/plugin `session_observations` rows.
-pub(crate) fn promote_local_session(
+pub fn promote_local_session(
     conn: &Connection,
     source: &str,
     session_id: &str,
@@ -251,7 +295,7 @@ pub(crate) fn promote_local_session(
 /// Demote a session across `sessions`, `session_presences`, and
 /// `session_observations` to `shallow` (used by `forget_evidence`).
 /// Returns total rows modified across all three tables.
-pub(crate) fn demote_session_to_shallow(
+pub fn demote_session_to_shallow(
     conn: &Connection,
     source: &str,
     session_id: &str,
@@ -281,7 +325,7 @@ pub(crate) fn demote_session_to_shallow(
 /// matches `current_locator`, bump `observation_versions` for every demoted
 /// observation, and recompute `sessions.discovery_state` preserving any full
 /// remote view. Returns `true` if a local presence was demoted.
-pub(crate) fn demote_relocated_local(
+pub fn demote_relocated_local(
     conn: &Connection,
     source: &str,
     session_id: &str,
@@ -323,7 +367,7 @@ pub(crate) fn demote_relocated_local(
 /// Recompute `sessions.discovery_state` from surviving remote (and optionally
 /// canonical event or local observation) state after local retirement or
 /// relocation.
-pub(crate) fn recompute_catalog_from_surviving(
+pub fn recompute_catalog_from_surviving(
     conn: &Connection,
     source: &str,
     session_id: &str,

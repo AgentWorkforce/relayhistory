@@ -55,7 +55,7 @@ pub(crate) fn sync_grok_unified_log(
     conn: &Connection,
     grok_home: &Path,
 ) -> Result<GrokUnifiedPass> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let pass = sync_grok_unified_log_in(&tx, grok_home)?;
     tx.commit()?;
     Ok(pass)
@@ -89,7 +89,7 @@ pub(super) fn replay_for_hydration(
     grok_home: &Path,
     session: &str,
 ) -> Result<GrokUnifiedPass> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let pass = replay_in(&tx, grok_home, session)?;
     tx.commit()?;
     Ok(pass)

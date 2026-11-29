@@ -618,7 +618,7 @@ fn commit_local_pass(
     // Unchecked because the connection may be shared with the caller (see
     // `hydrate_local_session_on`); it is in autocommit, so this is the same
     // IMMEDIATE transaction an owned connection would open.
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = crate::store::immediate_transaction(conn)?;
     let cursor_key = CursorKey::Session {
         source: &options.source,
         session_id: &options.session_id,
@@ -1145,14 +1145,11 @@ fn hydrate_remote_claude_observed(
             params![options.source, options.session_id],
         )?;
     }
-    tx.execute(
-        "UPDATE sessions SET discovery_state = 'full' WHERE source = ? AND session_id = ?",
-        params![options.source, options.session_id],
-    )?;
-    tx.execute(
-        "UPDATE session_presences SET discovery_state = 'full', source_stamp = ? \
-         WHERE source = ? AND session_id = ? AND location = 'remote'",
-        params![source_stamp, options.source, options.session_id],
+    crate::discovery_state::promote_remote_hydrated(
+        &tx,
+        &options.source,
+        &options.session_id,
+        &source_stamp,
     )?;
     write_hydration_checkpoint(
         &tx,

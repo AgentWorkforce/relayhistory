@@ -1,10 +1,93 @@
 //! Whether a local hydration reads a session's evidence back.
 
-use super::{Family, Key};
+use super::Key;
 use crate::ingest::check_capture_cancelled;
 use crate::ProviderRoots;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Delegation edges: parent to child and back, with the child's transcript.
+#[derive(Default)]
+pub(super) struct Family {
+    pub(super) children: HashMap<Key, Vec<Key>>,
+    pub(super) parents: HashMap<Key, Vec<Key>>,
+    pub(super) locators: HashMap<Key, Vec<String>>,
+}
+
+impl Family {
+    pub(super) fn load(conn: &Connection) -> anyhow::Result<Self> {
+        let mut family = Family::default();
+        let mut statement = conn.prepare(
+            "SELECT source, parent_session_id, child_session_id, evidence_locator \
+             FROM session_relationships \
+             WHERE relationship = ? AND child_session_id IS NOT NULL",
+        )?;
+        let mut rows = statement.query([crate::relationships::RELATIONSHIP_DELEGATED])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let parent = (source.clone(), row.get::<_, String>(1)?);
+            let child = (source, row.get::<_, String>(2)?);
+            if parent == child {
+                continue;
+            }
+            if let Some(locator) = row.get::<_, Option<String>>(3)? {
+                family
+                    .locators
+                    .entry(child.clone())
+                    .or_default()
+                    .push(locator);
+            }
+            family
+                .children
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
+            family.parents.entry(child).or_default().push(parent);
+        }
+        Ok(family)
+    }
+
+    /// The nearest catalogued ancestors of `key`: up through its parents,
+    /// stopping on each path at the first catalogued session.
+    pub(super) fn catalogued_ancestors(&self, key: &Key, catalog: &HashSet<Key>) -> Vec<Key> {
+        let mut found = Vec::new();
+        let mut visited = HashSet::from([key.clone()]);
+        let mut frontier = vec![key.clone()];
+        while let Some(node) = frontier.pop() {
+            for parent in self.parents.get(&node).into_iter().flatten() {
+                if !visited.insert(parent.clone()) {
+                    continue;
+                }
+                if catalog.contains(parent) {
+                    found.push(parent.clone());
+                } else {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// `start` and every descendant reached through children `descend`
+    /// admits.
+    pub(super) fn closure(
+        &self,
+        start: BTreeSet<Key>,
+        descend: impl Fn(&Key) -> bool,
+    ) -> BTreeSet<Key> {
+        let mut reached = start;
+        let mut frontier: Vec<Key> = reached.iter().cloned().collect();
+        while let Some(node) = frontier.pop() {
+            for child in self.children.get(&node).into_iter().flatten() {
+                if !reached.contains(child) && descend(child) {
+                    reached.insert(child.clone());
+                    frontier.push(child.clone());
+                }
+            }
+        }
+        reached
+    }
+}
 
 /// Claude transcripts the sweep's cursors know, by the session id their
 /// records carry.

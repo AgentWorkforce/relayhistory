@@ -2,9 +2,7 @@ mod history_identity;
 use anyhow::{Context, Result};
 #[cfg(feature = "opencode-backup")]
 use rusqlite::DatabaseName;
-use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
-};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -1084,7 +1082,7 @@ fn init_db_once(conn: &Connection) -> Result<()> {
     // inspecting columns prevents concurrent first-open migrations from both
     // deciding to add the same column. The connection's bounded busy handler
     // covers ordinary writer overlap while preserving prompt lock diagnostics.
-    let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let transaction = immediate_transaction(conn)?;
     // Another first opener may have completed the migration while this
     // connection waited for the lock.
     if !needs_migration(&transaction)? {

@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  checkDiscoveryStateOwner,
+  checkExplicitTransactions,
+  checkRustTsContractSync,
+  checkTypeScriptTypingRatchet,
+  runAllRatchets,
+  stripRustTestTail,
+} from './check-arch-ratchets.mjs';
+
+test('all architectural ratchets pass on the current repository', () => {
+  assert.deepEqual(checkDiscoveryStateOwner(), []);
+  assert.deepEqual(checkExplicitTransactions(), []);
+  assert.deepEqual(checkRustTsContractSync(), []);
+  assert.deepEqual(checkTypeScriptTypingRatchet(), []);
+  assert.deepEqual(runAllRatchets(), []);
+});
+
+test('stripRustTestTail handles braces in literals, block comments, single-line cfg(test), array types, and cfg(all(test, ...))', () => {
+  const sample = [
+    '#[cfg(test)] mod external_tests;',
+    'fn prod_before() { let _ = 1; }',
+    '#[cfg(test)]',
+    'fn test_with_literals(_buf: [u8; 4]) {',
+    '  let s = "{";',
+    '  let c = \'}\';',
+    '  /* nested /* { */ comment */',
+    '  conn.unchecked_transaction();',
+    '}',
+    'fn prod_middle() { conn.unchecked_transaction(); }',
+    '#[cfg(all(test, unix))]',
+    'mod unix_tests {',
+    '  fn t() { conn.unchecked_transaction(); }',
+    '}',
+    'fn prod_after() { let _ = 2; }',
+  ].join('\n');
+  const stripped = stripRustTestTail(sample);
+  assert.match(stripped, /fn prod_before\(\)/);
+  assert.match(stripped, /fn prod_middle\(\) \{ conn\.unchecked_transaction\(\); \}/);
+  assert.match(stripped, /fn prod_after\(\)/);
+  assert.doesNotMatch(stripped, /external_tests/);
+  assert.doesNotMatch(stripped, /test_with_literals/);
+  assert.doesNotMatch(stripped, /unix_tests/);
+  // Exact line count preserved
+  assert.equal(stripped.split('\n').length, sample.split('\n').length);
+});
+
+test('ratchets detect multiline discovery_state SQL, INSERT OR REPLACE, non-WHERE predicates, raw tx forms, and TS typing regressions', () => {
+  const root = mkdtempSync(join(tmpdir(), 'arch-ratchet-neg-'));
+  try {
+    mkdirSync(join(root, 'crates', 'ai-hist', 'src'), { recursive: true });
+    mkdirSync(join(root, 'sdk-ts', 'src'), { recursive: true });
+
+    // Non-owner multiline discovery_state SQL, INSERT OR REPLACE, safe WHERE predicate, and raw tx forms
+    writeFileSync(
+      join(root, 'crates', 'ai-hist', 'src', 'bad.rs'),
+      [
+        'pub fn rogue(conn: &mut rusqlite::Connection) {',
+        '  let tx1 = conn.unchecked_transaction().unwrap();',
+        '  let tx2 = conn.transaction().unwrap();',
+        '  let _ = Transaction::new_unchecked(conn, b);',
+        '  let _ = Connection::unchecked_transaction(conn);',
+        '  tx1.execute("UPDATE sessions SET \\',
+        '    discovery_state = \'full\' WHERE source = ?1", []).unwrap();',
+        '  tx2.execute("INSERT OR REPLACE INTO sessions(source, discovery_state) VALUES(\'a\', \'full\')", []).unwrap();',
+        '  // Safe: WHERE predicate must NOT false-positive',
+        '  tx1.execute("UPDATE sessions SET title = ?1 WHERE discovery_state = \'full\'", []).unwrap();',
+        '}',
+      ].join('\n'),
+    );
+
+    writeFileSync(
+      join(root, 'crates', 'ai-hist', 'src', 'discovery_state.rs'),
+      'pub fn ok() { let _ = "UPDATE sessions SET discovery_state = \'full\'"; }\n',
+    );
+
+    // TS strict typing violations (generic any, arrow any, @ts-ignore, as never, parenthesized double casts)
+    writeFileSync(
+      join(root, 'sdk-ts', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { noUnusedLocals: false } }),
+    );
+    writeFileSync(
+      join(root, 'sdk-ts', 'src', 'bad.ts'),
+      [
+        '// @ts-ignore',
+        'export const m: Record<string, any> = {};',
+        'export const fn = (): any => 1;',
+        'export const b = m as never;',
+        'export const c = (m as unknown) as number;',
+        'export const d = m as unknown as string;',
+      ].join('\n'),
+    );
+
+    const dsViolations = checkDiscoveryStateOwner(root);
+    assert.equal(dsViolations.length, 2, `expected multiline SET + INSERT OR REPLACE only, got: ${dsViolations}`);
+    assert.match(dsViolations[0], /bad\.rs:6/);
+    assert.match(dsViolations[1], /bad\.rs:8/);
+
+    const txViolations = checkExplicitTransactions(root);
+    assert.equal(txViolations.length, 4, `expected 4 raw tx violations, got: ${txViolations}`);
+
+    const tsViolations = checkTypeScriptTypingRatchet(root);
+    assert.ok(tsViolations.some((v) => v.includes('noUnusedLocals')));
+    assert.ok(tsViolations.some((v) => v.includes('@ts-ignore')));
+    assert.ok(tsViolations.filter((v) => v.includes('forbidden `any`')).length === 2);
+    assert.ok(tsViolations.some((v) => v.includes('forbidden `as never`')));
+    assert.ok(tsViolations.some((v) => v.includes('exceeds ratchet baseline')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('checkRustTsContractSync detects drift across contract versions, kinds, alias, and SESSION_STORE_OPS', () => {
+  const root = mkdtempSync(join(tmpdir(), 'arch-ratchet-sync-'));
+  try {
+    mkdirSync(join(root, 'crates', 'ai-hist', 'src', 'ingest'), { recursive: true });
+    mkdirSync(join(root, 'crates', 'ai-hist-napi', 'src', 'session_store'), { recursive: true });
+    mkdirSync(join(root, 'sdk-ts', 'src'), { recursive: true });
+
+    writeFileSync(join(root, 'crates/ai-hist/src/discover.rs'), 'pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 2;\n');
+    writeFileSync(join(root, 'crates/ai-hist/src/ingest/hydrate.rs'), 'pub const SESSION_HYDRATION_CONTRACT_VERSION: u32 = 1;\n');
+    writeFileSync(join(root, 'crates/ai-hist/src/relationship_graph.rs'), 'pub const SESSION_RELATIONSHIP_CONTRACT_VERSION: u32 = 1;\n');
+    writeFileSync(join(root, 'crates/ai-hist/src/store.rs'), 'pub const SESSION_EVIDENCE_CONTRACT_VERSION: u32 = 1;\n');
+    writeFileSync(join(root, 'crates/ai-hist/src/session_usage.rs'), 'pub const SESSION_USAGE_CONTRACT_VERSION: u32 = 1;\n');
+    writeFileSync(
+      join(root, 'crates/ai-hist/src/change_feed.rs'),
+      'impl ChangeKind { pub fn as_str(self) -> &\'static str { match self { Self::Session => "session" } } }\n',
+    );
+    writeFileSync(
+      join(root, 'crates/ai-hist/src/source_evidence.rs'),
+      'impl EvidenceKind { pub fn as_str(self) -> &\'static str { match self { Self::History => "history" } } }\n',
+    );
+    writeFileSync(
+      join(root, 'crates/ai-hist-napi/src/session_store.rs'),
+      'pub const SESSION_STORE_OPS: &[&str] = &[OP_SESSION];\nconst OP_SESSION: &str = "session";\n',
+    );
+    writeFileSync(join(root, 'crates/ai-hist-napi/src/session_store/maintenance.rs'), '');
+    writeFileSync(join(root, 'crates/ai-hist-napi/src/change_feed.rs'), '');
+
+    // Introduce drift in every single dimension on TS side
+    writeFileSync(
+      join(root, 'sdk-ts/src/sdk-common.ts'),
+      [
+        'export const SESSION_CATALOG_CONTRACT_VERSION = 1;',
+        'export const SESSION_HYDRATION_CONTRACT_VERSION = 1;',
+        'export const SESSION_RELATIONSHIP_CONTRACT_VERSION = 1;',
+        'export const SESSION_EVIDENCE_CONTRACT_VERSION = 1;',
+        'export const SESSION_USAGE_CONTRACT_VERSION = 1;',
+        "export const EVIDENCE_KINDS = Object.freeze(['history', 'extra'] as const);",
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(root, 'sdk-ts/src/contracts.ts'),
+      "export const CHANGE_KINDS = Object.freeze(['session', 'drifted'] as const);\n",
+    );
+    writeFileSync(
+      join(root, 'sdk-ts/src/delivery-contracts.ts'),
+      "export type HistoryEvidenceKind = 'session';\n",
+    );
+    writeFileSync(
+      join(root, 'sdk-ts/src/native.ts'),
+      "export const SESSION_STORE_OPS = Object.freeze({ session: 'session', extra: 'extra' } as const);\n",
+    );
+
+    const violations = checkRustTsContractSync(root);
+    assert.ok(violations.some((v) => v.includes('SESSION_CATALOG_CONTRACT_VERSION')));
+    assert.ok(violations.some((v) => v.includes('CHANGE_KINDS drift')));
+    assert.ok(violations.some((v) => v.includes('EVIDENCE_KINDS drift')));
+    assert.ok(violations.some((v) => v.includes('HistoryEvidenceKind must alias ChangeKind')));
+    assert.ok(violations.some((v) => v.includes('SESSION_STORE_OPS drift')));
+    assert.equal(violations.length, 5);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

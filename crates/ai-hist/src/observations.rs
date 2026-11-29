@@ -322,19 +322,12 @@ pub fn set_access(conn: &Connection, key: &ObservationKey, state: &str) -> Resul
 }
 
 fn refresh_projection(conn: &Connection, key: &ObservationKey) -> Result<()> {
-    let projection = crate::discovery_state::OBSERVATION_PRESENCE_PROJECTION_EXPR;
-    conn.execute(
-        &format!(
-            "INSERT INTO session_presences(source,session_id,location,raw_locator,source_stamp,discovery_state) \
-             SELECT source,session_id,location,raw_locator,source_stamp,{projection} \
-             FROM session_observations WHERE source=?1 AND session_id=?2 AND location=?3 \
-             ORDER BY connector_id='legacy-unknown',access_state!='available',connector_id,connector_instance LIMIT 1 \
-             ON CONFLICT(source,session_id,location) DO UPDATE SET \
-             raw_locator=excluded.raw_locator,source_stamp=excluded.source_stamp,discovery_state=excluded.discovery_state"
-        ),
-        params![key.source, key.session_id, key.location.as_str()],
-    )?;
-    Ok(())
+    crate::discovery_state::refresh_presence_projection(
+        conn,
+        &key.source,
+        &key.session_id,
+        key.location,
+    )
 }
 
 pub fn checkpoint(
