@@ -311,6 +311,41 @@ fn claude_desktop_sessions_set_archive_effort_and_spawning_session() {
 }
 
 #[test]
+fn a_rewritten_desktop_file_is_the_only_one_read_again() {
+    let mut home = Home::new();
+    let session = |id: &str, archived: bool| json!({"sessionId": format!("local_{id}"), "cliSessionId": format!("cli-{id}"), "isArchived": archived});
+    desktop_session(&home, "local_still", &session("still", false));
+    desktop_session(&home, "local_moved", &session("moved", false));
+    home.catalog("claude", "cli-still");
+    home.catalog("claude", "cli-moved");
+    assert!(home.apply("claude"));
+
+    // Different bytes under the stamp the file was read at: a second read of
+    // it would show, and nothing but this test writes a file that way.
+    let dir = claude_desktop::app_dir(home.path()).join("claude-code-sessions/account-1/org-1");
+    let still = dir.join("local_still.json");
+    let read_at = std::fs::metadata(&still).unwrap().modified().unwrap();
+    let before = std::fs::read(&still).unwrap();
+    let swapped = String::from_utf8(before)
+        .unwrap()
+        .replace("cli-still", "cli-other");
+    std::fs::write(&still, swapped).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&still)
+        .unwrap()
+        .set_modified(read_at)
+        .unwrap();
+    desktop_session(&home, "local_moved", &session("moved", true));
+    home.catalog("claude", "cli-other");
+
+    assert!(home.apply("claude"));
+    assert_eq!(home.facts("claude", "cli-moved").archived, Some(true));
+    assert_eq!(home.facts("claude", "cli-still").archived, Some(false));
+    assert!(home.facts("claude", "cli-other").is_empty());
+}
+
+#[test]
 fn an_unreadable_desktop_file_keeps_its_siblings_and_is_retried() {
     let mut home = Home::new();
     desktop_session(

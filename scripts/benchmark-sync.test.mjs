@@ -164,6 +164,21 @@ test("listing Claude is not the same as writing one, and the manifest decides", 
   }
 });
 
+test("a plan carries its lifecycle rows, and both profiles ask for some", async () => {
+  assert.equal(planStore({}).lifecycleRows, 0);
+  assert.equal(planStore({ lifecycleRows: 250 }).lifecycleRows, 250);
+  assert.throws(() => planStore({ lifecycleRows: -1 }), /lifecycleRows/);
+  assert.throws(() => planStore({ lifecycleRows: 1.5 }), /lifecycleRows/);
+  // A gate whose store has no lifecycle stores measures a pass with nothing
+  // to read, and a regression in it moves no number.
+  const { profiles } = JSON.parse(
+    await readFile(new URL("./benchmark-thresholds.json", import.meta.url), "utf8"),
+  );
+  for (const name of ["ci-debug", "full"]) {
+    assert.ok(profiles[name].store.lifecycleRows > 0, `${name} has no lifecycle rows`);
+  }
+});
+
 test("a phase order that cannot provide its own setup is refused", () => {
   const plan = planStore({});
   // The reported bug: `incremental_sync` runs first and reaches the harness

@@ -17,8 +17,9 @@ use super::{files_stamp, read_if_present, Plan, Reading};
 use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Where the desktop app keeps its data under `home` on each platform.
 pub(super) fn app_dir(home: &Path) -> PathBuf {
@@ -36,13 +37,23 @@ pub(super) fn plan(home: &Path) -> Result<Plan> {
     if !root.is_dir() {
         return Ok(Plan::none());
     }
-    let files = session_files(home);
-    // The directory leads the list so the stamp exists for an empty store.
-    let mut stamped = vec![root];
-    stamped.extend(files.iter().cloned());
+    // The directory leads the stamp so it exists for an empty store.
+    let Some(mut stamp) = files_stamp(std::slice::from_ref(&root)) else {
+        return Ok(Plan::none());
+    };
+    let files: Vec<(PathBuf, String)> = session_files(home)
+        .into_iter()
+        .map(|path| {
+            let file = files_stamp(std::slice::from_ref(&path)).unwrap_or_else(|| "-;".into());
+            (path, file)
+        })
+        .collect();
+    for (_, file) in &files {
+        stamp.push_str(file);
+    }
     Ok(Plan {
-        stamp: files_stamp(&stamped),
-        read: Box::new(move || Ok(read(&files))),
+        stamp: Some(stamp),
+        read: Box::new(move || Ok(read(&root, &files))),
     })
 }
 
@@ -73,51 +84,113 @@ fn json_files_below(dir: &Path, depth: usize) -> Vec<PathBuf> {
     files
 }
 
+/// What one session file says, kept from the sweep that last read it.
+#[derive(Clone)]
+struct AppSession {
+    session_id: Option<String>,
+    cli_session_id: Option<String>,
+    archived: Option<bool>,
+    archive_set_at_ms: Option<i64>,
+    spawned_from: Option<String>,
+    effort: Option<String>,
+}
+
+impl AppSession {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let session: Value = serde_json::from_slice(bytes).ok()?;
+        let text = |key: &str| non_empty_id(session.get(key).and_then(Value::as_str));
+        Some(Self {
+            session_id: text("sessionId"),
+            cli_session_id: text("cliSessionId"),
+            archived: session.get("isArchived").and_then(Value::as_bool),
+            archive_set_at_ms: session.get("archiveSetAtMs").and_then(Value::as_i64),
+            spawned_from: non_empty_id(
+                session
+                    .pointer("/spawnedFrom/sessionId")
+                    .and_then(Value::as_str),
+            ),
+            effort: text("effort"),
+        })
+    }
+}
+
+/// Each session file as last read, by path, with the stamp it was read at.
+/// `None` is a file that is not JSON.
+///
+/// The app rewrites one session's file while that session runs, and the
+/// facts of all of them are applied together, because a session's parent is
+/// resolved through another's file. Without this every such write would read
+/// and parse every file the app has ever kept; with it a watching process
+/// reads the one that moved. A process that has just started reads them all
+/// once.
+type Parsed = HashMap<PathBuf, (String, Option<AppSession>)>;
+
+fn parsed() -> MutexGuard<'static, Parsed> {
+    static PARSED: OnceLock<Mutex<Parsed>> = OnceLock::new();
+    PARSED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Every file's facts. A file that has gone since it was listed has none; a
 /// file that is not JSON has none either, and will not until it is rewritten
 /// and its stamp moves. One that is there and cannot be read is counted
 /// unread, so the facts of the others land and this one is tried again.
-fn read(files: &[PathBuf]) -> Reading {
+fn read(root: &Path, files: &[(PathBuf, String)]) -> Reading {
     let mut unread = 0;
-    let sessions: Vec<Value> = files
-        .iter()
-        .filter_map(|path| match read_if_present(path) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                unread += 1;
-                None
+    let mut parsed = parsed();
+    // Files the app has removed, under this store only.
+    let listed: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+    parsed.retain(|path, _| !path.starts_with(root) || listed.contains(path.as_path()));
+    let mut sessions = Vec::with_capacity(files.len());
+    for (path, stamp) in files {
+        if let Some((read_at, session)) = parsed.get(path) {
+            if read_at == stamp {
+                sessions.extend(session.clone());
+                continue;
             }
-        })
-        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
-        .collect();
-    let text = |session: &Value, key: &str| non_empty_id(session.get(key).and_then(Value::as_str));
-    let cli_ids: HashMap<String, String> = sessions
+        }
+        match read_if_present(path) {
+            Ok(bytes) => {
+                let session = bytes.as_deref().and_then(AppSession::parse);
+                parsed.insert(path.clone(), (stamp.clone(), session.clone()));
+                sessions.extend(session);
+            }
+            Err(_) => {
+                parsed.remove(path);
+                unread += 1;
+            }
+        }
+    }
+    drop(parsed);
+    let cli_ids: HashMap<&str, &str> = sessions
         .iter()
-        .filter_map(|session| Some((text(session, "sessionId")?, text(session, "cliSessionId")?)))
+        .filter_map(|session| {
+            Some((
+                session.session_id.as_deref()?,
+                session.cli_session_id.as_deref()?,
+            ))
+        })
         .collect();
     let facts = sessions
         .iter()
-        .filter_map(|session| {
-            let cli_id = text(session, "cliSessionId")?;
-            Some((cli_id, facts(session, &cli_ids)))
-        })
+        .filter_map(|session| Some((session.cli_session_id.clone()?, facts(session, &cli_ids))))
         .collect();
     Reading { facts, unread }
 }
 
-fn facts(session: &Value, cli_ids: &HashMap<String, String>) -> SessionLifecycle {
-    let archived = session.get("isArchived").and_then(Value::as_bool);
+fn facts(session: &AppSession, cli_ids: &HashMap<&str, &str>) -> SessionLifecycle {
     SessionLifecycle {
-        archived,
+        archived: session.archived,
         archived_at_ms: session
-            .get("archiveSetAtMs")
-            .and_then(Value::as_i64)
-            .filter(|at| *at > 0 && archived == Some(true)),
+            .archive_set_at_ms
+            .filter(|at| *at > 0 && session.archived == Some(true)),
         parent_session_id: session
-            .pointer("/spawnedFrom/sessionId")
-            .and_then(Value::as_str)
-            .and_then(|app_id| cli_ids.get(app_id).cloned()),
-        reasoning_effort: non_empty_id(session.get("effort").and_then(Value::as_str)),
+            .spawned_from
+            .as_deref()
+            .and_then(|app_id| cli_ids.get(app_id).map(|id| id.to_string())),
+        reasoning_effort: session.effort.clone(),
         ..Default::default()
     }
 }

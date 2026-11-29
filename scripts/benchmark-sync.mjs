@@ -158,6 +158,9 @@ function runPhase(phase, context) {
     AI_HIST_BENCH_HOME: context.storeRoot,
     AI_HIST_BENCH_DB: context.dbPath,
     AI_HIST_BENCH_REPORT: reportPath,
+    // `cold_sync` writes the lifecycle stores from these before its clock starts.
+    AI_HIST_BENCH_LIFECYCLE_ROWS: String(context.manifest.plan.lifecycleRows ?? 0),
+    AI_HIST_BENCH_MANIFEST: join(context.work, "manifest.json"),
     AI_HIST_BENCH_APPEND: context.manifest.incrementalTarget?.path ?? "",
     AI_HIST_BENCH_SESSION: context.manifest.hydrationTarget
       ? `${context.manifest.hydrationTarget.source}:${context.manifest.hydrationTarget.sessionId}`
@@ -369,6 +372,7 @@ export function resolveStore(profile, argv) {
     turns: number("turns", stored.turns ?? 12),
     toolResults: number("tool-results", stored.toolResults ?? 2),
     toolResultBytes: number("tool-result-bytes", stored.toolResultBytes ?? 1024),
+    lifecycleRows: number("lifecycle-rows", stored.lifecycleRows ?? 0),
   });
 }
 

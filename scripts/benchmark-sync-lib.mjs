@@ -62,6 +62,10 @@ export function planStore(options = {}) {
     toolResults: options.toolResults ?? 2,
     toolResultBytes: options.toolResultBytes ?? 1024,
     largeSessionBytes: options.largeSessionBytes ?? 0,
+    // Rows in each store the sweep's lifecycle pass reads (Codex's thread
+    // table, the Cursor editor's composer index, the Claude desktop app's
+    // session files). The harness writes them; zero writes none.
+    lifecycleRows: options.lifecycleRows ?? 0,
     project: options.project ?? "relayhistory-bench",
   };
   const seen = new Set();
@@ -82,6 +86,9 @@ export function planStore(options = {}) {
   if (plan.sources.length === 0) throw new Error("at least one source is required");
   if (plan.targetBytes <= 0) throw new Error("targetBytes must be positive");
   if (plan.turns <= 0) throw new Error("turns must be positive");
+  if (!Number.isSafeInteger(plan.lifecycleRows) || plan.lifecycleRows < 0) {
+    throw new Error("lifecycleRows must be a non-negative integer");
+  }
   return plan;
 }
 

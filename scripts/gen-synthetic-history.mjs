@@ -339,6 +339,7 @@ async function main(argv) {
     toolResults: integer(argv, "tool-results", 2),
     toolResultBytes: integer(argv, "tool-result-bytes", 1024),
     largeSessionBytes: integer(argv, "large-session-bytes", 0),
+    lifecycleRows: integer(argv, "lifecycle-rows", 0),
   });
   const manifest = await generateStore(plan, out);
   const manifestPath = option(argv, "manifest", join(dirname(out), `${out.split(/[\\/]/).pop()}.manifest.json`));
