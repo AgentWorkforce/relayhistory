@@ -175,17 +175,18 @@ pub(crate) fn begin_transaction<'a>(
     Ok((guard, tx))
 }
 
-pub(super) fn boundaries<'a>(
+pub(super) fn boundaries<'a, 'b: 'a>(
     conn: &Connection,
     session: Option<&str>,
     complete: bool,
     guard: &Guard,
     staged: &'a mut dyn FnMut() -> Result<()>,
-    bounded: &'a mut dyn FnMut() -> Result<()>,
+    bounded: Option<&'b mut dyn FnMut() -> Result<()>>,
 ) -> Result<&'a mut dyn FnMut() -> Result<()>> {
-    if complete && stage_complete(conn, session, guard)? {
-        Ok(staged)
-    } else {
-        Ok(bounded)
+    // Hydration holds one transaction throughout the read. Only callers that
+    // can commit between records need the archive-wide eligibility check.
+    match bounded {
+        Some(callback) if !complete || !stage_complete(conn, session, guard)? => Ok(callback),
+        _ => Ok(staged),
     }
 }

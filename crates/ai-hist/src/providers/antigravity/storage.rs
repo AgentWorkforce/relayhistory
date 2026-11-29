@@ -180,7 +180,10 @@ pub(super) fn capture(path: &Path, context: &AcquisitionContext<'_>) -> Result<A
         name != "transcript_full.jsonl" || !truncated,
         "ANTIGRAVITY_INVALID_RECORD: full transcript declares truncation"
     );
-    let sid = roots::identity(context.roots, &path)?;
+    let (root, native) = roots::locate(context.roots, &path)?;
+    let root_key = roots::relative_root(context.roots, root)?;
+    let sid = roots::identity_for_native(context.roots, root, &native)?;
+    let legacy_sid = roots::legacy_root_identity(context.roots, root, &native)?;
     let incomplete = partial
         || truncated
         || rows
@@ -196,22 +199,24 @@ pub(super) fn capture(path: &Path, context: &AcquisitionContext<'_>) -> Result<A
     } = subagents(&path, context)?;
     let (title, summary_path) = summary::read_title_for_transcript(&path, context);
     // The absolute locator is needed by normalization, but a temporary HOME
-    // relocation is not an evidence revision. Identity, projection selection
-    // and exact source bytes still distinguish every meaningful capture.
-    // Subagent entries and summary titles join the revision only when present,
-    // so a conversation without them keeps its stamp, and one with them is
-    // captured again when they appear or change.
+    // relocation is not an evidence revision. Identity, root variant,
+    // projection selection and exact source bytes still distinguish every
+    // meaningful capture. Subagent entries and summary titles join the revision
+    // only when present, so a conversation without them keeps its stamp, and
+    // one with them is captured again when they appear or change.
     let revision = match (subagent_hashes.is_empty(), title.as_deref()) {
-        (true, None) => serde_json::to_vec(&(&sid, name, &bytes_hash))?,
-        (false, None) => serde_json::to_vec(&(&sid, name, &bytes_hash, &subagent_hashes))?,
-        (true, Some(title)) => serde_json::to_vec(&(&sid, name, &bytes_hash, title))?,
+        (true, None) => serde_json::to_vec(&(&root_key, &sid, name, &bytes_hash))?,
+        (false, None) => {
+            serde_json::to_vec(&(&root_key, &sid, name, &bytes_hash, &subagent_hashes))?
+        }
+        (true, Some(title)) => serde_json::to_vec(&(&root_key, &sid, name, &bytes_hash, title))?,
         (false, Some(title)) => {
-            serde_json::to_vec(&(&sid, name, &bytes_hash, &subagent_hashes, title))?
+            serde_json::to_vec(&(&root_key, &sid, name, &bytes_hash, &subagent_hashes, title))?
         }
     };
     let stamp = format!("sha256:{:x}", Sha256::digest(revision));
     let records = rows.len() as i64;
-    let payload = serde_json::json!({"sid":sid,"path":path,"rows":rows,"partial":incomplete,"bytesSha256":bytes_hash,"title":title,"subagents":subagents,"subagentsListed":listed,"subagentsUnreadable":unreadable});
+    let payload = serde_json::json!({"sid":sid,"legacySid":legacy_sid,"path":path,"rows":rows,"partial":incomplete,"bytesSha256":bytes_hash,"title":title,"subagents":subagents,"subagentsListed":listed,"subagentsUnreadable":unreadable});
     let mut read_paths = vec![path];
     if let Some(summary_path) = summary_path {
         read_paths.push(summary_path);

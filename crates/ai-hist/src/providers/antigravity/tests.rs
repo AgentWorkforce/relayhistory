@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn roots_are_frozen_and_variant_namespaces_are_distinct() {
+fn roots_are_frozen_and_use_native_conversation_ids() {
     let home = Path::new("/fixture-home");
     let resolved = roots::resolve(home, false);
     assert_eq!(resolved.paths.len(), 3);
@@ -9,18 +9,20 @@ fn roots_are_frozen_and_variant_namespaces_are_distinct() {
     roots
         .provider_roots
         .insert(ID.into(), resolved.paths.clone());
-    let ids = resolved
+    for root in &resolved.paths {
+        let sid = roots::identity(
+            &roots,
+            &root.join("native-id/.system_generated/logs/transcript_full.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(sid, "native-id");
+    }
+    let legacy_ids = resolved
         .paths
         .iter()
-        .map(|root| {
-            roots::identity(
-                &roots,
-                &root.join("native-id/.system_generated/logs/transcript_full.jsonl"),
-            )
-            .unwrap()
-        })
+        .map(|root| roots::legacy_root_identity(&roots, root, "native-id").unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids.len(), 3);
+    assert_eq!(legacy_ids.len(), 3);
     let restored: ProviderRoots =
         serde_json::from_value(serde_json::to_value(&roots).unwrap()).unwrap();
     assert_eq!(restored.for_provider(ID), roots.for_provider(ID));
@@ -579,12 +581,14 @@ fn summary_db_only_reconciliation_updates_titles_without_replaying_transcripts()
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert!(titles
-        .iter()
-        .any(|(sid, title)| sid.ends_with(":conv-a") && title.as_deref() == Some("Alpha Renamed")));
-    assert!(titles
-        .iter()
-        .any(|(sid, title)| sid.ends_with(":conv-b") && title.as_deref() == Some("Beta")));
+    assert_eq!(
+        titles.get("conv-a").and_then(|t| t.as_deref()),
+        Some("Alpha Renamed")
+    );
+    assert_eq!(
+        titles.get("conv-b").and_then(|t| t.as_deref()),
+        Some("Beta")
+    );
 }
 
 #[test]
@@ -698,4 +702,668 @@ fn spawned_subagents_are_delegated_children_of_their_parent() {
         )
         .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn legacy_root_namespaced_sessions_are_retired_on_upgrade() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let brain = home.path().join(".gemini/antigravity/brain");
+    let native_id = "7f657d11-b145-477f-a76b-28408ec8cbb1";
+    let logs = brain.join(native_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript_full.jsonl");
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"hello"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":"world"}),
+    );
+    std::fs::write(&transcript, body).unwrap();
+
+    let legacy_sid = roots::legacy_root_identity(&roots, &brain, native_id).unwrap();
+    assert!(legacy_sid.starts_with("root:"));
+
+    // Seed a pre-v5 store holding the legacy root:<sha256>:<uuid> row (even
+    // pointing at the sibling compact transcript path) and verify both shallow
+    // discovery and full sync retire it cleanly with zero duplicate rows.
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    let compact_path = logs.join("transcript.jsonl");
+    crate::ingest::upsert_session_rebuilt(
+        &conn,
+        &crate::ingest::SessionCatalogRow {
+            source: ID,
+            session_id: &legacy_sid,
+            cwd: None,
+            git_branch: None,
+            first_ts: 1_795_878_000_000,
+            last_ts: 1_795_878_005_000,
+            last_assistant_text: Some("world"),
+            raw_path: Some(&compact_path.to_string_lossy()),
+        },
+    )
+    .unwrap();
+    store
+        .discover(crate::DiscoveryOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let sids_after_discover: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity' ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids_after_discover, vec![native_id.to_owned()]);
+
+    // Also verify full sync retires a pre-existing legacy row cleanly.
+    crate::ingest::upsert_session_rebuilt(
+        &conn,
+        &crate::ingest::SessionCatalogRow {
+            source: ID,
+            session_id: &legacy_sid,
+            cwd: None,
+            git_branch: None,
+            first_ts: 1_795_878_000_000,
+            last_ts: 1_795_878_005_000,
+            last_assistant_text: Some("world"),
+            raw_path: Some(&compact_path.to_string_lossy()),
+        },
+    )
+    .unwrap();
+    store
+        .sync(crate::SyncOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let sids_after_sync: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity' ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids_after_sync, vec![native_id.to_owned()]);
+}
+
+#[test]
+fn legacy_upgrade_preserves_full_evidence_metadata_and_handles_truncated_compact() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let brain = home.path().join(".gemini/antigravity/brain");
+    let native_id = "conv-long-upgrade";
+    let logs = brain.join(native_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let full_path = logs.join("transcript_full.jsonl");
+    let compact_path = logs.join("transcript.jsonl");
+    let full_text = "Complete long assistant explanation that cannot be recovered from compact.";
+    let full_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"Explain the migration"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":full_text}),
+    );
+    let compact_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"Explain the migration"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":"Complete long...","is_truncated":true,"truncated_fields":["content"]}),
+    );
+    std::fs::write(&full_path, &full_body).unwrap();
+    std::fs::write(&compact_path, &compact_body).unwrap();
+
+    let legacy_sid = roots::legacy_root_identity(&roots, &brain, native_id).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    // Index full conversation, then rewrite its ID to the pre-v5 legacy ID and
+    // attach user-owned metadata (tag, commit link, registered agent name).
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    for table in [
+        "sessions",
+        "session_events",
+        "session_markers",
+        "history",
+        "session_presences",
+        "session_observations",
+    ] {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET session_id=?2 WHERE source='antigravity' AND session_id=?1"
+            ),
+            [native_id, legacy_sid.as_str()],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO tags (name, display_name, created_ms, updated_ms) VALUES ('important', 'Important', 1, 1)",
+        [],
+    )
+    .unwrap();
+    let tag_id: i64 = conn
+        .query_row("SELECT id FROM tags WHERE name='important'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    conn.execute(
+        "INSERT INTO session_tags (source, session_id, tag_id, created_ms) VALUES ('antigravity', ?1, ?2, 1)",
+        rusqlite::params![legacy_sid, tag_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_commit_links (source, session_id, repo, commit_sha, match_method, confidence, created_at_ms) \
+         VALUES ('antigravity', ?1, 'org/repo', 'deadbeef', 'explicit', 1.0, 1)",
+        [legacy_sid.as_str()],
+    )
+    .unwrap();
+    store
+        .set_registered_agent_name(crate::Source::Antigravity, &legacy_sid, Some("architect"))
+        .unwrap();
+
+    // Remove the full projection so only the truncated compact file survives.
+    std::fs::remove_file(&full_path).unwrap();
+
+    // Discovery must migrate in place without deleting retained full text or
+    // downgrading discovery_state.
+    store
+        .discover(crate::DiscoveryOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let sids: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids, vec![native_id.to_owned()]);
+    let (state, agent_name): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT discovery_state, agent_name FROM sessions WHERE source='antigravity' AND session_id=?1",
+            [native_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state.as_deref(), Some("full"));
+    assert_eq!(agent_name.as_deref(), Some("architect"));
+    let evidence = store
+        .session(
+            &crate::SessionRef::id(crate::Source::Antigravity, native_id),
+            crate::SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.messages.len(), 2);
+    assert_eq!(
+        evidence.messages[1].blocks[0].text.as_deref(),
+        Some(full_text)
+    );
+
+    // User metadata migrated cleanly with no orphans under the legacy ID.
+    let migrated_tags: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_tags WHERE source='antigravity' AND session_id=?1",
+            [native_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let migrated_commits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_commit_links WHERE source='antigravity' AND session_id=?1",
+            [native_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let migrated_agent: String = conn
+        .query_row(
+            "SELECT name FROM registered_agent_names WHERE source='antigravity' AND session_id=?1",
+            [native_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated_tags, 1);
+    assert_eq!(migrated_commits, 1);
+    assert_eq!(migrated_agent, "architect");
+
+    // Subsequent forced sync against the truncated compact transcript must
+    // still retain the full message.
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+    let after_sync = store
+        .session(
+            &crate::SessionRef::id(crate::Source::Antigravity, native_id),
+            crate::SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_sync.messages[1].blocks[0].text.as_deref(),
+        Some(full_text)
+    );
+}
+
+#[test]
+fn legacy_upgrade_migrates_active_running_session_without_duplicates() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let brain = home.path().join(".gemini/antigravity/brain");
+    let native_id = "conv-running";
+    let logs = brain.join(native_id).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript_full.jsonl");
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"Start work"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-11-28T15:00:05Z","content":"Thinking..."}),
+    );
+    std::fs::write(&transcript, body).unwrap();
+    let legacy_sid = roots::legacy_root_identity(&roots, &brain, native_id).unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots),
+    )
+    .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    crate::ingest::upsert_session_rebuilt(
+        &conn,
+        &crate::ingest::SessionCatalogRow {
+            source: ID,
+            session_id: &legacy_sid,
+            cwd: None,
+            git_branch: None,
+            first_ts: 1_795_878_000_000,
+            last_ts: 1_795_878_005_000,
+            last_assistant_text: None,
+            raw_path: Some(&transcript.to_string_lossy()),
+        },
+    )
+    .unwrap();
+
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+    let sids: Vec<String> = conn
+        .prepare("SELECT session_id FROM sessions WHERE source='antigravity' ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sids, vec![native_id.to_owned()]);
+}
+
+#[test]
+fn legacy_upgrade_preserves_unreadable_subagent_relationship_edge() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let brain = home.path().join(".gemini/antigravity/brain");
+    let parent_logs = brain.join("parent-1/.system_generated/logs");
+    let child_logs = brain.join("child-1/.system_generated/logs");
+    let subagents = brain.join("parent-1/.system_generated/subagents");
+    std::fs::create_dir_all(&parent_logs).unwrap();
+    std::fs::create_dir_all(&child_logs).unwrap();
+    std::fs::create_dir_all(&subagents).unwrap();
+    let step = serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"run"}).to_string() + "\n";
+    let parent_path = parent_logs.join("transcript_full.jsonl");
+    let child_path = child_logs.join("transcript_full.jsonl");
+    std::fs::write(&parent_path, &step).unwrap();
+    std::fs::write(&child_path, &step).unwrap();
+    let sidecar = subagents.join("child-1.json");
+    // Unreadable mid-rewrite JSON sidecar.
+    std::fs::write(&sidecar, "{truncated").unwrap();
+
+    let legacy_parent = roots::legacy_root_identity(&roots, &brain, "parent-1").unwrap();
+    let legacy_child = roots::legacy_root_identity(&roots, &brain, "child-1").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots),
+    )
+    .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    for (sid, path) in [(&legacy_parent, &parent_path), (&legacy_child, &child_path)] {
+        crate::ingest::upsert_session_rebuilt(
+            &conn,
+            &crate::ingest::SessionCatalogRow {
+                source: ID,
+                session_id: sid,
+                cwd: None,
+                git_branch: None,
+                first_ts: 1_795_878_000_000,
+                last_ts: 1_795_878_000_000,
+                last_assistant_text: None,
+                raw_path: Some(&path.to_string_lossy()),
+            },
+        )
+        .unwrap();
+    }
+    crate::relationship_capture::record_relationship(
+        &conn,
+        &crate::relationship_capture::ObservedRelationship {
+            source: ID,
+            parent_session_id: &legacy_parent,
+            child_session_id: Some(&legacy_child),
+            child_agent_type: Some("research"),
+            spawn_depth: Some(1),
+            evidence_kind: "antigravity_subagent_file",
+            evidence_locator: Some(&sidecar.to_string_lossy()),
+            child_has_events: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+    let edges: Vec<(String, Option<String>, String)> = conn
+        .prepare(
+            "SELECT parent_session_id, child_session_id, relationship_uid \
+             FROM session_relationships WHERE source='antigravity'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        edges,
+        vec![(
+            "parent-1".to_owned(),
+            Some("child-1".to_owned()),
+            "child:child-1".to_owned(),
+        )]
+    );
+}
+
+#[test]
+fn cross_root_full_projection_loss_still_blocks_collision_while_same_root_falls_back() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let app_logs = home
+        .path()
+        .join(".gemini/antigravity/brain/shared-id/.system_generated/logs");
+    let ide_logs = home
+        .path()
+        .join(".gemini/antigravity-ide/brain/shared-id/.system_generated/logs");
+    std::fs::create_dir_all(&app_logs).unwrap();
+    let app_full = app_logs.join("transcript_full.jsonl");
+    let app_compact = app_logs.join("transcript.jsonl");
+    let app_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"App prompt"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":"App full reply"}),
+    );
+    let app_compact_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"App prompt"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T15:00:05Z","content":"App...","is_truncated":true,"truncated_fields":["content"]}),
+    );
+    std::fs::write(&app_full, &app_body).unwrap();
+    std::fs::write(&app_compact, &app_compact_body).unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+
+    // App's full transcript disappears while its compact sibling survives.
+    std::fs::remove_file(&app_full).unwrap();
+
+    // IDE writes a distinct conversation reusing the same native ID.
+    std::fs::create_dir_all(&ide_logs).unwrap();
+    let ide_full = ide_logs.join("transcript_full.jsonl");
+    let ide_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T16:00:00Z","content":"IDE prompt"}),
+        serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T16:00:05Z","content":"IDE reply"}),
+    );
+    std::fs::write(&ide_full, &ide_body).unwrap();
+
+    // A scoped sync of IDE's colliding file must be rejected rather than
+    // overwriting App's session.
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([ide_full.clone()])
+                .force(true),
+        )
+        .unwrap();
+    let session = store
+        .session(
+            &crate::SessionRef::id(crate::Source::Antigravity, "shared-id"),
+            crate::SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.messages[1].blocks[0].text.as_deref(),
+        Some("App full reply")
+    );
+    assert!(session
+        .session
+        .raw_path
+        .as_deref()
+        .unwrap()
+        .to_string_lossy()
+        .contains(".gemini/antigravity/brain/shared-id"));
+
+    // Normal full-to-compact fallback in the SAME root still succeeds and
+    // updates raw_path to the compact sibling while keeping the full reply.
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([app_compact.clone()])
+                .force(true),
+        )
+        .unwrap();
+    let after_fallback = store
+        .session(
+            &crate::SessionRef::id(crate::Source::Antigravity, "shared-id"),
+            crate::SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_fallback.messages[1].blocks[0].text.as_deref(),
+        Some("App full reply")
+    );
+    assert_eq!(
+        after_fallback.session.raw_path.as_deref(),
+        Some(app_compact.as_path())
+    );
+}
+
+#[test]
+fn cross_root_subagent_links_do_not_misattribute_other_root_conversation() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let app_child_logs = home
+        .path()
+        .join(".gemini/antigravity/brain/child-x/.system_generated/logs");
+    let ide_parent_logs = home
+        .path()
+        .join(".gemini/antigravity-ide/brain/ide-parent/.system_generated/logs");
+    let ide_subagents = home
+        .path()
+        .join(".gemini/antigravity-ide/brain/ide-parent/.system_generated/subagents");
+    std::fs::create_dir_all(&app_child_logs).unwrap();
+    std::fs::create_dir_all(&ide_parent_logs).unwrap();
+    std::fs::create_dir_all(&ide_subagents).unwrap();
+    let step = serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"hello"}).to_string() + "\n";
+    let app_child = app_child_logs.join("transcript_full.jsonl");
+    let ide_parent = ide_parent_logs.join("transcript_full.jsonl");
+    std::fs::write(&app_child, &step).unwrap();
+    std::fs::write(&ide_parent, &step).unwrap();
+    std::fs::write(
+        ide_subagents.join("child-x.json"),
+        serde_json::json!({"conversationId":"child-x","subagentDescriptor":{"typeName":"research","role":"helper"},"spawnStepIndex":0}).to_string(),
+    )
+    .unwrap();
+
+    // Case 1: Child in App root indexed first, IDE parent indexed second.
+    let db1 = tempfile::tempdir().unwrap();
+    let store1 = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(db1.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    store1
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([app_child.clone()])
+                .force(true),
+        )
+        .unwrap();
+    store1
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([ide_parent.clone()])
+                .force(true),
+        )
+        .unwrap();
+    let conn1 = crate::open_db(store1.db_path()).unwrap();
+    let count1: i64 = conn1
+        .query_row(
+            "SELECT COUNT(*) FROM session_relationships WHERE source='antigravity' AND child_session_id='child-x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count1, 0, "IDE parent must not link to App's child-x");
+
+    // Case 2: IDE parent indexed first, App child discovered/synced second.
+    let db2 = tempfile::tempdir().unwrap();
+    let store2 = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(db2.path().join("db"))
+            .roots(roots),
+    )
+    .unwrap();
+    store2
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([ide_parent])
+                .force(true),
+        )
+        .unwrap();
+    store2
+        .discover(crate::DiscoveryOptions::default().sources([crate::Source::Antigravity]))
+        .unwrap();
+    let conn2 = crate::open_db(store2.db_path()).unwrap();
+    let count2: i64 = conn2
+        .query_row(
+            "SELECT COUNT(*) FROM session_relationships WHERE source='antigravity' AND child_session_id='child-x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count2, 0,
+        "App claiming child-x must prune premature cross-root edge from IDE parent"
+    );
+}
+
+#[test]
+fn cross_root_summary_title_reconciliation_ignores_other_root_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let app_variant = home.path().join(".gemini/antigravity");
+    let ide_variant = home.path().join(".gemini/antigravity-ide");
+    let app_logs = app_variant.join("brain/conv-same/.system_generated/logs");
+    std::fs::create_dir_all(&app_logs).unwrap();
+    std::fs::create_dir_all(ide_variant.join("brain")).unwrap();
+    let step = serde_json::json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-28T15:00:00Z","content":"hello"}).to_string() + "\n";
+    std::fs::write(app_logs.join("transcript_full.jsonl"), &step).unwrap();
+
+    for (variant, title) in [(&app_variant, "App Title"), (&ide_variant, "IDE Title")] {
+        let db = variant.join("conversation_summaries.db");
+        let summary_conn = Connection::open(&db).unwrap();
+        summary_conn
+            .execute_batch(&format!(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '');
+                 INSERT INTO conversation_summaries (conversation_id, title) VALUES ('conv-same', '{title}');"
+            ))
+            .unwrap();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = crate::SessionStore::open(
+        crate::StoreOptions::default()
+            .db_path(temp.path().join("db"))
+            .roots(roots.clone()),
+    )
+    .unwrap();
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .force(true),
+        )
+        .unwrap();
+
+    // Scoped summary reconciliation on IDE's summary DB must not overwrite
+    // App's title for `conv-same`.
+    let ide_summary = ide_variant.join("conversation_summaries.db");
+    store
+        .sync(
+            crate::SyncOptions::default()
+                .sources([crate::Source::Antigravity])
+                .paths([ide_summary])
+                .force(true),
+        )
+        .unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    let title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM sessions WHERE source='antigravity' AND session_id='conv-same'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title.as_deref(), Some("App Title"));
 }

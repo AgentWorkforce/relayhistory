@@ -3,17 +3,10 @@ use ai_hist::{
     HydrateOptions, ProviderRoots, Role, SessionQuery, SessionRef, SessionStore, Source,
     StoreOptions, SyncOptions,
 };
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 const FIXTURE:&str=include_str!("fixtures/antigravity/ordinary/.gemini/antigravity/brain/00000000000000000000000000000001/.system_generated/logs/transcript_full.jsonl");
 fn reference() -> SessionRef {
-    SessionRef::id(
-        Source::Antigravity,
-        format!(
-            "root:{:x}:native",
-            Sha256::digest(b".gemini/antigravity/brain")
-        ),
-    )
+    SessionRef::id(Source::Antigravity, "native")
 }
 fn open(home: &Path) -> SessionStore {
     SessionStore::open(StoreOptions::default().db_path(home.join("db")).roots(

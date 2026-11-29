@@ -279,34 +279,6 @@ pub(crate) fn check_capture_cancelled() -> Result<()> {
     Ok(())
 }
 
-/// Capture with cooperative cancellation at provider, file and record boundaries.
-/// Committed chunks remain durable; an unfinished transaction rolls back and
-/// its checkpoint is retried by the next capture. The callback is scoped to
-/// this thread and restored on return, error, or panic.
-pub fn sync_local_at_cancellable(
-    db_path: &Path,
-    observer: impl Fn(CaptureProgress) + 'static,
-    cancelled: impl Fn() -> bool + 'static,
-) -> Result<bool> {
-    with_capture_stop(cancelled, || sync_local_at_with_progress(db_path, observer))
-}
-
-/// Observes this thread's capture only; no paths or session contents are exposed.
-pub fn sync_local_at_with_progress(
-    db_path: &Path,
-    observer: impl Fn(CaptureProgress) + 'static,
-) -> Result<bool> {
-    with_capture_observer(observer, || {
-        capture_progress("initializing", 0, None);
-        let result = sync_local_at(db_path);
-        check_capture_cancelled()?;
-        if result.is_ok() {
-            capture_progress("complete", 0, None);
-        }
-        result
-    })
-}
-
 /// Route this thread's capture progress to `observer` for the duration of
 /// `run`, restoring the previous observer on return, error, or panic.
 pub(crate) fn with_capture_observer<T>(
@@ -2722,28 +2694,6 @@ fn refresh_project_identity_after_sync(conn: &Connection) {
              (project keys stay as they were; the next sync retries)"
         );
     }
-}
-
-/// Synchronize local providers, or read the current snapshot when another sync owns the lock.
-/// The boolean reports that synchronization was skipped. No destination or credentials are read.
-pub fn prepare_local_sync_snapshot(db_path: &Path) -> Result<(Connection, bool)> {
-    let _output = output::Scope::enter(true);
-    let Some(sync_lock) = try_acquire_sync_lock(db_path)? else {
-        // Cached reads remain useful while another process scans. A read-only connection avoids joining the writer contention.
-        let conn = open_db_readonly(db_path).with_context(|| {
-            format!(
-                "another sync owns the lock and no readable database is available at {}",
-                db_path.display()
-            )
-        })?;
-        return Ok((conn, true));
-    };
-    let conn = open_db(db_path).map_err(|error| enrich_sync_error(db_path, error))?;
-    let roots = crate::ProviderRoots::from_env(home_dir());
-    sync_basic(&conn, db_path, &roots, false, &SweepScope::everything())
-        .map_err(|error| enrich_sync_error(db_path, error))?;
-    drop(sync_lock);
-    Ok((conn, false))
 }
 
 /// Sync state is an optimization, not a source of truth: an unreadable file
@@ -7321,7 +7271,7 @@ fn sync_claude_session_metadata_with_repairs_and_coverage(
                     conn,
                     &meta.session_id,
                     &evidence,
-                    &mut || write.record(),
+                    Some(&mut || write.record()),
                 )?;
                 holding_records |= !outcome.in_progress.is_empty();
                 write.commit()?;
@@ -7365,7 +7315,7 @@ fn sync_claude_session_metadata_with_repairs_and_coverage(
                 conn,
                 &path,
                 None,
-                &mut || write.record(),
+                Some(&mut || write.record()),
             )?;
             holding_records |= !pass.in_progress.is_empty();
             if scan_superseded {
@@ -16848,26 +16798,6 @@ mod tests {
                 .expect("a dropped sync guard must release the lock immediately");
             drop(reacquired);
         }
-    }
-
-    #[test]
-    fn reflex_uses_a_read_only_database_and_keeps_pushing_when_scan_lock_is_busy() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("history.db");
-        drop(open_db(&db_path).unwrap());
-        let _scan_owner = try_acquire_sync_lock(&db_path).unwrap().unwrap();
-
-        let (conn, sync_skipped) = prepare_local_sync_snapshot(&db_path).unwrap();
-        assert!(sync_skipped);
-        assert!(conn
-            .query_row("SELECT COUNT(*) FROM history", [], |row| row
-                .get::<_, i64>(0))
-            .is_ok());
-        assert!(
-            conn.execute("CREATE TABLE should_not_write(id INTEGER)", [])
-                .is_err(),
-            "the push-only fallback must not join SQLite writer contention"
-        );
     }
 
     #[test]
@@ -34706,10 +34636,9 @@ mod tests {
     /// older scan that cleared evidence a newer scan had already committed
     /// would leave those records skipped permanently. What makes it
     /// unreachable is that `sync_cursor` is private and is reached only
-    /// through the sweep's phases in `sync_basic`, whose every caller —
-    /// `sync_exclusive_with_home`, `prepare_local_sync_snapshot`,
-    /// `sync_facade_tick` — acquires `SyncRunLock` — an exclusive advisory lock on
-    /// `<canonical-db>.sync.lock` — *before* opening the database, and holds
+    /// through the sweep's phases in `sync_basic`. Both production callers,
+    /// `sync_exclusive_with_roots` and `sync_facade_tick`, take the lock on
+    /// `<canonical-db>.sync.lock` before opening the database and hold
     /// it for the whole call. The second sync does not queue behind the first and
     /// proceed later against stale state; `try_lock_exclusive` returns
     /// `WouldBlock`, and the run reports "another sync is already running" and
@@ -36550,9 +36479,11 @@ mod capture_progress_tests {
         let db = dir.path().join("history.db");
         let updates = Arc::new(Mutex::new(Vec::new()));
         let observed = updates.clone();
-        let error =
-            sync_local_at_cancellable(&db, move |p| observed.lock().unwrap().push(p), || true)
-                .unwrap_err();
+        let error = with_capture_observer(
+            move |p| observed.lock().unwrap().push(p),
+            || with_capture_stop(|| true, || sync_local_at(&db)),
+        )
+        .unwrap_err();
         assert!(error.is::<CaptureCancelled>());
         assert!(!db.exists());
         assert!(updates.lock().unwrap().is_empty());
@@ -36966,7 +36897,7 @@ mod capture_progress_tests {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("bad.db");
         fs::write(&db, "not a database").unwrap();
-        assert!(sync_local_at_with_progress(&db, |_| {}).is_err());
+        assert!(with_capture_observer(|_| {}, || sync_local_at(&db)).is_err());
         capture_progress("restored", 0, None);
         assert_eq!(updates.lock().unwrap().last().unwrap().source, "restored");
         CAPTURE_OBSERVER.with(|slot| slot.borrow_mut().take());
@@ -36974,49 +36905,33 @@ mod capture_progress_tests {
 
     #[test]
     fn callbacks_can_reenter_capture_and_restore_the_outer_observer() {
-        let home = tempfile::tempdir().unwrap();
-        let db = home.path().join("bad.db");
-        fs::write(&db, "not a database").unwrap();
-        let inner_db = db.clone();
         let updates = Arc::new(Mutex::new(Vec::new()));
         let outer_updates = updates.clone();
-        assert!(sync_local_at_with_progress(&db, move |progress| {
-            outer_updates
-                .lock()
-                .unwrap()
-                .push(format!("outer:{}", progress.source));
-            let inner_updates = outer_updates.clone();
-            assert!(sync_local_at_with_progress(&inner_db, move |inner| {
-                inner_updates
-                    .lock()
-                    .unwrap()
-                    .push(format!("inner:{}", inner.source));
-            })
-            .is_err());
-        })
-        .is_err());
+        with_capture_observer(
+            move |progress| {
+                outer_updates.lock().unwrap().push(progress.source);
+                let inner_updates = outer_updates.clone();
+                with_capture_observer(
+                    move |inner| inner_updates.lock().unwrap().push(inner.source),
+                    || {
+                        capture_progress("inner", 0, None);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            },
+            || {
+                capture_progress("before", 0, None);
+                capture_progress("after", 0, None);
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(
             *updates.lock().unwrap(),
-            vec!["outer:initializing", "inner:initializing"]
+            ["before", "inner", "after", "inner"]
         );
         CAPTURE_OBSERVER.with(|slot| assert!(slot.borrow().is_none()));
-    }
-
-    #[test]
-    fn skipped_sync_still_emits_complete_progress() {
-        let home = tempfile::tempdir().unwrap();
-        let db = home.path().join("history.db");
-        let _lock = try_acquire_sync_lock(&db).unwrap().unwrap();
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let observed = updates.clone();
-        assert!(!sync_local_at_with_progress(&db, move |progress| {
-            observed.lock().unwrap().push(progress.source);
-        })
-        .unwrap());
-        assert_eq!(
-            *updates.lock().unwrap(),
-            vec!["initializing".to_string(), "complete".to_string()]
-        );
     }
 }
 
