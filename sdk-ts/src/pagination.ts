@@ -1,71 +1,20 @@
 import {
-  SESSION_CATALOG_CONTRACT_VERSION,
-  SESSION_HYDRATION_CONTRACT_VERSION,
-  SESSION_RELATIONSHIP_CONTRACT_VERSION,
-  SESSION_EVIDENCE_CONTRACT_VERSION,
-  SOURCES,
-  Source,
-  CatalogSource,
-  CATALOG_SOURCES,
-  isCatalogSource,
-  SessionScope,
-  SessionLocation,
-  NativeContractMismatchError,
+  type Source,
   InvalidArgumentError,
-  SessionSourceUnavailableError,
-  SessionSourceMismatchError,
-  HydrationUnsupportedError,
-  HydrationFailedError,
+  NativeContractMismatchError,
 } from './sdk-common.js';
-
 import type {
-  HistoryEntry,
-  ListOptions,
-  SearchOptions,
-  SessionOptions,
-  CatalogCursor,
-  CatalogSession,
-  ListCatalogOptions,
-  SessionCatalogPage,
-  DiscoveryDiagnostic,
-  ProviderDiscoverySummary,
-  DiscoveryCounters,
-  SourceExemption,
-  SourceConnectorOptions,
-  DiscoverSessionsOptions,
-  DiscoverResult,
-  SessionRef,
-  HydrateSessionOptions,
-  HydrationDiagnostic,
-  HydrateSessionResult,
   SessionEvent,
   EventCursor,
   EventsPageOptions,
-  SessionEventsPage,
-  RelationshipType,
-  IdentityStatus,
-  StableChildIdentity,
-  SessionRelationship,
-  RelationshipCapabilities,
-  RelationshipDiagnostic,
-  GetSessionRelationshipsOptions,
-  SessionRelationships,
   SessionTreeNode,
-  GetSessionTreeOptions,
-  SessionTree,
   RelationshipCursor,
-  SessionChildrenPage,
-  GetSessionChildrenPageOptions,
   SessionDescendantsOptions,
   DescendantEventsOptions,
-  JsonValue,
   SessionToolCall,
   SessionFileEdit,
   EvidenceCursor,
-  EvidenceCursorInput,
   EvidencePageOptions,
-  SessionToolCallsPage,
-  SessionFileEditsPage,
   SessionRequest,
   RequestCursor,
   RequestPageOptions,
@@ -74,48 +23,13 @@ import type {
   SessionMarker,
   FeedChange,
   ChangesPageOptions,
-  Stats,
-  StatsOptions,
-  SyncOptions,
-  SyncResult,
 } from './contracts.js';
 import {
-  UnknownRecord,
-  RELATIONSHIP_TYPES,
   DEFAULT_TREE_MAX_DEPTH,
   MAX_TREE_MAX_DEPTH,
   DEFAULT_TREE_MAX_NODES,
   MAX_TREE_MAX_NODES,
-  nullableString,
-  historyEntry,
-  catalogCursor,
-  catalogSession,
-  validateNativeLocation,
-  validateNativeScope,
-  assertCatalogContract,
-  tokenUsage,
-  sessionEvent,
-  assertRelationshipContract,
-  parseStoredJson,
-  nullableNumber,
-  nullableBoolean,
-  sessionToolCall,
-  sessionFileEdit,
-  evidenceCursor,
-  nativeEvidenceCursor,
-  assertEvidenceContract,
-  catalogSource,
-  relationshipType,
-  identityStatus,
-  stableChildIdentity,
-  relationship,
-  relationships,
-  relationshipCapabilities,
-  relationshipDiagnostics,
-  treeNode,
-  relationshipCursor,
   validateSessionRef,
-  evidenceIdentity,
 } from './normalization.js';
 import {
   getSessionEventsPage,
@@ -129,98 +43,117 @@ import {
   getSessionChildrenPage,
 } from './operations.js';
 
-export async function* sessionEvents(
+/**
+ * Shared cursor-pagination primitive. Walks pages until `nextCursor` is null
+ * or undefined, rejecting repeated cursors so a broken backend can never trap
+ * a caller in an infinite loop.
+ */
+async function* paginateCursor<TItem, TCursor, TPage extends { nextCursor: TCursor | null }>(
+  fetchPage: (after: TCursor | undefined) => Promise<TPage>,
+  extractItems: (page: TPage) => readonly TItem[],
+): AsyncGenerator<TItem> {
+  let after: TCursor | undefined;
+  let lastCursorKey: string | undefined;
+  do {
+    const page = await fetchPage(after);
+    for (const item of extractItems(page)) yield item;
+    after = page.nextCursor ?? undefined;
+    if (after !== undefined) {
+      const cursorKey = JSON.stringify(after);
+      if (cursorKey === lastCursorKey) {
+        throw new NativeContractMismatchError(
+          'Pagination cursor did not advance across consecutive pages',
+          'NATIVE_CONTRACT_MISMATCH',
+        );
+      }
+      lastCursorKey = cursorKey;
+    }
+  } while (after !== undefined);
+}
+
+/** Materialize an async iterable into an array. */
+async function collectAsync<T>(iterable: AsyncIterable<T>): Promise<T[]> {
+  const items: T[] = [];
+  for await (const item of iterable) items.push(item);
+  return items;
+}
+
+export function sessionEvents(
   sessionId: string,
   options: Omit<EventsPageOptions, 'after'> = {},
 ): AsyncGenerator<SessionEvent> {
-  let after: EventCursor | undefined;
-  do {
-    const page = await getSessionEventsPage(sessionId, { ...options, after });
-    for (const event of page.events) yield event;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionEvent, EventCursor, Awaited<ReturnType<typeof getSessionEventsPage>>>(
+    (after) => getSessionEventsPage(sessionId, { ...options, after }),
+    (page) => page.events,
+  );
 }
 
-export async function getSessionEvents(
+export function getSessionEvents(
   sessionId: string,
   options: Omit<EventsPageOptions, 'after'> = {},
 ): Promise<SessionEvent[]> {
-  const events: SessionEvent[] = [];
-  for await (const event of sessionEvents(sessionId, options)) events.push(event);
-  return events;
+  return collectAsync(sessionEvents(sessionId, options));
 }
 
-export async function* sessionUserTurns(
+export function sessionUserTurns(
   source: Source,
   sessionId: string,
   options: Omit<UserTurnsPageOptions, 'after'> = {},
 ): AsyncGenerator<SessionUserTurn> {
-  let after: EventCursor | undefined;
-  do {
-    const page = await getSessionUserTurnsPage(source, sessionId, { ...options, after });
-    for (const turn of page.userTurns) yield turn;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionUserTurn, EventCursor, Awaited<ReturnType<typeof getSessionUserTurnsPage>>>(
+    (after) => getSessionUserTurnsPage(source, sessionId, { ...options, after }),
+    (page) => page.userTurns,
+  );
 }
 
-export async function getSessionUserTurns(
+export function getSessionUserTurns(
   source: Source,
   sessionId: string,
   options: Omit<UserTurnsPageOptions, 'after'> = {},
 ): Promise<SessionUserTurn[]> {
-  const turns: SessionUserTurn[] = [];
-  for await (const turn of sessionUserTurns(source, sessionId, options)) turns.push(turn);
-  return turns;
+  return collectAsync(sessionUserTurns(source, sessionId, options));
 }
 
-export async function* sessionToolCalls(
+export function sessionToolCalls(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): AsyncGenerator<SessionToolCall> {
-  let after: EvidenceCursor | undefined;
-  do {
-    const page = await getSessionToolCallsPage(source, sessionId, { ...options, after });
-    for (const call of page.toolCalls) yield call;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionToolCall, EvidenceCursor, Awaited<ReturnType<typeof getSessionToolCallsPage>>>(
+    (after) => getSessionToolCallsPage(source, sessionId, { ...options, after }),
+    (page) => page.toolCalls,
+  );
 }
 
-export async function getSessionToolCalls(
+export function getSessionToolCalls(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): Promise<SessionToolCall[]> {
-  const calls: SessionToolCall[] = [];
-  for await (const call of sessionToolCalls(source, sessionId, options)) calls.push(call);
-  return calls;
+  return collectAsync(sessionToolCalls(source, sessionId, options));
 }
 
 /**
  * Lazily walks a session's model requests, oldest first, one bounded page at
  * a time.
  */
-export async function* sessionRequests(
+export function sessionRequests(
   source: Source,
   sessionId: string,
   options: Omit<RequestPageOptions, 'after'> = {},
 ): AsyncGenerator<SessionRequest> {
-  let after: RequestCursor | undefined;
-  do {
-    const page = await getSessionRequestsPage(source, sessionId, { ...options, after });
-    for (const request of page.requests) yield request;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionRequest, RequestCursor, Awaited<ReturnType<typeof getSessionRequestsPage>>>(
+    (after) => getSessionRequestsPage(source, sessionId, { ...options, after }),
+    (page) => page.requests,
+  );
 }
 
-export async function getSessionRequests(
+export function getSessionRequests(
   source: Source,
   sessionId: string,
   options: Omit<RequestPageOptions, 'after'> = {},
 ): Promise<SessionRequest[]> {
-  const requests: SessionRequest[] = [];
-  for await (const request of sessionRequests(source, sessionId, options)) requests.push(request);
-  return requests;
+  return collectAsync(sessionRequests(source, sessionId, options));
 }
 
 /**
@@ -274,6 +207,7 @@ export async function* sessionDescendants(
     for (const node of frontier) {
       const expand = node.depth < maxDepth;
       let after: RelationshipCursor | undefined;
+      let lastChildCursorKey: string | undefined;
       do {
         const page = await getSessionChildrenPage({
           ...request,
@@ -307,6 +241,16 @@ export async function* sessionDescendants(
           });
         }
         after = page.nextCursor ?? undefined;
+        if (after !== undefined) {
+          const cursorKey = JSON.stringify(after);
+          if (cursorKey === lastChildCursorKey) {
+            throw new NativeContractMismatchError(
+              'Children pagination cursor did not advance across consecutive pages',
+              'NATIVE_CONTRACT_MISMATCH',
+            );
+          }
+          lastChildCursorKey = cursorKey;
+        }
       } while (after);
       if (node.depth > 0) yield node;
     }
@@ -344,50 +288,42 @@ export async function* sessionEventsIncludingDescendants(
  * Lazily walks a session's markers, oldest first, one bounded page at a time.
  * Undated markers arrive last.
  */
-export async function* sessionMarkers(
+export function sessionMarkers(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): AsyncGenerator<SessionMarker> {
-  let after: EvidenceCursor | undefined;
-  do {
-    const page = await getSessionMarkersPage(source, sessionId, { ...options, after });
-    for (const marker of page.markers) yield marker;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionMarker, EvidenceCursor, Awaited<ReturnType<typeof getSessionMarkersPage>>>(
+    (after) => getSessionMarkersPage(source, sessionId, { ...options, after }),
+    (page) => page.markers,
+  );
 }
 
-export async function getSessionMarkers(
+export function getSessionMarkers(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): Promise<SessionMarker[]> {
-  const markers: SessionMarker[] = [];
-  for await (const marker of sessionMarkers(source, sessionId, options)) markers.push(marker);
-  return markers;
+  return collectAsync(sessionMarkers(source, sessionId, options));
 }
 
-export async function* sessionFileEdits(
+export function sessionFileEdits(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): AsyncGenerator<SessionFileEdit> {
-  let after: EvidenceCursor | undefined;
-  do {
-    const page = await getSessionFileEditsPage(source, sessionId, { ...options, after });
-    for (const edit of page.fileEdits) yield edit;
-    after = page.nextCursor ?? undefined;
-  } while (after);
+  return paginateCursor<SessionFileEdit, EvidenceCursor, Awaited<ReturnType<typeof getSessionFileEditsPage>>>(
+    (after) => getSessionFileEditsPage(source, sessionId, { ...options, after }),
+    (page) => page.fileEdits,
+  );
 }
 
-export async function getSessionFileEdits(
+export function getSessionFileEdits(
   source: Source,
   sessionId: string,
   options: Omit<EvidencePageOptions, 'after'> = {},
 ): Promise<SessionFileEdit[]> {
-  const edits: SessionFileEdit[] = [];
-  for await (const edit of sessionFileEdits(source, sessionId, options)) edits.push(edit);
-  return edits;
+  return collectAsync(sessionFileEdits(source, sessionId, options));
 }
 
 export interface ChangesSinceOptions extends ChangesPageOptions {
@@ -410,6 +346,7 @@ export async function* changesSince(options: ChangesSinceOptions = {}): AsyncGen
     throw new InvalidArgumentError('changesSince: commit needs consumer to name the cursor', 'INVALID_ARGUMENT');
   }
   let from = pageOptions.from;
+  let lastPositionKey: string | undefined;
   for (;;) {
     const page = await getChangesPage({ ...pageOptions, from });
     for (const change of page.changes) yield change;
@@ -417,6 +354,14 @@ export async function* changesSince(options: ChangesSinceOptions = {}): AsyncGen
       await commitChanges(pageOptions.consumer, page.position, { dbPath: pageOptions.dbPath, kinds: pageOptions.kinds });
     }
     if (page.done) return;
+    const positionKey = JSON.stringify(page.position);
+    if (positionKey === lastPositionKey) {
+      throw new NativeContractMismatchError(
+        'Change feed position did not advance across consecutive non-terminal pages',
+        'NATIVE_CONTRACT_MISMATCH',
+      );
+    }
+    lastPositionKey = positionKey;
     from = page.position;
   }
 }

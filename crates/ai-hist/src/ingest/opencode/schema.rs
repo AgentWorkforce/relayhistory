@@ -6,12 +6,7 @@ pub(crate) fn has_columns(columns: &BTreeSet<String>, names: &[&str]) -> bool {
     names.iter().all(|name| columns.contains(*name))
 }
 
-pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
-    Ok(conn
-        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<String>>>()?)
-}
+pub(crate) use crate::discover::sqlite_snapshot::table_columns;
 
 pub(crate) fn optional_column<'a>(columns: &BTreeSet<String>, name: &'a str) -> &'a str {
     if columns.contains(name) {

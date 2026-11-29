@@ -66,6 +66,8 @@ export interface RelaySocketRuntime {
   temporaryDirectory?: string;
   uid?: number;
   timeoutMs?: number;
+  overallTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export class RelayAgentsError extends Error {
@@ -127,19 +129,40 @@ export async function relayStatus(
   return isUnavailable(response) ? response : parseStatus(parseEnvelope(response));
 }
 
+const DEFAULT_OVERALL_TIMEOUT_MS = 30_000;
+
 async function relayRequest(
   method: 'GET' | 'POST' | 'DELETE',
   target: string,
   body: unknown | undefined,
   runtime: RelaySocketRuntime,
 ): Promise<RelayResponse | RelayAgentsUnavailable> {
+  if (runtime.signal?.aborted) {
+    throw new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.');
+  }
   const paths = await relaySocketCandidates(runtime);
+  const perCandidateMs = runtime.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const overallBudgetMs = runtime.overallTimeoutMs
+    ?? (runtime.timeoutMs === undefined ? DEFAULT_OVERALL_TIMEOUT_MS : undefined);
+  const overallDeadline = overallBudgetMs !== undefined ? Date.now() + overallBudgetMs : undefined;
   let permissionError: SocketPermissionDenied | undefined;
   let timeoutError: RelayAgentsError | undefined;
   let busyError: SocketBusy | undefined;
   for (const path of paths) {
+    if (runtime.signal?.aborted) {
+      throw new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.');
+    }
+    let candidateTimeout = perCandidateMs;
+    if (overallDeadline !== undefined) {
+      const remaining = overallDeadline - Date.now();
+      if (remaining <= 0) {
+        timeoutError ??= new RelayAgentsError('timeout', DESKTOP_TIMEOUT);
+        break;
+      }
+      candidateTimeout = Math.min(perCandidateMs, remaining);
+    }
     try {
-      return await requestSocket(path, method, target, body, runtime.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      return await requestSocket(path, method, target, body, candidateTimeout, runtime.signal);
     } catch (error) {
       if (error instanceof SocketUnavailable) continue;
       if (error instanceof SocketBusy) {
@@ -223,9 +246,18 @@ function indeterminate(method: 'POST' | 'DELETE', target: string): RelayAgentsEr
 
 /** Send one bounded HTTP request over a local Unix-domain socket. */
 function requestSocket(
-  path: string, method: 'GET' | 'POST' | 'DELETE', target: string, body: unknown | undefined, timeoutMs: number,
+  path: string,
+  method: 'GET' | 'POST' | 'DELETE',
+  target: string,
+  body: unknown | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<RelayResponse> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.'));
+      return;
+    }
     const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     let settled = false;
     let requestSent = false;
@@ -239,10 +271,12 @@ function requestSocket(
     const responseFailure = (message: string): Error => method === 'GET'
       ? new RelayAgentsError('invalid_response', `Agent Relay desktop response failed: ${message}`)
       : unavailable(message);
+    let onAbort: (() => void) | undefined;
     const finish = (action: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
       action();
     };
     const clientRequest = request({
@@ -293,6 +327,16 @@ function requestSocket(
           : new RelayAgentsError('timeout', DESKTOP_TIMEOUT)));
       clientRequest.destroy();
     }, timeoutMs);
+    deadline.unref?.();
+    if (signal) {
+      onAbort = () => {
+        finish(() => reject(method !== 'GET' && requestSent
+          ? indeterminate(method, target)
+          : new RelayAgentsError('cancelled', 'Agent Relay desktop request was cancelled.')));
+        clientRequest.destroy();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     clientRequest.once('error', (error: NodeJS.ErrnoException) => {
       if (method !== 'GET' && requestSent) {
         finish(() => reject(unavailable(error.message)));

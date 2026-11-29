@@ -72,6 +72,14 @@ use serde_json::Value;
 
 mod claude_shallow;
 use claude_shallow::read_claude_shallow;
+mod engine;
+use engine::discover_sessions_with_worker_limit;
+pub(crate) mod sqlite_snapshot;
+use sqlite_snapshot::{
+    has_leading_index, has_ordered_index_prefix, open_sqlite_snapshot, table_columns,
+    PassSnapshotGuard,
+};
+mod window_apply;
 mod synchronous;
 pub(crate) use synchronous::RelaxedSynchronous;
 mod observed_stamps;
@@ -2100,27 +2108,18 @@ impl ScanEnv<'_> {
 /// we inspected. The before/after check closes the replacement race between
 /// SQLite opening the file and RelayHistory computing the source stamp.
 fn open_opencode_snapshot(scan: &ScanEnv<'_>, store: &Path) -> Result<OpencodeReadSnapshot> {
-    for _ in 0..3 {
-        let generation_before = sqlite_store_generation(store)?;
-        let conn = open_db_readonly(store)?;
-        scan.note_open();
-        conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED")?;
+    open_sqlite_snapshot(scan, store, "OpenCode", |conn, store_identity| {
         let session_columns = table_columns(&conn, "session")?;
         let message_columns = table_columns(&conn, "message")?;
         let part_columns = table_columns(&conn, "part")?;
         let message_by_session = has_leading_index(&conn, "message", "session_id")?;
         let part_by_session = has_leading_index(&conn, "part", "session_id")?;
         let part_by_message = has_leading_index(&conn, "part", "message_id")?;
-        let schema_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-        let generation_after = sqlite_store_generation(store)?;
-        if generation_before != generation_after {
-            continue;
-        }
-        return Ok(OpencodeReadSnapshot {
+        Ok(OpencodeReadSnapshot {
             path: store.to_path_buf(),
             layout: crate::ingest::opencode::v2::Layout::detect(&conn)?,
             conn,
-            store_identity: format!("{generation_before}:{schema_version}"),
+            store_identity,
             session_columns,
             message_columns,
             part_columns,
@@ -2128,95 +2127,15 @@ fn open_opencode_snapshot(scan: &ScanEnv<'_>, store: &Path) -> Result<OpencodeRe
             part_by_session,
             part_by_message,
             sessions: BTreeMap::new(),
-        });
-    }
-    anyhow::bail!(
-        "OpenCode database {} was repeatedly replaced while discovery opened it",
-        store.display()
-    )
-}
-
-/// Whether `table` already has an index whose leading column is `column`.
-/// SQLite's primary-key autoindexes are included by the pragma.
-fn has_leading_index(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    Ok(conn
-        .prepare(&format!(
-            "SELECT 1 FROM pragma_index_list('{table}') indexes \
-         JOIN pragma_index_info(indexes.name) columns \
-         WHERE columns.seqno = 0 AND columns.name = ? LIMIT 1"
-        ))?
-        .query_row([column], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
-
-/// Whether an existing provider index has exactly the ordered prefix needed
-/// to apply a deterministic SQL LIMIT without sorting an unbounded tie group.
-fn has_ordered_index_prefix(
-    conn: &Connection,
-    table: &str,
-    prefix: &[(&str, bool)],
-) -> Result<bool> {
-    let mut indexes = conn.prepare(&format!("SELECT name FROM pragma_index_list('{table}')"))?;
-    let names = indexes
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for name in names {
-        let mut columns = conn.prepare(
-            "SELECT name, desc FROM pragma_index_xinfo(?) \
-             WHERE key = 1 ORDER BY seqno",
-        )?;
-        let ordered = columns
-            .query_map([name], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if ordered.len() >= prefix.len()
-            && ordered
-                .iter()
-                .zip(prefix)
-                .all(|((actual_name, actual_desc), (name, desc))| {
-                    actual_name == name && actual_desc == desc
-                })
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
-    Ok(conn
-        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<String>>>()?)
-}
-
-/// Holds the pass lock and ends the retained read snapshot when the pass
-/// ends, so a WAL-mode provider database is not pinned open between passes.
-struct OpencodePassGuard<'a> {
-    _pass: MutexGuard<'a, ()>,
-    live: &'a Mutex<Option<OpencodeLive>>,
-}
-
-impl Drop for OpencodePassGuard<'_> {
-    fn drop(&mut self) {
-        *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
+        })
+    })
 }
 
 impl ShallowSessionProvider for OpencodeProvider {
     fn begin_discovery_pass(&self) -> Result<Option<Box<dyn DiscoveryPassGuard + '_>>> {
-        let pass = self.pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A SourceRegistry retains this adapter across calls. Drop the last
-        // call's SQLite transaction before detecting this call's layout, while
-        // the pass lock prevents a concurrent call from replacing the state
-        // between enumeration and reads.
-        *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        Ok(Some(Box::new(OpencodePassGuard {
-            _pass: pass,
-            live: &self.live,
-        })))
+        Ok(Some(Box::new(PassSnapshotGuard::acquire(
+            &self.pass, &self.live,
+        ))))
     }
 
     fn acquire(
@@ -2585,64 +2504,27 @@ impl DevinProvider {
 /// ingest path uses as well.
 fn open_devin_snapshot(scan: &ScanEnv<'_>) -> Result<DevinReadSnapshot> {
     let db = crate::ingest::devin::sessions_db_path(scan.devin_dir);
-    for _ in 0..3 {
-        let generation_before = sqlite_store_generation(&db)?;
-        let conn = open_db_readonly(&db)?;
-        scan.note_open();
-        conn.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED")?;
-        // The stamp function lives on the connection, so it must be
-        // registered on the retained snapshot too — candidates stamp from the
-        // same content-sensitive tuple sync and hydration use.
+    open_sqlite_snapshot(scan, &db, "Devin", |conn, store_identity| {
         crate::ingest::devin::register_stamp_fn(&conn)?;
-        // An existing but partially initialized sessions.db is not a Devin
-        // store: sync returns empty for it, and discovery must too rather
-        // than failing the whole pass. Empty `session_columns` short-circuits
-        // `enumerate` before it can name a table that does not exist.
         let session_columns = if crate::ingest::devin::is_devin_store(&conn) {
             table_columns(&conn, "sessions")?
         } else {
             BTreeSet::new()
         };
-        let schema_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-        let generation_after = sqlite_store_generation(&db)?;
-        if generation_before != generation_after {
-            continue;
-        }
-        return Ok(DevinReadSnapshot {
+        Ok(DevinReadSnapshot {
             conn,
-            store_identity: format!("{generation_before}:{schema_version}"),
+            store_identity,
             session_columns,
             sessions: BTreeMap::new(),
-        });
-    }
-    anyhow::bail!(
-        "Devin database {} was repeatedly replaced while discovery opened it",
-        db.display()
-    )
-}
-
-/// Holds the pass lock and ends the retained read snapshot when the pass
-/// ends. Without the drop a `BEGIN DEFERRED` reader stays open between
-/// passes, which pins a WAL-mode provider database and blocks checkpointing.
-struct DevinPassGuard<'a> {
-    _pass: MutexGuard<'a, ()>,
-    live: &'a Mutex<Option<DevinReadSnapshot>>,
-}
-
-impl Drop for DevinPassGuard<'_> {
-    fn drop(&mut self) {
-        *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
+        })
+    })
 }
 
 impl ShallowSessionProvider for DevinProvider {
     fn begin_discovery_pass(&self) -> Result<Option<Box<dyn DiscoveryPassGuard + '_>>> {
-        let pass = self.pass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        Ok(Some(Box::new(DevinPassGuard {
-            _pass: pass,
-            live: &self.live,
-        })))
+        Ok(Some(Box::new(PassSnapshotGuard::acquire(
+            &self.pass, &self.live,
+        ))))
     }
 
     fn acquire(
@@ -4155,489 +4037,6 @@ use identity_refresh::IdentityRefresh;
 
 // An explicit limit lets regression tests exercise both read paths regardless
 // of the host's CPU quota; the public entry point uses available parallelism.
-fn discover_sessions_with_worker_limit(
-    env: &DiscoveryEnv<'_>,
-    options: &DiscoverOptions,
-    providers: &[&dyn ShallowSessionProvider],
-    mut on_row: impl FnMut(&ShallowSession),
-    worker_limit: usize,
-    identity: IdentityRefresh,
-) -> Result<DiscoverySummary> {
-    // A pass is the unit over which the filesystem is treated as fixed, so it
-    // is also the unit the project-identity cache may span. A host that stays
-    // up across many passes must not keep answering from a checkout's state at
-    // the first one.
-    // The option covers every identity read in this pass: the shallow upsert,
-    // cached-row upgrades, and the shared end-of-pass refresh below. Sync
-    // reaches that refresh with the option off, so its default is unchanged.
-    let _protected_folders = crate::protected_folder::guard(options.skip_protected_folder_identity);
-    crate::project_identity::begin_acquisition_pass();
-    let mut identities = std::collections::HashSet::new();
-    for provider in providers {
-        observation_key(*provider, provider.source(), "validation").validate()?;
-        anyhow::ensure!(
-            identities.insert((
-                provider.source(),
-                provider.location().as_str(),
-                provider.connector_id(),
-                provider.connector_instance()
-            )),
-            "INVALID_ARGUMENT: duplicate source connector instance"
-        );
-    }
-    // Provider instances can belong to a reusable SourceRegistry. Validate
-    // the whole set before taking any non-reentrant pass lock: callers of the
-    // public ref API may accidentally repeat the same provider instance.
-    // Hold each guard across enumeration, parallel reads and writes so a
-    // concurrent call cannot replace live provider state mid-pass.
-    let _pass_guards = providers
-        .iter()
-        .map(|provider| provider.begin_discovery_pass())
-        .collect::<Result<Vec<_>>>()?;
-    let conn = env.conn();
-    let mut summary = DiscoverySummary {
-        contract_version: SESSION_CATALOG_CONTRACT_VERSION,
-        scope: options.scope,
-        exempt_sources: DISCOVERY_EXEMPTIONS.to_vec(),
-        connectors: providers
-            .iter()
-            .map(|provider| ConnectorSummary {
-                source: provider.source().into(),
-                location: provider.location(),
-                connector_id: provider.connector_id().into(),
-                connector_instance: provider.connector_instance().into(),
-                summary: ProviderSummary::default(),
-            })
-            .collect(),
-        ..Default::default()
-    };
-    {
-        let mut locations_run: BTreeSet<&'static str> = BTreeSet::new();
-        for provider in providers {
-            locations_run.insert(match provider.location() {
-                SessionLocation::Local => "local",
-                SessionLocation::Remote => "remote",
-            });
-        }
-        summary.locations_run = locations_run.into_iter().map(str::to_string).collect();
-    }
-
-    // Candidates keep the index of the adapter that produced them: with `all`
-    // scope one source can be served by a local adapter and a remote
-    // connector at once, so the source name alone no longer identifies the
-    // adapter (or the location) a candidate belongs to.
-    let mut candidates: Vec<(usize, Candidate)> = Vec::new();
-    let mut failed_providers = 0usize;
-    for (provider_index, provider) in providers.iter().enumerate() {
-        crate::ingest::check_capture_cancelled()?;
-        let entry = summary
-            .providers
-            .entry(provider.source().to_string())
-            .or_default();
-        match provider.enumerate(env, options.limit) {
-            Ok(found) => {
-                if found
-                    .iter()
-                    .any(|candidate| candidate.source != provider.source())
-                {
-                    anyhow::bail!(
-                        "source connector '{}' returned a mismatched candidate source",
-                        provider.connector_id()
-                    );
-                }
-                entry.candidates += found.len();
-                summary.connectors[provider_index].summary.candidates += found.len();
-                env.note_candidates(found.len() as u64);
-                candidates.extend(found.into_iter().map(|found| (provider_index, found)));
-            }
-            Err(error) => {
-                entry.failed = true;
-                summary.connectors[provider_index].summary.failed = true;
-                failed_providers += 1;
-                summary.diagnostics.push(DiscoveryDiagnostic {
-                    connector_id: Some(provider.connector_id().into()),
-                    connector_instance: Some(provider.connector_instance().into()),
-                    location: Some(provider.location()),
-                    source: provider.source().to_string(),
-                    locator: None,
-                    error: format!("{error:#}"),
-                });
-            }
-        }
-    }
-    if !providers.is_empty() && failed_providers == providers.len() {
-        // Still a failure, but the diagnostics explaining *why* each provider
-        // failed are the useful part. Carrying the summary inside the error
-        // lets a JSONL consumer receive the diagnostic lines and a summary
-        // trailer before the non-zero exit, instead of a bare message.
-        summary.counters = env.counters();
-        return Err(AllProvidersFailed { summary }.into());
-    }
-
-    // Global recency ordering. Candidates with no recency signal sort last;
-    // ties break on (source, locator) so a run is reproducible.
-    candidates.sort_by(|(_, a), (_, b)| {
-        b.recency_hint_ms
-            .cmp(&a.recency_hint_ms)
-            .then_with(|| a.source.cmp(b.source))
-            .then_with(|| a.locator.cmp(&b.locator))
-    });
-    // After the list exists: a limit that stops early must not read every
-    // observation of the source. The decision stays in the guard.
-    let _observed =
-        observed_stamps::Guard::arm(conn, env.path_scope(), options.limit, candidates.len());
-
-    // The limit counts *emitted sessions*, not candidates. Truncating the
-    // candidate list up front let a codex subagent thread or a claude sidecar
-    // -- neither of which is a session -- eat a result slot, so `--limit 3`
-    // could hand back two sessions while older valid ones went unread.
-    //
-    // Candidates are consumed in recency order through windows of potential
-    // emitters. Each window is classified serially against the catalog, its
-    // filesystem reads fan out across worker threads, and its writes land in
-    // one transaction — with rows still emitted strictly in candidate order.
-    // A window never holds more potential emitters than the limit has slots
-    // left, so the set of sources read is exactly what a serial walk reads.
-    let limit = options.limit.unwrap_or(usize::MAX);
-    let mut emitted = 0usize;
-    // One session can be reached through more than one file in a single run
-    // (a transcript plus its subagent sidecars). Emit it once.
-    let mut emitted_sessions: BTreeSet<(String, String)> = BTreeSet::new();
-    let scan = env.scan();
-    let mut position = 0usize;
-
-    while position < candidates.len() {
-        crate::ingest::check_capture_cancelled()?;
-        let window_cap = observed_stamps::read_window(emitted, limit);
-        let mut entries: Vec<WindowEntry<'_>> = Vec::new();
-        let mut potential = 0usize;
-        while position < candidates.len() && potential < window_cap {
-            crate::ingest::check_capture_cancelled()?;
-            let (provider_index, candidate) = &candidates[position];
-            position += 1;
-            if emitted >= limit
-                && !candidate.session_id.as_ref().is_some_and(|id| {
-                    emitted_sessions.contains(&(candidate.source.to_string(), id.clone()))
-                })
-            {
-                continue;
-            }
-            let provider = providers[*provider_index];
-            let expected = stored_stamp(&candidate.stamp);
-            let unchanged = match observed_stamps::observed_candidate_stamp(conn, provider, candidate)?
-            {
-                Some((id, stamp)) if observed_stamps::matches(env.fresh_paths, stamp.as_deref(), &expected) => {
-                    match identity {
-                        // Nothing is streamed, so the row itself is not needed.
-                        IdentityRefresh::Sweep => Some(WindowEntry::Unchanged),
-                        IdentityRefresh::Streamed | IdentityRefresh::ExactPaths => {
-                            match identity.cached_row(conn, candidate.source, &id)? {
-                                Some(mut cached) => {
-                                    cached.source_stamp = stamp;
-                                    // Before the row is queued for emission,
-                                    // not after the pass: `on_row` streams
-                                    // these to the caller as they are decided,
-                                    // so correcting the catalog at the end of
-                                    // the pass would still have handed every
-                                    // consumer the stale key.
-                                    upgrade_cached_project_identity(conn, &mut cached)?;
-                                    Some(WindowEntry::Cached(cached))
-                                }
-                                // Dropped from the catalog since the lookup
-                                // above: not cached after all.
-                                None => None,
-                            }
-                        }
-                    }
-                }
-                _ => None,
-            };
-            if let Some(unchanged) = unchanged {
-                env.note_skipped();
-                summary.skipped_unchanged += 1;
-                if let Some(entry) = summary.providers.get_mut(candidate.source) {
-                    entry.skipped_unchanged += 1;
-                    summary.connectors[*provider_index]
-                        .summary
-                        .skipped_unchanged += 1;
-                }
-                potential += 1;
-                entries.push(unchanged);
-                continue;
-            }
-            // A source already examined and found not to be a session (a codex
-            // subagent thread, a claude sidecar) is remembered by its stamp, so a
-            // rescan costs a PK lookup instead of a fresh read every single run.
-            if observed_stamps::is_known_non_session(
-                conn,
-                provider,
-                candidate.source,
-                &candidate.locator,
-                &expected,
-            )? {
-                env.note_skipped();
-                summary.skipped_unchanged += 1;
-                if let Some(entry) = summary.providers.get_mut(candidate.source) {
-                    entry.skipped_unchanged += 1;
-                    summary.connectors[*provider_index]
-                        .summary
-                        .skipped_unchanged += 1;
-                }
-                continue;
-            }
-            env.note_shallow_read();
-            potential += 1;
-            entries.push(WindowEntry::Read {
-                candidate,
-                provider,
-                expected,
-                result: None,
-            });
-        }
-
-        cached_reads::read_files(&mut entries, &scan, worker_limit)?;
-
-        // Shallow reads are bounded; stop before opening the next write transaction.
-        crate::ingest::check_capture_cancelled()?;
-
-        // Writes for the whole window share one transaction; a fresh archive
-        // costs one commit per window instead of one per row. Cached-only
-        // windows stay read-only, and rows are not exposed to callers until
-        // every write they describe has committed successfully.
-        //
-        // The transaction writes only stamp-guarded `sessions` rows and
-        // `discovery_skips` markers — data a rescan of the provider sources
-        // reproduces — so it commits at WAL's NORMAL durability instead of
-        // paying FULL's fsync. The relaxation covers exactly this
-        // transaction: the guard restores the previous level before the
-        // window's rows are emitted, so an `on_row` callback that writes its
-        // own records through this connection (a tag, a commit link) commits
-        // at the database's configured durability.
-        let has_writes = entries
-            .iter()
-            .any(|entry| matches!(entry, WindowEntry::Read { .. }));
-        let synchronous = match has_writes {
-            true => Some(RelaxedSynchronous::new(conn)?),
-            false => None,
-        };
-        if has_writes {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-        }
-        let mut window_error: Option<anyhow::Error> = None;
-        let mut window_rows: Vec<ShallowSession> = Vec::new();
-        // Key -> index into `window_rows`. Under `all` scope one window can
-        // reach the same session through a local adapter and a remote
-        // connector; the later upsert returns the fuller merged row (both
-        // presences), which must replace the earlier one rather than be
-        // dropped, so the emitted row matches what the catalog committed.
-        let mut window_sessions: BTreeMap<(String, String), usize> = BTreeMap::new();
-        let mut window_discovered = 0usize;
-        let mut window_discovered_by_source: BTreeMap<String, usize> = BTreeMap::new();
-        'apply: for entry in entries {
-            if let Err(error) = crate::ingest::check_capture_cancelled() {
-                window_error = Some(error);
-                break 'apply;
-            }
-            let (candidate, provider, expected, result) = match entry {
-                WindowEntry::Unchanged => continue,
-                WindowEntry::Cached(row) => {
-                    let key = (row.source.clone(), row.session_id.clone());
-                    if !emitted_sessions.contains(&key) {
-                        match window_sessions.get(&key) {
-                            Some(&index) => window_rows[index] = row,
-                            None => {
-                                window_sessions.insert(key, window_rows.len());
-                                window_rows.push(row);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                WindowEntry::Read {
-                    candidate,
-                    provider,
-                    expected,
-                    result,
-                } => (candidate, provider, expected, result),
-            };
-            let read = match result {
-                Some(read) => read,
-                // Catalog-backed providers (and a window with nothing worth
-                // fanning out) read here, serially, with the connection.
-                None => provider.read_shallow(&scan, Some(conn), candidate),
-            };
-            let session = match read {
-                Ok(Some(session)) => session,
-                Ok(None) => {
-                    if let Err(error) = observed_stamps::record_non_session(
-                        conn,
-                        provider,
-                        candidate.source,
-                        &candidate.locator,
-                        &expected,
-                    ) {
-                        window_error = Some(error);
-                        break 'apply;
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    summary.diagnostics.push(DiscoveryDiagnostic {
-                        connector_id: Some(provider.connector_id().into()),
-                        connector_instance: Some(provider.connector_instance().into()),
-                        location: Some(provider.location()),
-                        source: candidate.source.to_string(),
-                        locator: Some(candidate.locator.clone()),
-                        error: format!("{error:#}"),
-                    });
-                    continue;
-                }
-            };
-            if session.source != provider.source()
-                || session.session_id.is_empty()
-                || candidate
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| id != &session.session_id)
-            {
-                summary.diagnostics.push(DiscoveryDiagnostic {
-                    connector_id: Some(provider.connector_id().into()),
-                    connector_instance: Some(provider.connector_instance().into()),
-                    location: Some(provider.location()),
-                    source: candidate.source.to_string(),
-                    locator: Some(candidate.locator.clone()),
-                    error: "source connector returned an empty or mismatched session identity"
-                        .to_string(),
-                });
-                continue;
-            }
-            let mut session = session;
-            session.source_stamp = Some(expected);
-            session.discovery_state = "shallow".to_string();
-            // The upsert's RETURNING clause hands back the merged catalog row,
-            // so what a caller sees is exactly what the catalog now holds
-            // (including a preserved `full` state).
-            let row = match upsert_shallow_session_in_transaction(conn, &session, provider.location(), Some(&env.provider_roots))
-            {
-                Ok(row) => row,
-                Err(error) => {
-                    window_error = Some(error);
-                    break 'apply;
-                }
-            };
-            if let Err(error) = crate::observations::upsert_for_discovery(
-                conn,
-                &crate::observations::SessionObservation {
-                    key: observation_key(provider, &session.source, &session.session_id),
-                    raw_locator: Some(candidate.locator.clone()),
-                    source_stamp: session.source_stamp.clone(),
-                    discovery_state: session.discovery_state.clone(),
-                    access_state: "available".into(),
-                    updated_ms: now_ms(),
-                    // The shared catalog row cannot say which location a
-                    // preview came from — each observation keeps its own, so
-                    // a location retiring later restores the survivor's text
-                    // instead of nulling it.
-                    first_prompt: session.first_prompt.clone(),
-                    last_assistant_text: session.last_assistant_text.clone(),
-                },
-            ) {
-                window_error = Some(error);
-                break 'apply;
-            }
-            // The snapshot still holds the stamp this write replaced. Drop it
-            // before a later window classifies the same session.
-            observed_stamps::note_observation(
-                conn,
-                provider,
-                candidate.source,
-                &session.session_id,
-                &candidate.locator,
-            );
-            let mut row = fetch_catalog_row(conn, &row.source, &row.session_id)?.unwrap_or(row);
-            row.from_cache = false;
-            // A file that used to be skipped as a non-session (or was never one)
-            // must not keep a stale marker once it resolves to a session.
-            if let Err(error) = observed_stamps::clear_non_session(
-                conn,
-                provider,
-                candidate.source,
-                &candidate.locator,
-            )
-            {
-                window_error = Some(error);
-                break 'apply;
-            }
-            if let Some(summary) = summary.connectors.iter_mut().find(|entry| {
-                entry.source == provider.source()
-                    && entry.location == provider.location()
-                    && entry.connector_id == provider.connector_id()
-                    && entry.connector_instance == provider.connector_instance()
-            }) {
-                summary.summary.discovered += 1;
-            }
-            window_discovered += 1;
-            *window_discovered_by_source
-                .entry(candidate.source.to_string())
-                .or_default() += 1;
-            let key = (row.source.clone(), row.session_id.clone());
-            if !emitted_sessions.contains(&key) {
-                match window_sessions.get(&key) {
-                    Some(&index) => window_rows[index] = row,
-                    None => {
-                        window_sessions.insert(key, window_rows.len());
-                        window_rows.push(row);
-                    }
-                }
-            }
-        }
-        if window_error.is_none() {
-            window_error = crate::ingest::check_capture_cancelled().err();
-        }
-        if let Some(error) = window_error {
-            if has_writes {
-                let _ = conn.execute_batch("ROLLBACK");
-                observed_stamps::on_rollback(conn);
-            }
-            return Err(error);
-        }
-        if has_writes {
-            if let Err(error) = crate::reconcile_claude_remote_relationships(conn) {
-                let _ = conn.execute_batch("ROLLBACK");
-                observed_stamps::on_rollback(conn);
-                return Err(error);
-            }
-            if let Err(error) = conn.execute_batch("COMMIT") {
-                let _ = conn.execute_batch("ROLLBACK");
-                observed_stamps::on_rollback(conn);
-                return Err(error.into());
-            }
-        }
-        drop(synchronous);
-
-        summary.discovered += window_discovered;
-        for (source, discovered) in window_discovered_by_source {
-            if let Some(entry) = summary.providers.get_mut(&source) {
-                entry.discovered += discovered;
-            }
-        }
-        for row in window_rows {
-            crate::ingest::check_capture_cancelled()?;
-            emitted_sessions.insert((row.source.clone(), row.session_id.clone()));
-            emitted += 1;
-            let changes_before = conn.total_changes();
-            on_row(&row);
-            observed_stamps::after_emit(conn, changes_before);
-        }
-        // The final callback can stop the pass with no next row to check.
-        crate::ingest::check_capture_cancelled()?;
-    }
-
-    identity.refresh(env.conn);
-    summary.counters = env.counters();
-    Ok(summary)
-}
-
 /// Most potential emitters one read window may hold, whatever the limit.
 const MAX_READ_WINDOW: usize = 256;
 /// Most worker threads one window's filesystem reads fan out across.
@@ -4653,6 +4052,7 @@ enum WindowEntry<'c> {
     /// Needs a shallow read. `result` is filled by the parallel phase for
     /// filesystem providers; a `None` result is read serially at apply time.
     Read {
+        provider_index: usize,
         candidate: &'c Candidate,
         provider: &'c dyn ShallowSessionProvider,
         expected: String,

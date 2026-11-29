@@ -155,6 +155,7 @@ pub(crate) mod path_capture;
 #[cfg(test)]
 pub(crate) mod state_work;
 mod sweep_phases;
+mod sweep_preflight;
 pub(crate) use path_capture::{reconcile_pending, sync_facade_tick};
 // After `sync_note!`, which it uses.
 mod codex_history;
@@ -2038,23 +2039,7 @@ fn sync_basic(
     // symlink, so each volume is checked. Checkpoints write a temp file into
     // the state's directory and rename it over the state, so that directory --
     // not a symlinked state's target -- is the one measured.
-    let state_dir = match state_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    for written in [db_path, state_dir] {
-        if let Some(free) = free_bytes(written) {
-            if free < FREE_SPACE_FLOOR_BYTES {
-                anyhow::bail!(
-                    "only {} free on the volume holding {} (need {}). \
-                     Free space before syncing: a write that fails partway can leave torn state.",
-                    human_bytes(free),
-                    written.display(),
-                    human_bytes(FREE_SPACE_FLOOR_BYTES)
-                );
-            }
-        }
-    }
+    sweep_preflight::preflight_free_space(db_path, &state_path)?;
     let (mut state, state_stamp) = load_sync_state_stamped(&state_path);
     let mut checkpoints = SweepCheckpoints::new(&state_path, &state, state_stamp);
     let mut coverage = SweepCoverage::default();
@@ -2179,21 +2164,7 @@ fn sync_basic(
             },
         );
     }
-    if let Err(error) = crate::store::refresh_planner_statistics(conn) {
-        sync_note!("  [sync] planner statistics not refreshed: {error:#}");
-    }
-    // Fold the WAL back into the database now that the writes are done.
-    // Left unchecked the WAL grows without bound (156MB observed in the wild).
-    let checkpoint = checkpoint_after_sweep(conn, db_path, WAL_TRUNCATE_BYTES);
-    if checkpoint.wal_bytes > WAL_WARN_BYTES {
-        eprintln!(
-            "ai-hist: WAL is {} after checkpointing -- a long-lived reader is \
-             pinning an old snapshot; run `ai-hist doctor`",
-            human_bytes(checkpoint.wal_bytes)
-        );
-    }
-    sync_note!("  [rust-sync] +{total_inserted} rows");
-    sweep_phases::note_total(conn)?;
+    sweep_preflight::finish_sweep_wal_and_stats(conn, db_path, total_inserted)?;
     Ok(true)
 }
 

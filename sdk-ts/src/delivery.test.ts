@@ -1,10 +1,7 @@
 import { nativeCall } from './native.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { access, cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -15,13 +12,12 @@ import {
   beginHistoryExport, closeHistoryExport,
   canonicalDeliveryJson, DEFAULT_DELIVERY_LIMITS, deliveryBatchDigest, deliveryDigest,
   deliveryRecordDigest, exportHistory,
-  HistoryDeliveryError, HistoryPluginRegistry, loadHistoryPlugins, readHistoryExportPage,
+  HistoryPluginRegistry, loadHistoryPlugins, readHistoryExportPage,
   parseDeliveryConflict, recoverDeliveryConflict,
   type HistoryDestination, type HistoryExportBatch, type HistoryExportSelection,
 } from './index.js';
 
 const run = promisify(execFile);
-const sdkRoot = fileURLToPath(new URL('../', import.meta.url));
 const sdkModule = new URL('./index.js', import.meta.url).href;
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const selection: HistoryExportSelection = { all_sources: false, sources: ['claude'], sessions: [], kinds: ['history'], excluded_sessions: [] };

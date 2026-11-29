@@ -7,15 +7,14 @@ import type { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
 import {
-  discoverSessions, ensureLocalStore, formatSessionRow, onStoreMigration, getSession, getSessionEventsPage, getSessionFileEditsPage,
+  defaultDbPath, discoverSessions, ensureLocalStore, formatSessionRow, onStoreMigration, getSession, getSessionEventsPage, getSessionFileEditsPage,
   getSessionMarkersPage, getSessionRelationships, getSessionToolCallsPage, getSessionTree, getSessionUsage,
-  hydrateSession, listSessionCatalogPage, recent, resumeCommand, search, stats, sync, maintainRetention, compactDatabase,
+  hydrateSession, InvalidArgumentError, isSource, listSessionCatalogPage, recent, resumeCommand, search, SOURCES, stats, sync, maintainRetention, compactDatabase,
   type CatalogCursor, type EvidenceCursor, type HistoryEntry, type LocalStoreReadiness,
   type SessionFileEditsPage, type SessionMarkersPage, type SessionRelationship, type SessionScope,
-  type SessionToolCallsPage, type SessionUsage, type SearchRole, type HistoryCursor,
+  type SessionToolCallsPage, type SessionUsage, type SearchRole, type HistoryCursor, type Source,
 } from './index.js';
 import { runHistoryExportCommand, loadHistoryApplicationConfig } from './delivery-cli.js';
-import { defaultDbPath } from './sdk-common.js';
 
 type Parsed = { positional: string[]; flags: Map<string, Array<string | true>> };
 
@@ -152,7 +151,10 @@ function listenForMigrations(): Promise<unknown> {
       }
       for (const settle of [...(migrationWaiters.get(key) ?? [])]) settle();
     });
-  })().catch(() => false);
+  })().catch(() => {
+    migrationListener = null;
+    return false;
+  });
   return migrationListener;
 }
 
@@ -291,11 +293,39 @@ function rejectSurplusPositionals(values: string[], command: string): void {
   if (values.length > 0) usage(`${command} does not accept positional argument '${values[0]}'`);
 }
 
+function asRequiredSource(value: string | undefined): Source {
+  if (value === undefined) {
+    throw new InvalidArgumentError(
+      `invalid source: undefined (expected one of ${SOURCES.join(', ')})`,
+      'INVALID_ARGUMENT',
+    );
+  }
+  if (value !== value.trim()) {
+    throw new InvalidArgumentError('source must not be padded with whitespace', 'INVALID_ARGUMENT');
+  }
+  if (!isSource(value)) {
+    throw new InvalidArgumentError(
+      `invalid source: ${value} (expected one of ${SOURCES.join(', ')})`,
+      'INVALID_ARGUMENT',
+    );
+  }
+  return value;
+}
+
+function asOptionalSource(value: string | undefined): Source | undefined {
+  return value === undefined ? undefined : asRequiredSource(value);
+}
+
+function asOptionalSources(values: readonly string[]): Source[] | undefined {
+  if (values.length === 0) return undefined;
+  return values.map((value) => asRequiredSource(value));
+}
+
 function common(args: Parsed) {
   return {
     dbPath: textFlag(args, 'db'),
     scope: scopeFlag(args),
-    source: textFlag(args, 'source') as never,
+    source: asOptionalSource(textFlag(args, 'source')),
     project: textFlag(args, 'project'),
     tag: textFlag(args, 'tag'),
     limit: numberFlag(args, 'limit'),
@@ -1128,9 +1158,9 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
     return 0;
   }
   if (command === 'sessions' && subcommand === 'list') {
-    const sources = textFlags(args, 'source');
+    const sources = asOptionalSources(textFlags(args, 'source'));
     const page = await listSessionCatalogPage({
-      dbPath: textFlag(args, 'db'), scope: scopeFlag(args), sources: sources.length ? sources as never : undefined,
+      dbPath: textFlag(args, 'db'), scope: scopeFlag(args), sources,
       limit: numberFlag(args, 'limit'), beforeMs: numberFlag(args, 'before-ms'),
       after: catalogCursorFlag(args), projectKey: textFlag(args, 'project'),
     });
@@ -1144,10 +1174,10 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
     return 0;
   }
   if (command === 'sessions' && subcommand === 'discover') {
-    const sources = textFlags(args, 'source');
+    const sources = asOptionalSources(textFlags(args, 'source'));
     outputDiscovery(io, await discoverSessions({
       sourceConnectors: sourceConnectorFlags(args), acquisitionTimeoutMs: numberFlag(args, 'acquisition-timeout-ms'), plugins: acquisitionPlugins,
-      dbPath: textFlag(args, 'db'), scope: scopeFlag(args), sources: sources.length ? sources as never : undefined,
+      dbPath: textFlag(args, 'db'), scope: scopeFlag(args), sources,
       limit: numberFlag(args, 'limit'),
     }), json);
     return 0;
@@ -1155,7 +1185,7 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
   if (command === 'sessions' && subcommand === 'hydrate') {
     outputHydration(io, await hydrateSession({
       sourceConnectors: sourceConnectorFlags(args), acquisitionTimeoutMs: numberFlag(args, 'acquisition-timeout-ms'), plugins: acquisitionPlugins,
-      source: sessionSource as never,
+      source: asRequiredSource(sessionSource),
       sessionId: sessionId!,
       scope: scopeFlag(args),
       dbPath: textFlag(args, 'db'),
@@ -1165,39 +1195,39 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
   }
   if (command === 'sessions' && subcommand === 'relationships') {
     outputRelationships(io, await getSessionRelationships({
-      source: sessionSource as never, sessionId: sessionId!, dbPath: textFlag(args, 'db'),
+      source: asRequiredSource(sessionSource), sessionId: sessionId!, dbPath: textFlag(args, 'db'),
     }), json);
     return 0;
   }
   if (command === 'sessions' && subcommand === 'tree') {
     outputTree(io, await getSessionTree({
-      source: sessionSource as never, sessionId: sessionId!, dbPath: textFlag(args, 'db'),
+      source: asRequiredSource(sessionSource), sessionId: sessionId!, dbPath: textFlag(args, 'db'),
       maxDepth: numberFlag(args, 'max-depth'), maxNodes: numberFlag(args, 'max-nodes'),
     }), json);
     return 0;
   }
   if (command === 'sessions' && (subcommand === 'tools' || subcommand === 'edits')) {
-    const name = `sessions ${subcommand}`;
+    const validatedSource = asRequiredSource(sessionSource);
     const options = {
       dbPath: textFlag(args, 'db'),
       limit: numberFlag(args, 'limit'),
       after: evidenceCursorFlag(args),
     };
     if (subcommand === 'tools') {
-      outputToolCalls(io, await getSessionToolCallsPage(sessionSource as never, sessionId!, options), json);
+      outputToolCalls(io, await getSessionToolCallsPage(validatedSource, sessionId!, options), json);
     } else {
-      outputFileEdits(io, await getSessionFileEditsPage(sessionSource as never, sessionId!, options), json);
+      outputFileEdits(io, await getSessionFileEditsPage(validatedSource, sessionId!, options), json);
     }
     return 0;
   }
   if (command === 'sessions' && subcommand === 'markers') {
-    outputMarkers(io, await getSessionMarkersPage(sessionSource as never, sessionId!, {
+    outputMarkers(io, await getSessionMarkersPage(asRequiredSource(sessionSource), sessionId!, {
       dbPath: textFlag(args, 'db'), limit: numberFlag(args, 'limit'), after: evidenceCursorFlag(args),
     }), json);
     return 0;
   }
   if (command === 'sessions' && subcommand === 'usage') {
-    outputUsage(io, await getSessionUsage(sessionSource as never, sessionId!, { dbPath: textFlag(args, 'db') }), json);
+    outputUsage(io, await getSessionUsage(asRequiredSource(sessionSource), sessionId!, { dbPath: textFlag(args, 'db') }), json);
     return 0;
   }
   if (command === 'search') {
@@ -1214,12 +1244,12 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
     return 0;
   }
   if (command === 'session') {
-    output(io, await getSession(subcommand, { dbPath: textFlag(args, 'db'), source: textFlag(args, 'source') as never, tag: textFlag(args, 'tag') }), json);
+    output(io, await getSession(subcommand, { dbPath: textFlag(args, 'db'), source: asOptionalSource(textFlag(args, 'source')), tag: textFlag(args, 'tag') }), json);
     return 0;
   }
   if (command === 'events') {
     output(io, await getSessionEventsPage(subcommand, {
-      dbPath: textFlag(args, 'db'), source: textFlag(args, 'source') as never,
+      dbPath: textFlag(args, 'db'), source: asOptionalSource(textFlag(args, 'source')),
       limit: numberFlag(args, 'limit'), after: cursorFlag(args),
     }), json);
     return 0;

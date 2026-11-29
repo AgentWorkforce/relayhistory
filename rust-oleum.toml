@@ -23,26 +23,22 @@ rust_roots = ["crates/ai-hist-cli/src", "crates/ai-hist-napi/src", "crates/ai-hi
 [baseline]
 
 [baseline.file_loc]
-"crates/ai-hist-cli/src/lib.rs" = 2636
 "crates/ai-hist-napi/src/lib.rs" = 1974
 "crates/ai-hist/src/change_feed.rs" = 1172
-"crates/ai-hist/src/discover.rs" = 3102
-"crates/ai-hist/src/ingest.rs" = 11187
+"crates/ai-hist/src/discover.rs" = 2625
+"crates/ai-hist/src/ingest.rs" = 11164
 "crates/ai-hist/src/ingest/devin.rs" = 808
 "crates/ai-hist/src/ingest/hydrate.rs" = 3210
-"crates/ai-hist/src/ingest/opencode.rs" = 1403
+"crates/ai-hist/src/ingest/opencode.rs" = 1393
 "crates/ai-hist/src/session_store.rs" = 1609
 "crates/ai-hist/src/store.rs" = 2950
 
 [baseline.cyclomatic]
-"crates/ai-hist-cli/src/lib.rs::run" = 81
-"crates/ai-hist/src/discover.rs::discover_sessions_with_worker_limit" = 70
 "crates/ai-hist/src/ingest.rs::ingest_claude_record" = 72
 "crates/ai-hist/src/ingest.rs::ingest_codex_rollout_incremental" = 116
 "crates/ai-hist/src/ingest.rs::ingest_cursor_transcript" = 49
 "crates/ai-hist/src/ingest.rs::ingest_grok_session" = 55
 "crates/ai-hist/src/ingest.rs::ingest_muse_session" = 58
-"crates/ai-hist/src/ingest.rs::sync_basic" = 25
 "crates/ai-hist/src/ingest.rs::sync_claude_session_metadata_with_repairs_and_coverage" = 86
 "crates/ai-hist/src/ingest.rs::sync_codex_rollouts_with_repairs_and_coverage" = 86
 "crates/ai-hist/src/ingest/opencode.rs::load_all_from_sqlite" = 43
@@ -51,14 +47,11 @@ rust_roots = ["crates/ai-hist-cli/src", "crates/ai-hist-napi/src", "crates/ai-hi
 "crates/ai-hist/src/store.rs::init_db_locked" = 68
 
 [baseline.cognitive]
-"crates/ai-hist-cli/src/lib.rs::run" = 78
-"crates/ai-hist/src/discover.rs::discover_sessions_with_worker_limit" = 128
 "crates/ai-hist/src/ingest.rs::ingest_claude_record" = 77
 "crates/ai-hist/src/ingest.rs::ingest_codex_rollout_incremental" = 173
 "crates/ai-hist/src/ingest.rs::ingest_cursor_transcript" = 99
 "crates/ai-hist/src/ingest.rs::ingest_grok_session" = 71
 "crates/ai-hist/src/ingest.rs::ingest_muse_session" = 56
-"crates/ai-hist/src/ingest.rs::sync_basic" = 24
 "crates/ai-hist/src/ingest.rs::sync_claude_session_metadata_with_repairs_and_coverage" = 60
 "crates/ai-hist/src/ingest.rs::sync_codex_rollouts_with_repairs_and_coverage" = 117
 "crates/ai-hist/src/ingest/opencode.rs::load_all_from_sqlite" = 32

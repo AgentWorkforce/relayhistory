@@ -67,10 +67,6 @@ function pluginScope(
 import { nativeCall, sessionStoreCall, SESSION_STORE_OPS } from './native.js';
 import {
   SESSION_CATALOG_CONTRACT_VERSION,
-  SESSION_HYDRATION_CONTRACT_VERSION,
-  SESSION_RELATIONSHIP_CONTRACT_VERSION,
-  SESSION_EVIDENCE_CONTRACT_VERSION,
-  SOURCES,
   FULL_SESSION_KINDS,
   defaultDbPath,
   Source,
@@ -78,8 +74,6 @@ import {
   CATALOG_SOURCES,
   isCatalogSource,
   SessionScope,
-  SessionLocation,
-  NativeContractMismatchError,
   InvalidArgumentError,
   RelayHistoryError,
   ConnectorNotConfiguredError,
@@ -107,7 +101,6 @@ import type {
   ListOptions,
   SearchOptions,
   SessionOptions,
-  CatalogCursor,
   CatalogSession,
   ListCatalogOptions,
   SessionCatalogPage,
@@ -115,45 +108,22 @@ import type {
   ProviderDiscoverySummary,
   DiscoveryCounters,
   SourceExemption,
-  SourceConnectorOptions,
   DiscoverSessionsOptions,
   DiscoverResult,
-  SessionRef,
   HydrateSessionOptions,
   HydrationDiagnostic,
   HydrateSessionResult,
-  SessionEvent,
-  EventCursor,
   EventsPageOptions,
   SessionEventsPage,
-  RelationshipType,
-  IdentityStatus,
-  StableChildIdentity,
-  SessionRelationship,
-  RelationshipCapabilities,
-  RelationshipDiagnostic,
   GetSessionRelationshipsOptions,
   SessionRelationships,
-  SessionTreeNode,
   GetSessionTreeOptions,
   SessionTree,
-  RelationshipCursor,
   SessionChildrenPage,
   GetSessionChildrenPageOptions,
-  SessionDescendantsOptions,
-  DescendantEventsOptions,
-  JsonValue,
-  SessionToolCall,
-  SessionFileEdit,
-  EvidenceCursor,
-  EvidenceCursorInput,
   EvidencePageOptions,
   SessionToolCallsPage,
   SessionFileEditsPage,
-  NormalizedUsage,
-  UsageAccounting,
-  SessionRequest,
-  RequestCursor,
   RequestPageOptions,
   SessionRequestsPage,
   SessionUsage,
@@ -175,11 +145,6 @@ import type {
 
 import {
   UnknownRecord,
-  RELATIONSHIP_TYPES,
-  DEFAULT_TREE_MAX_DEPTH,
-  MAX_TREE_MAX_DEPTH,
-  DEFAULT_TREE_MAX_NODES,
-  MAX_TREE_MAX_NODES,
   nullableString,
   historyEntry,
   historyCursor,
@@ -190,12 +155,9 @@ import {
   validateNativeLocation,
   validateNativeScope,
   assertCatalogContract,
-  tokenUsage,
   sessionEvent,
   assertRelationshipContract,
-  parseStoredJson,
   nullableNumber,
-  nullableBoolean,
   sessionToolCall,
   sessionFileEdit,
   sessionUserTurn,
@@ -212,11 +174,6 @@ import {
   sourceCapabilities,
   changesPage,
   committedCursor,
-  catalogSource,
-  relationshipType,
-  identityStatus,
-  stableChildIdentity,
-  relationship,
   relationships,
   relationshipCapabilities,
   relationshipDiagnostics,
@@ -533,9 +490,26 @@ export async function discoverSessions(
             error: String(item.error),
           }))
         : [],
-      counters: result.counters as unknown as DiscoveryCounters,
+      counters: parseDiscoveryCounters(result.counters),
     };
   });
+}
+
+function parseDiscoveryCounters(value: unknown): DiscoveryCounters {
+  const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const count = (field: string): number => {
+    const num = Number(raw[field] ?? 0);
+    return Number.isFinite(num) ? num : 0;
+  };
+  return {
+    candidatesEnumerated: count('candidatesEnumerated'),
+    shallowReads: count('shallowReads'),
+    skippedUnchanged: count('skippedUnchanged'),
+    filesOpened: count('filesOpened'),
+    bytesRead: count('bytesRead'),
+    providerQueries: count('providerQueries'),
+    recordsInspected: count('recordsInspected'),
+  };
 }
 
 export async function hydrateSession(

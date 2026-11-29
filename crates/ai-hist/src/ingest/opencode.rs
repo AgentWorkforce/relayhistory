@@ -370,17 +370,7 @@ pub(crate) enum OpencodeSyncPlan {
 /// Discovery already treats these provider indexes as optional; ingestion has
 /// to as well, for the same reason: RelayHistory never issues provider DDL,
 /// so an index that is not there cannot be created.
-pub(crate) fn has_leading_index(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    Ok(conn
-        .prepare(&format!(
-            "SELECT 1 FROM pragma_index_list('{table}') indexes \
-             JOIN pragma_index_info(indexes.name) columns \
-             WHERE columns.seqno = 0 AND columns.name = ? LIMIT 1"
-        ))?
-        .query_row([column], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
+pub(crate) use crate::discover::sqlite_snapshot::has_leading_index;
 
 /// Which plan this store supports. Session-keyed reads need `part` seekable
 /// by session, or messages seekable by session *and* parts by message.
