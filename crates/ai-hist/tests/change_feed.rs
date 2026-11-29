@@ -389,11 +389,7 @@ const LOCAL_COLUMNS: &[(&str, &str)] = &[("session_events", "raw_facts_version")
 /// and the [`LOCAL_COLUMNS`].
 fn stored_rows(conn: &Connection, table: &str) -> Vec<Row> {
     let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_string).collect();
     let rows = statement
         .query_map([], |row| {
             let mut stored = Row::new();

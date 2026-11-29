@@ -577,11 +577,7 @@ const HISTORY_SQL: &str = "SELECT source, session_id, project, prompt, timestamp
 /// ids are never selected, so a snapshot says nothing about insertion order.
 fn dump(conn: &Connection, sql: &str) -> Vec<Value> {
     let mut stmt = conn.prepare(sql).expect("prepare snapshot query");
-    let columns = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let columns = stmt.column_names().map(str::to_string).collect::<Vec<_>>();
     let rows = stmt
         .query_map([], |row| {
             let mut object = Map::new();

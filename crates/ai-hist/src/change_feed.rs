@@ -4458,11 +4458,7 @@ INSERT INTO observation_evidence (source, session_id, location, connector_id,
                     "SELECT * FROM {table} WHERE {REVISION_COLUMN} = ?1"
                 ))
                 .unwrap();
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            let names: Vec<String> = statement.column_names().map(str::to_string).collect();
             statement
                 .query_row([revision as i64], |row| {
                     Ok(names

@@ -133,6 +133,7 @@ fn capture_projection_preserves_scalar_corruption_cache_misses() {
                         error,
                         rusqlite::Error::InvalidColumnType(..)
                             | rusqlite::Error::FromSqlConversionFailure(..)
+                            | rusqlite::Error::Utf8Error(..)
                     ),
                     "expected a decoder error for {column}={corrupt}, got {error}"
                 );
