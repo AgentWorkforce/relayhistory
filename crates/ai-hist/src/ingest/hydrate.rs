@@ -12989,7 +12989,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("history.db");
-        let conn = open_db(&db).unwrap();
+        let mut conn = open_db(&db).unwrap();
         catalog_row(
             &conn,
             "claude",
@@ -13025,9 +13025,10 @@ mod tests {
                 tick.fetch_add(1, Ordering::SeqCst);
                 false
             }),
-        );
+        )
+        .unwrap();
         let unobserved = observe_local_target(&conn, &options, &roots, &mut target, &key).unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(unobserved.is_none());
         let total = ticks.load(Ordering::SeqCst);
         assert!(total > 0, "the lookup must cost some ticks");
@@ -13053,9 +13054,10 @@ mod tests {
                     }
                     false
                 }),
-            );
+            )
+            .unwrap();
             let observed = observe_local_target(&conn, &options, &roots, &mut target, &key);
-            conn.progress_handler(0, None::<fn() -> bool>);
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
             let observed = observed.unwrap_or_else(|error| panic!("tick {at}/{total}: {error:#}"));
             assert!(
                 observed.is_none_or(|observed| observed.key == key),

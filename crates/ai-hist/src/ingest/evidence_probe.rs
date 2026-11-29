@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn evidence_memo_a_scoped_tick_asks_per_file() {
-        let (_dir, db, roots, conn) = scoped_home();
+        let (_dir, db, roots, mut conn) = scoped_home();
         let projects = roots.claude.join("projects/p");
         fs::create_dir_all(&projects).unwrap();
         for index in 0..8 {
@@ -1247,13 +1247,13 @@ mod tests {
             );
         }
         let full = super::super::SweepScope::only(["claude"]);
-        super::super::sync_basic(&conn, &db, &roots, true, &full).unwrap();
+        super::super::sync_basic(&mut conn, &db, &roots, true, &full).unwrap();
         reset_counts();
         let one = projects.join("0.jsonl");
         let scoped = super::super::SweepScope::only(["claude"]).with_paths(
             super::super::path_scope::PathScope::from_paths([one.clone()]),
         );
-        super::super::sync_basic(&conn, &db, &roots, true, &scoped).unwrap();
+        super::super::sync_basic(&mut conn, &db, &roots, true, &scoped).unwrap();
         assert_eq!(load_count(), 0, "a one-file tick read every evidence key");
         assert!(fallback_count() > 0, "the changed file was not probed");
 
@@ -1273,12 +1273,12 @@ mod tests {
             fs::write(day.join(name), format!("{meta}\n{event}\n")).unwrap();
         }
         let codex = super::super::SweepScope::only(["codex"]);
-        super::super::sync_basic(&conn, &db, &roots, true, &codex).unwrap();
+        super::super::sync_basic(&mut conn, &db, &roots, true, &codex).unwrap();
         reset_counts();
         let rollout = day.join("rollout-a.jsonl");
         let codex_scoped = super::super::SweepScope::only(["codex"])
             .with_paths(super::super::path_scope::PathScope::from_paths([rollout]));
-        super::super::sync_basic(&conn, &db, &roots, true, &codex_scoped).unwrap();
+        super::super::sync_basic(&mut conn, &db, &roots, true, &codex_scoped).unwrap();
         assert_eq!(
             load_count(),
             0,
@@ -1287,7 +1287,7 @@ mod tests {
         assert!(fallback_count() > 0, "the changed rollout was not probed");
 
         reset_counts();
-        super::super::sync_basic(&conn, &db, &roots, true, &full).unwrap();
+        super::super::sync_basic(&mut conn, &db, &roots, true, &full).unwrap();
         assert!(
             load_count() > 0,
             "a full walk did not read the evidence keys once"

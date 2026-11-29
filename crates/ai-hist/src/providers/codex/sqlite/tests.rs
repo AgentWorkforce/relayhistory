@@ -141,12 +141,12 @@ fn full_sync_persists_multiple_cursor_pages_and_restarts_for_a_new_arrival() {
         ],
     );
     let db = dir.path().join("history.db");
-    let conn = crate::open_db(&db).unwrap();
+    let mut conn = crate::open_db(&db).unwrap();
     let mut roots =
         crate::ProviderRoots::from_home(dir.path().to_path_buf(), dir.path().join("opencode.db"));
     roots.codex = codex;
     let scope = crate::ingest::SweepScope::everything();
-    let count = || {
+    let count = |conn: &Connection| {
         conn.query_row(
             "SELECT COUNT(*) FROM sessions WHERE source='codex'",
             [],
@@ -160,24 +160,24 @@ fn full_sync_persists_multiple_cursor_pages_and_restarts_for_a_new_arrival() {
         min_updated_ms: None,
         max_age_days: None,
     };
-    let sync = || {
+    let sync = |conn: &mut Connection| {
         with_test_policy(policy, || {
-            crate::ingest::sync_basic(&conn, &db, &roots, false, &scope)
+            crate::ingest::sync_basic(conn, &db, &roots, false, &scope)
         })
         .unwrap()
     };
-    assert!(sync());
-    assert_eq!(count(), 2);
+    assert!(sync(&mut conn));
+    assert_eq!(count(&conn), 2);
     insert_thread(&roots.codex, "thread-new", 3_000_000);
     let mut settled = false;
     for _ in 0..12 {
-        if !sync() {
+        if !sync(&mut conn) {
             settled = true;
             break;
         }
     }
     assert!(settled, "a stable traversal eventually arms the fast path");
-    assert_eq!(count(), 8);
+    assert_eq!(count(&conn), 8);
     let persisted_bytes = std::fs::read(dir.path().join(".sync-state.json")).unwrap();
     let persisted: Value = serde_json::from_slice(&persisted_bytes).unwrap();
     assert!(persisted["codex_sqlite_sweep_cursor_v1"].is_null());
@@ -714,14 +714,14 @@ fn restored_rollouts_remove_recovery_stamps_from_persisted_sync_state() {
     install_fixture(&codex, "rollout-primary");
     let rollout = codex.join("sessions/2026/04/20/rollout-rollout-primary.jsonl");
     let db = dir.path().join("ai-history.db");
-    let conn = crate::open_db(&db).unwrap();
+    let mut conn = crate::open_db(&db).unwrap();
     let mut roots =
         crate::ProviderRoots::from_home(dir.path().to_path_buf(), dir.path().join("opencode.db"));
     roots.codex = codex;
     let scope = crate::ingest::SweepScope::everything();
-    let sweep = || {
+    let mut sweep = || {
         with_test_policy(SweepPolicy::unbounded(), || {
-            crate::ingest::sync_basic(&conn, &db, &roots, true, &scope)
+            crate::ingest::sync_basic(&mut conn, &db, &roots, true, &scope)
         })
         .unwrap()
     };

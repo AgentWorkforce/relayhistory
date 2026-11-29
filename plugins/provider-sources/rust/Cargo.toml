@@ -20,7 +20,7 @@ include = ["src/**/*", "tests/fixtures/**/*", "README.md"]
 ai-hist = { version = "=0.63.1", path = "../../../crates/ai-hist", features = ["unstable-internal"] }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

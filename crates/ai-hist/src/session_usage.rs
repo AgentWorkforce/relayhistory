@@ -1740,7 +1740,7 @@ mod tests {
 
     /// SQLite virtual-machine steps `read` costs: a count of work that does
     /// not depend on how fast the machine running the test is.
-    fn vm_steps<T>(conn: &Connection, read: impl FnOnce() -> T) -> (u64, T) {
+    fn vm_steps<T>(conn: &mut Connection, read: impl FnOnce(&Connection) -> T) -> (u64, T) {
         let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let tick = std::sync::Arc::clone(&steps);
         conn.progress_handler(
@@ -1749,9 +1749,10 @@ mod tests {
                 tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 false
             }),
-        );
-        let value = read();
-        conn.progress_handler(0, None::<fn() -> bool>);
+        )
+        .unwrap();
+        let value = read(conn);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         (steps.load(std::sync::atomic::Ordering::Relaxed), value)
     }
 
@@ -1796,10 +1797,10 @@ mod tests {
     fn reading_every_request_scales_with_the_session_not_pages_times_events() {
         let mut costs = Vec::new();
         for exchanges in [500, 10_000] {
-            let conn = db();
+            let mut conn = db();
             seed_requests(&conn, exchanges);
-            let (steps, (requests, summary)) = vm_steps(&conn, || {
-                session_requests_all(&conn, "claude", "big", None).unwrap()
+            let (steps, (requests, summary)) = vm_steps(&mut conn, |conn| {
+                session_requests_all(conn, "claude", "big", None).unwrap()
             });
             assert_eq!(requests.len(), exchanges);
             assert_eq!(requests[exchanges / 2].tool_use_ids.len(), 3);

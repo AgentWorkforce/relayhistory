@@ -1,7 +1,7 @@
 mod history_identity;
 use anyhow::{Context, Result};
 #[cfg(feature = "opencode-backup")]
-use rusqlite::DatabaseName;
+use rusqlite::MAIN_DB;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
@@ -1002,14 +1002,14 @@ fn retired_indexes_present(conn: &Connection) -> Result<bool> {
 /// Fails if the database does not exist yet; callers wanting create-on-demand
 /// should fall back to [`open_db`].
 pub fn open_db_readonly(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )
     .with_context(|| format!("opening {} read-only", path.display()))?;
-    configure_busy_retry(&conn)?;
+    configure_busy_retry(&mut conn)?;
     Ok(conn)
 }
 
@@ -4945,7 +4945,7 @@ pub(crate) fn opencode_backup_copy(opencode_db: &Path) -> Result<Connection> {
     .with_context(|| format!("opening {}", opencode_db.display()))?;
     src_live.busy_timeout(std::time::Duration::from_secs(5))?;
     src_live
-        .backup(DatabaseName::Main, tmp.path(), None)
+        .backup(MAIN_DB, tmp.path(), None::<fn(rusqlite::backup::Progress)>)
         .map_err(|source| SourceDatabaseError::new(opencode_db, source))?;
     let src = Connection::open(tmp.path())?;
     src.execute_batch("CREATE INDEX IF NOT EXISTS ai_hist_sync_part_session ON part(session_id);")?;
@@ -5527,7 +5527,7 @@ mod tests {
         let path = dir.path().join("turns.db");
         seed_two_user_turns(&path);
 
-        let conn = open_db(&path).unwrap();
+        let mut conn = open_db(&path).unwrap();
         // Commit a delete from a second connection in the middle of the page
         // read -- exactly between the header pass and the per-turn block
         // reads. WAL lets that writer through without blocking the reader, so
@@ -5540,24 +5540,26 @@ mod tests {
         // header pass costs in progress ticks, by running it standalone
         // against the same data.
         let header_ticks = {
-            let probe = open_db(&path).unwrap();
+            let mut probe = open_db(&path).unwrap();
             let counter = std::rc::Rc::new(std::cell::Cell::new(0u32));
             let seen = std::rc::Rc::clone(&counter);
             // `progress_handler` wants a 'static closure; count through a
             // channel instead of borrowing the local.
             let (tx, rx) = std::sync::mpsc::channel();
-            probe.progress_handler(
-                1,
-                Some(move || {
-                    let _ = tx.send(());
-                    false
-                }),
-            );
+            probe
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        let _ = tx.send(());
+                        false
+                    }),
+                )
+                .unwrap();
             let (headers, has_more) =
                 user_turn_page::page_headers(&probe, "claude", "s1", 100, None).unwrap();
             assert_eq!(headers.len(), 2);
             assert!(!has_more);
-            probe.progress_handler(0, None::<fn() -> bool>);
+            probe.progress_handler(0, None::<fn() -> bool>).unwrap();
             while rx.try_recv().is_ok() {
                 seen.set(seen.get() + 1);
             }
@@ -5582,10 +5584,11 @@ mod tests {
                 }
                 false
             }),
-        );
+        )
+        .unwrap();
 
         let page = session_user_turns_page(&conn, "claude", "s1", 100, None).unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
 
         // Which snapshot the page lands on depends on whether the delete beat
         // the first read, and either is correct: both turns, or only the one
@@ -6163,6 +6166,39 @@ mod tests {
         assert_eq!(entry.project, None);
         assert_eq!(entry.prompt_hash, None);
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[cfg(feature = "opencode-backup")]
+    #[test]
+    fn opencode_backup_copies_committed_wal_rows_and_indexes_only_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let source = Connection::open(&path).unwrap();
+        source
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE part(session_id TEXT);
+                 INSERT INTO part VALUES ('session-in-wal');",
+            )
+            .unwrap();
+
+        let copy = opencode_backup_copy(&path).unwrap();
+        let session: String = copy
+            .query_row("SELECT session_id FROM part", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(session, "session-in-wal");
+        let has_index = |conn: &Connection| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type = 'index' AND name = 'ai_hist_sync_part_session')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(has_index(&copy));
+        assert!(!has_index(&source));
     }
 
     #[test]
@@ -7576,18 +7612,20 @@ mod tests {
 
         // What one page costs, measured against the same data.
         let page_ticks = {
-            let probe = open_db(&db_path).unwrap();
+            let mut probe = open_db(&db_path).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            probe.progress_handler(
-                1,
-                Some(move || {
-                    let _ = tx.send(());
-                    false
-                }),
-            );
+            probe
+                .progress_handler(
+                    1,
+                    Some(move || {
+                        let _ = tx.send(());
+                        false
+                    }),
+                )
+                .unwrap();
             let page = session_markers_page(&probe, "codex", "busy", 1_000, None).unwrap();
             assert_eq!(page.markers.len(), 1_000, "the fixture must span two pages");
-            probe.progress_handler(0, None::<fn() -> bool>);
+            probe.progress_handler(0, None::<fn() -> bool>).unwrap();
             let mut ticks = 0u32;
             while rx.try_recv().is_ok() {
                 ticks += 1;
@@ -7602,7 +7640,7 @@ mod tests {
         // one falls between the two pages.
         let writer_path = db_path.clone();
         let tick = std::sync::atomic::AtomicU32::new(0);
-        let conn = open_db(&db_path).unwrap();
+        let mut conn = open_db(&db_path).unwrap();
         conn.progress_handler(
             1,
             Some(move || {
@@ -7620,9 +7658,10 @@ mod tests {
                 }
                 false
             }),
-        );
+        )
+        .unwrap();
         let markers = session_markers(&conn, "codex", "busy").unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
 
         let uids: std::collections::HashSet<&str> =
             markers.iter().map(|m| m.marker_uid.as_str()).collect();
@@ -8864,7 +8903,7 @@ mod scoped_project_identity_tests {
     #[test]
     fn targeted_identity_scales_with_selected_records_and_keeps_descendants() {
         for count in [100, 10_000, 50_000] {
-            let conn = Connection::open_in_memory().unwrap();
+            let mut conn = Connection::open_in_memory().unwrap();
             init_db(&conn).unwrap();
             conn.execute_batch("INSERT INTO sessions(source,session_id,project_key,project_key_method) VALUES ('codex','root','github.com/acme/root','remote'),('codex','grandchild',NULL,NULL),('codex','own','github.com/acme/own','remote');
                 INSERT INTO session_relationships(source,parent_session_id,relationship_uid,child_session_id,relationship,identity_status,evidence_kind,created_ms,updated_ms) VALUES ('codex','root','one','child','delegation','observed','fixture',1,1),('codex','child','two','grandchild','delegation','observed','fixture',1,1),('codex','root','three','own','delegation','observed','fixture',1,1);
@@ -8878,7 +8917,8 @@ mod scoped_project_identity_tests {
                     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     false
                 }),
-            );
+            )
+            .unwrap();
             let started = std::time::Instant::now();
             assert_eq!(
                 refresh_session_project_identity(&conn, "codex", "root").unwrap(),
@@ -8889,7 +8929,7 @@ mod scoped_project_identity_tests {
                 "targeted-project unrelated={count} vm={count_steps} elapsed_ms={:.3}",
                 started.elapsed().as_secs_f64() * 1000.
             );
-            conn.progress_handler(0, None::<fn() -> bool>);
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
             assert!(count_steps < 10_000);
             assert_eq!(
                 conn.query_row(
@@ -9217,7 +9257,7 @@ mod user_turn_pass_tests {
 
     /// SQLite virtual-machine steps `read` costs: a count of work done that
     /// does not depend on how fast the machine running the test is.
-    fn vm_steps<T>(conn: &Connection, read: impl FnOnce() -> T) -> (u64, T) {
+    fn vm_steps<T>(conn: &mut Connection, read: impl FnOnce(&Connection) -> T) -> (u64, T) {
         // `progress_handler` wants a `Send + 'static` closure, so it counts
         // into an atomic it shares with this frame.
         let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -9228,9 +9268,10 @@ mod user_turn_pass_tests {
                 tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 false
             }),
-        );
-        let value = read();
-        conn.progress_handler(0, None::<fn() -> bool>);
+        )
+        .unwrap();
+        let value = read(conn);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
         (steps.load(std::sync::atomic::Ordering::Relaxed), value)
     }
 
@@ -9246,12 +9287,12 @@ mod user_turn_pass_tests {
     }
 
     fn header_page_steps(exchanges: usize, skipped: usize, named: bool) -> u64 {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         init_db(&conn).unwrap();
         seed_exchanges(&conn, exchanges, named);
         let cursor = cursor_after_exchanges(skipped);
-        let (steps, (headers, has_more)) = vm_steps(&conn, || {
-            user_turn_page::page_headers(&conn, "claude", "big", 1, Some(&cursor)).unwrap()
+        let (steps, (headers, has_more)) = vm_steps(&mut conn, |conn| {
+            user_turn_page::page_headers(conn, "claude", "big", 1, Some(&cursor)).unwrap()
         });
         assert_eq!(headers.len(), 1, "named={named} exchanges={exchanges}");
         assert!(has_more, "named={named} exchanges={exchanges}");
@@ -9294,12 +9335,12 @@ mod user_turn_pass_tests {
     #[test]
     fn a_later_named_page_does_not_read_the_rest_of_the_session() {
         let page_steps = |exchanges: usize, skipped: usize| {
-            let conn = Connection::open_in_memory().unwrap();
+            let mut conn = Connection::open_in_memory().unwrap();
             init_db(&conn).unwrap();
             seed_exchanges(&conn, exchanges, true);
             let cursor = cursor_after_exchanges(skipped);
-            let (steps, page) = vm_steps(&conn, || {
-                session_user_turns_page(&conn, "claude", "big", 1, Some(&cursor)).unwrap()
+            let (steps, page) = vm_steps(&mut conn, |conn| {
+                session_user_turns_page(conn, "claude", "big", 1, Some(&cursor)).unwrap()
             });
             assert_eq!(page.user_turns.len(), 1);
             assert!(page.next_cursor.is_some());
@@ -9325,7 +9366,7 @@ mod user_turn_pass_tests {
     #[test]
     fn a_shared_message_id_is_not_read_from_other_sessions() {
         let steps_for = |others: i64| {
-            let conn = Connection::open_in_memory().unwrap();
+            let mut conn = Connection::open_in_memory().unwrap();
             init_db(&conn).unwrap();
             let tx = conn.unchecked_transaction().unwrap();
             let mut insert = tx
@@ -9343,8 +9384,8 @@ mod user_turn_pass_tests {
             }
             drop(insert);
             tx.commit().unwrap();
-            let (steps, page) = vm_steps(&conn, || {
-                session_user_turns_page(&conn, "codex", "A", 1, None).unwrap()
+            let (steps, page) = vm_steps(&mut conn, |conn| {
+                session_user_turns_page(conn, "codex", "A", 1, None).unwrap()
             });
             assert_eq!(page.user_turns.len(), 1);
             assert_eq!(page.user_turns[0].ts_ms, 5_000);
@@ -9395,11 +9436,11 @@ mod user_turn_pass_tests {
         for named in [true, false] {
             let mut costs = Vec::new();
             for exchanges in [100, 2_000] {
-                let conn = Connection::open_in_memory().unwrap();
+                let mut conn = Connection::open_in_memory().unwrap();
                 init_db(&conn).unwrap();
                 seed_exchanges(&conn, exchanges, named);
-                let (steps, turns) = vm_steps(&conn, || {
-                    session_user_turns_all(&conn, "claude", "big").unwrap()
+                let (steps, turns) = vm_steps(&mut conn, |conn| {
+                    session_user_turns_all(conn, "claude", "big").unwrap()
                 });
                 let per_exchange = if named { 3 } else { 4 };
                 assert_eq!(turns.len(), exchanges * per_exchange);

@@ -567,8 +567,15 @@ mod tests {
     /// moved in them.
     #[test]
     fn a_scoped_sweep_reads_only_its_sources_and_leaves_the_full_stamp() {
-        let f = fixture();
-        assert!(sync_basic(&f.conn, &f.db, &f.roots, false, &SweepScope::everything()).unwrap());
+        let mut f = fixture();
+        assert!(sync_basic(
+            &mut f.conn,
+            &f.db,
+            &f.roots,
+            false,
+            &SweepScope::everything()
+        )
+        .unwrap());
         let stamped = stored_state(&f.db);
         assert!(stamped.contains_key(SOURCE_FINGERPRINT_KEY));
         append(
@@ -581,7 +588,7 @@ mod tests {
         );
 
         let claude_only = SweepScope::only(["claude"]);
-        assert!(sync_basic(&f.conn, &f.db, &f.roots, true, &claude_only).unwrap());
+        assert!(sync_basic(&mut f.conn, &f.db, &f.roots, true, &claude_only).unwrap());
         assert_eq!(history_rows(&f.conn, "claude"), 2);
         assert_eq!(history_rows(&f.conn, "codex"), 1, "codex was not read");
         let after = stored_state(&f.db);
@@ -597,16 +604,30 @@ mod tests {
 
         // The full sweep's stamp still describes the sources before both
         // appends, so an unforced full sweep cannot skip the codex one.
-        assert!(sync_basic(&f.conn, &f.db, &f.roots, false, &SweepScope::everything()).unwrap());
+        assert!(sync_basic(
+            &mut f.conn,
+            &f.db,
+            &f.roots,
+            false,
+            &SweepScope::everything()
+        )
+        .unwrap());
         assert_eq!(history_rows(&f.conn, "codex"), 2);
-        assert!(!sync_basic(&f.conn, &f.db, &f.roots, false, &SweepScope::everything()).unwrap());
+        assert!(!sync_basic(
+            &mut f.conn,
+            &f.db,
+            &f.roots,
+            false,
+            &SweepScope::everything()
+        )
+        .unwrap());
     }
 
     #[test]
     fn a_scope_with_no_local_source_reads_nothing() {
-        let f = fixture();
+        let mut f = fixture();
         for scope in [SweepScope::only([]), SweepScope::only(["trajectory"])] {
-            assert!(!sync_basic(&f.conn, &f.db, &f.roots, true, &scope).unwrap());
+            assert!(!sync_basic(&mut f.conn, &f.db, &f.roots, true, &scope).unwrap());
         }
         assert_eq!(history_rows(&f.conn, "claude"), 0);
         assert!(!f.db.parent().unwrap().join(".sync-state.json").exists());
@@ -641,7 +662,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_claude_tick_survives_a_claude_discovery_failure() {
-        let f = fixture();
+        let mut f = fixture();
         // A projects directory this process may not list: the transcript
         // walk and Claude discovery both fail to enumerate it, while the
         // prompt log beside it still reads.
@@ -680,7 +701,7 @@ mod tests {
             discovered.diagnostics
         );
 
-        assert!(sync_basic(&f.conn, &f.db, &f.roots, true, &claude_only).unwrap());
+        assert!(sync_basic(&mut f.conn, &f.db, &f.roots, true, &claude_only).unwrap());
         assert_eq!(history_rows(&f.conn, "claude"), 2);
     }
 }

@@ -418,7 +418,7 @@ fn export_counting(
     selection: &ExportSelection,
     limits: &ExportLimits,
 ) -> (Vec<HistoryExportPage>, u64) {
-    let conn = Connection::open(db).unwrap();
+    let mut conn = Connection::open(db).unwrap();
     let steps = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let tick = std::sync::Arc::clone(&steps);
     conn.progress_handler(
@@ -427,7 +427,8 @@ fn export_counting(
             tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             false
         }),
-    );
+    )
+    .unwrap();
     let mut snapshot = ExportSnapshot::open(conn, selection, limits, 60_000, now()).unwrap();
     let pages = pages(&mut snapshot);
     (pages, steps.load(std::sync::atomic::Ordering::Relaxed))

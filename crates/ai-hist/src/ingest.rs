@@ -1991,7 +1991,7 @@ fn sweep_fingerprint(
 /// `Ok(false)` means nothing was walked: the fingerprint matched, or the
 /// scope names no source with local files.
 fn sync_basic(
-    conn: &Connection,
+    conn: &mut Connection,
     db_path: &Path,
     roots: &crate::ProviderRoots,
     force: bool,
@@ -2372,7 +2372,7 @@ pub(crate) struct SweepCheckpoint {
 /// instead, without the lock. Either way the shortfall is reported, not
 /// claimed, and the next sweep tries again.
 pub(crate) fn checkpoint_after_sweep(
-    conn: &Connection,
+    conn: &mut Connection,
     db_path: &Path,
     truncate_above: u64,
 ) -> SweepCheckpoint {
@@ -2416,7 +2416,7 @@ pub(crate) fn checkpoint_after_sweep(
         };
     }
     let truncated = match crate::store::ShortBusyBudget::new(conn, WAL_TRUNCATE_BUSY_BUDGET) {
-        Ok(_budget) => wal_checkpoint(conn, "TRUNCATE"),
+        Ok(budget) => wal_checkpoint(budget.connection(), "TRUNCATE"),
         Err(error) => Err(error.to_string()),
     };
     let complete = match truncated {
@@ -2582,8 +2582,8 @@ fn sync_exclusive_with_roots(
         sync_note!("  [sync] another sync is already running; skipped");
         return Ok(SyncTick::default());
     };
-    let conn = open_db(db_path).map_err(|error| enrich_sync_error(db_path, error))?;
-    let swept = sync_basic(&conn, db_path, roots, force, &SweepScope::everything())
+    let mut conn = open_db(db_path).map_err(|error| enrich_sync_error(db_path, error))?;
+    let swept = sync_basic(&mut conn, db_path, roots, force, &SweepScope::everything())
         .map_err(|error| enrich_sync_error(db_path, error))?;
     Ok(SyncTick {
         attempted: true,
@@ -38816,7 +38816,7 @@ mod post_sweep_checkpoint_tests {
     #[test]
     fn an_escalated_checkpoint_blocked_by_a_reader_does_not_stall_other_writers() {
         let dir = tempfile::tempdir().unwrap();
-        let (db_path, conn) = store_with_wal(dir.path(), 250);
+        let (db_path, mut conn) = store_with_wal(dir.path(), 250);
         let reader = pin_reader(&db_path);
 
         let (started_tx, started_rx) = mpsc::channel();
@@ -38825,7 +38825,7 @@ mod post_sweep_checkpoint_tests {
             started_tx.send(()).unwrap();
             let started = Instant::now();
             // Threshold 0: always escalate, which is the path that can block.
-            let outcome = checkpoint_after_sweep(&conn, &checkpoint_path, 0);
+            let outcome = checkpoint_after_sweep(&mut conn, &checkpoint_path, 0);
             let budget_while_held: i64 = conn
                 .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
                 .unwrap();
@@ -38868,11 +38868,11 @@ mod post_sweep_checkpoint_tests {
     #[test]
     fn a_quiet_store_is_checkpointed_and_truncated_only_past_the_threshold() {
         let dir = tempfile::tempdir().unwrap();
-        let (db_path, conn) = store_with_wal(dir.path(), 200);
+        let (db_path, mut conn) = store_with_wal(dir.path(), 200);
         let before = wal_len(&db_path);
         assert!(before > 0);
 
-        let passive = checkpoint_after_sweep(&conn, &db_path, before);
+        let passive = checkpoint_after_sweep(&mut conn, &db_path, before);
         assert!(!passive.escalated);
         assert!(passive.complete);
         assert_eq!(
@@ -38880,7 +38880,7 @@ mod post_sweep_checkpoint_tests {
             "a passive checkpoint keeps the file"
         );
 
-        let truncated = checkpoint_after_sweep(&conn, &db_path, before - 1);
+        let truncated = checkpoint_after_sweep(&mut conn, &db_path, before - 1);
         assert!(truncated.escalated);
         assert!(truncated.complete);
         assert_eq!(truncated.wal_bytes, 0);
@@ -38902,7 +38902,7 @@ mod post_sweep_checkpoint_tests {
     #[test]
     fn a_large_backlog_released_mid_checkpoint_is_not_copied_under_the_write_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let (db_path, conn) = store_with_wal(dir.path(), 50);
+        let (db_path, mut conn) = store_with_wal(dir.path(), 50);
         let reader = pin_reader(&db_path);
         // ~30 MB of frames the reader's snapshot cannot see.
         grow_wal(&conn, 12_000, 50);
@@ -38924,7 +38924,7 @@ mod post_sweep_checkpoint_tests {
                 }));
             });
             let started = Instant::now();
-            let outcome = checkpoint_after_sweep(&conn, &checkpoint_path, 0);
+            let outcome = checkpoint_after_sweep(&mut conn, &checkpoint_path, 0);
             let took = started.elapsed();
             AFTER_PASSIVE_CHECKPOINT.with(|hook| hook.borrow_mut().take());
             (outcome, took, conn)
@@ -38941,7 +38941,7 @@ mod post_sweep_checkpoint_tests {
         writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let waited = asked.elapsed();
         writer.execute_batch("ROLLBACK;").unwrap();
-        let (outcome, took, conn) = checkpointer.join().unwrap();
+        let (outcome, took, mut conn) = checkpointer.join().unwrap();
         assert!(
             waited < Duration::from_secs(1),
             "a writer waited {waited:?} behind a {backlog}-byte checkpoint copy"
@@ -38953,7 +38953,7 @@ mod post_sweep_checkpoint_tests {
         assert!(!outcome.escalated, "a short pass must not escalate");
         assert!(!outcome.complete);
 
-        let next = checkpoint_after_sweep(&conn, &db_path, 0);
+        let next = checkpoint_after_sweep(&mut conn, &db_path, 0);
         assert!(next.escalated && next.complete);
         assert_eq!(next.wal_bytes, 0);
     }
@@ -38964,13 +38964,13 @@ mod post_sweep_checkpoint_tests {
     #[test]
     fn a_persistent_reader_is_reported_every_sweep_and_the_next_quiet_one_truncates() {
         let dir = tempfile::tempdir().unwrap();
-        let (db_path, conn) = store_with_wal(dir.path(), 50);
+        let (db_path, mut conn) = store_with_wal(dir.path(), 50);
         let reader = pin_reader(&db_path);
         let mut sizes = Vec::new();
         for round in 1..=3 {
             grow_wal(&conn, 50, round * 50);
             let started = Instant::now();
-            let outcome = checkpoint_after_sweep(&conn, &db_path, 0);
+            let outcome = checkpoint_after_sweep(&mut conn, &db_path, 0);
             assert!(started.elapsed() < Duration::from_secs(2));
             assert!(!outcome.escalated, "round {round} escalated a short pass");
             assert!(!outcome.complete, "round {round} claimed a checkpoint");
@@ -38982,7 +38982,7 @@ mod post_sweep_checkpoint_tests {
             "the pinned snapshot keeps every frame: {sizes:?}"
         );
         reader.execute_batch("COMMIT;").unwrap();
-        let outcome = checkpoint_after_sweep(&conn, &db_path, 0);
+        let outcome = checkpoint_after_sweep(&mut conn, &db_path, 0);
         assert!(outcome.escalated && outcome.complete);
         assert_eq!(outcome.wal_bytes, 0);
     }

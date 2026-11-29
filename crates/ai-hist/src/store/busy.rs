@@ -60,7 +60,7 @@ pub(crate) fn busy_retry_handler(prior_attempts: i32) -> bool {
     true
 }
 
-pub(crate) fn configure_busy_retry(conn: &Connection) -> Result<()> {
+pub(crate) fn configure_busy_retry(conn: &mut Connection) -> Result<()> {
     conn.busy_handler(Some(busy_retry_handler))?;
     Ok(())
 }
@@ -75,13 +75,17 @@ pub(crate) fn configure_busy_retry(conn: &Connection) -> Result<()> {
 /// connections opened through [`super::open_db`] or [`super::open_db_readonly`], which is
 /// what it restores.
 pub(crate) struct ShortBusyBudget<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
 }
 
 impl<'a> ShortBusyBudget<'a> {
-    pub(crate) fn new(conn: &'a Connection, budget: Duration) -> Result<Self> {
+    pub(crate) fn new(conn: &'a mut Connection, budget: Duration) -> Result<Self> {
         conn.busy_timeout(budget)?;
         Ok(Self { conn })
+    }
+
+    pub(crate) fn connection(&self) -> &Connection {
+        self.conn
     }
 }
 
@@ -96,6 +100,42 @@ impl Drop for ShortBusyBudget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_busy_budget_restores_retry_on_writer_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut conn = crate::store::open_db(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let budget = ShortBusyBudget::new(&mut conn, Duration::ZERO).unwrap();
+        let err = budget
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        drop(budget);
+
+        // Release the write lock only after observing the production callback.
+        let (wait_started, waiting) = std::sync::mpsc::channel();
+        let release_writer = std::thread::spawn(move || {
+            let observed = waiting.recv_timeout(Duration::from_secs(5));
+            writer.execute_batch("ROLLBACK").unwrap();
+            observed
+        });
+        super::super::busy_wait::observe_next_wait(wait_started);
+        let result = conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        release_writer
+            .join()
+            .unwrap()
+            .expect("production busy handler ran");
+        result.unwrap();
+    }
+
     #[test]
     fn busy_retry_sequence_is_bounded() {
         let minimum_ms: u64 = (0..BUSY_RETRY_ATTEMPTS)

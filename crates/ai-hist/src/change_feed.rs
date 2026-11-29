@@ -3781,31 +3781,33 @@ INSERT INTO observation_evidence (source, session_id, location, connector_id,
 
         // The drain's own connection, with a hook that lets a second
         // process's work land in the middle of resolving the start.
-        let reader = open_db_readonly(&db).unwrap();
+        let mut reader = open_db_readonly(&db).unwrap();
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
         let db_for_hook = db.clone();
-        reader.progress_handler(
-            1,
-            Some(move || {
-                if !flag.swap(true, Ordering::SeqCst) {
-                    let other = open_db(&db_for_hook).unwrap();
-                    insert_event(&other, "s1", "e10", "late");
-                    commit_cursor(
-                        &other,
-                        "burn",
-                        Watermark {
-                            revision: 11,
-                            ..read_head(&other).unwrap()
-                        },
-                        &KindSet::normalize(None),
-                        None,
-                    )
-                    .unwrap();
-                }
-                false
-            }),
-        );
+        reader
+            .progress_handler(
+                1,
+                Some(move || {
+                    if !flag.swap(true, Ordering::SeqCst) {
+                        let other = open_db(&db_for_hook).unwrap();
+                        insert_event(&other, "s1", "e10", "late");
+                        commit_cursor(
+                            &other,
+                            "burn",
+                            Watermark {
+                                revision: 11,
+                                ..read_head(&other).unwrap()
+                            },
+                            &KindSet::normalize(None),
+                            None,
+                        )
+                        .unwrap();
+                    }
+                    false
+                }),
+            )
+            .unwrap();
         let (start, head, _) = resolve_start_and_head(
             &reader,
             Watermark::CONSUMER,
@@ -3813,7 +3815,7 @@ INSERT INTO observation_evidence (source, session_id, location, connector_id,
             &KindSet::normalize(None),
         )
         .unwrap();
-        reader.progress_handler(0, None::<fn() -> bool>);
+        reader.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "the interleaving must have happened"
@@ -3858,25 +3860,27 @@ INSERT INTO observation_evidence (source, session_id, location, connector_id,
         // key pass runs, a second writer re-stamps the first page's rows
         // (e0..e2 move to 11..13, past the head) and deletes e3 (tombstone
         // at 14, also past the head).
-        let reader = open_db_readonly(&db).unwrap();
+        let mut reader = open_db_readonly(&db).unwrap();
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&fired);
         let db_for_hook = db.clone();
-        reader.progress_handler(
-            1,
-            Some(move || {
-                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let other = open_db(&db_for_hook).unwrap();
-                    for index in 0..3 {
-                        insert_event(&other, "s1", &format!("e{index}"), "moved");
+        reader
+            .progress_handler(
+                1,
+                Some(move || {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let other = open_db(&db_for_hook).unwrap();
+                        for index in 0..3 {
+                            insert_event(&other, "s1", &format!("e{index}"), "moved");
+                        }
+                        other
+                            .execute("DELETE FROM session_events WHERE event_uid = 'e3'", [])
+                            .unwrap();
                     }
-                    other
-                        .execute("DELETE FROM session_events WHERE event_uid = 'e3'", [])
-                        .unwrap();
-                }
-                false
-            }),
-        );
+                    false
+                }),
+            )
+            .unwrap();
         let mut changes = Changes {
             db_path: db.clone(),
             read_only: false,
@@ -3897,7 +3901,10 @@ INSERT INTO observation_evidence (source, session_id, location, connector_id,
             yielded.push(change.unwrap().revision);
             positions.push(changes.position().revision);
         }
-        changes.conn.progress_handler(0, None::<fn() -> bool>);
+        changes
+            .conn
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
         assert!(
             fired.load(Ordering::SeqCst) > 0,
             "the interleaving must have happened"

@@ -92,17 +92,17 @@ fn generated_provider_scoped_watch_sweep_reads_changes_and_exposes_roots() {
         .capabilities()
         .watch_roots(store.roots());
     assert!(roots.iter().any(|root| path.starts_with(&root.path)));
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::only([ID]);
     assert!(!scope.reads_nothing());
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     value["messages"]
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"id":"u2","role":"user","text":"watch update","ts":3000}));
     std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let evidence = store
         .session(
             &SessionRef::id(Source::TestFixture, "fixture-session"),
@@ -120,11 +120,11 @@ fn generated_provider_path_scoped_tick_preserves_unvisited_sibling() {
     let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     value["id"] = "sibling-session".into();
     std::fs::write(&sibling, serde_json::to_vec(&value).unwrap()).unwrap();
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::only([ID]).with_paths(
         crate::ingest::path_scope::PathScope::from_paths([path.clone()]),
     );
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let read = |id| {
         store
             .session(
@@ -139,7 +139,7 @@ fn generated_provider_path_scoped_tick_preserves_unvisited_sibling() {
         "scoped discovery and ingestion skip siblings"
     );
     crate::ingest::sync_basic(
-        &conn,
+        &mut conn,
         store.db_path(),
         store.roots(),
         true,
@@ -151,7 +151,7 @@ fn generated_provider_path_scoped_tick_preserves_unvisited_sibling() {
         "full backstop still reads siblings"
     );
     std::fs::write(&sibling, "unreadable sibling payload").unwrap();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     assert!(
         read("sibling-session").is_some(),
         "unvisited evidence is retained"

@@ -33,7 +33,7 @@ notify = { version = "8", default-features = false, features = [
     "macos_fsevent",
 ], optional = true }
 rmpv = "1.3.1"
-rusqlite ={ version = "0.32", features = ["bundled", "functions"] }
+rusqlite = { version = "=0.41.1", features = ["bundled", "fallible_uint", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -59,7 +59,7 @@ tempfile = "3"
 # second connection *between* the two reads `session_user_turns_page` makes,
 # which is the race the single-snapshot transaction exists to close. The
 # feature adds no dependencies and is not enabled for the published library.
-rusqlite = { version = "0.32", features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "=0.41.1", features = ["bundled", "fallible_uint", "functions", "hooks"] }
 
 [[test]]
 name = "fixture_corpus"

@@ -206,7 +206,7 @@ fn capture_projection_actual_exact_discovery_does_not_query_unused_presences() {
         .join("sessions/2026/10/23/rollout-projected.jsonl");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "{\"timestamp\":\"2026-10-23T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"projected\",\"cwd\":\"/fixture\"}}\n").unwrap();
-    let conn = catalog();
+    let mut conn = catalog();
     let env = DiscoveryEnv::with_provider_roots(&conn, roots.clone())
         .with_path_scope(crate::ingest::path_scope::PathScope::from_paths([path]));
     let options = DiscoverOptions {
@@ -214,8 +214,7 @@ fn capture_projection_actual_exact_discovery_does_not_query_unused_presences() {
         ..Default::default()
     };
     discover_sessions_for_capture(&env, &options, |_| {}).unwrap();
-    let env =
-        DiscoveryEnv::with_provider_roots(&conn, roots).with_path_scope(env.path_scope().cloned());
+    let path_scope = env.path_scope().cloned();
     conn.flush_prepared_statement_cache();
     conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
@@ -223,7 +222,8 @@ fn capture_projection_actual_exact_discovery_does_not_query_unused_presences() {
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
-    }));
+    })).unwrap();
+    let env = DiscoveryEnv::with_provider_roots(&conn, roots).with_path_scope(path_scope);
     let mut captured = Vec::new();
     let summary =
         discover_sessions_for_capture(&env, &options, |row| captured.push(row.clone())).unwrap();
@@ -233,7 +233,7 @@ fn capture_projection_actual_exact_discovery_does_not_query_unused_presences() {
         .cached_row(&conn, "codex", "projected")
         .unwrap()
         .is_none());
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
     assert_eq!(summary.skipped_unchanged, 1);
     assert_eq!(summary.counters.shallow_reads, 0);
     assert_eq!(captured.len(), 1);

@@ -50,6 +50,8 @@ pub(crate) struct SweepWrite<'c> {
     /// `session_events.id` high-water when this chunk started deferring the
     /// full-text index. `None` when this connection has no deferral flag.
     fts_after: Option<i64>,
+    #[cfg(test)]
+    pub(super) after_chunk_commit: Option<Box<dyn FnOnce() + 'c>>,
 }
 
 impl<'c> SweepWrite<'c> {
@@ -81,6 +83,8 @@ impl<'c> SweepWrite<'c> {
             owned,
             records: 0,
             fts_after,
+            #[cfg(test)]
+            after_chunk_commit: None,
         })
     }
 
@@ -135,6 +139,10 @@ impl<'c> SweepWrite<'c> {
         let after = self.fts_after.take();
         catch_up_session_events_fts(self.conn, after)?;
         self.conn.execute_batch("COMMIT")?;
+        #[cfg(test)]
+        if let Some(after_commit) = self.after_chunk_commit.take() {
+            after_commit();
+        }
         // The snapshot stays. Another writer's commit moves `data_version`,
         // which the next probe notices. This connection's commit does not.
         if let Err(error) = self.conn.execute_batch("BEGIN IMMEDIATE") {

@@ -6,12 +6,12 @@ use std::sync::{
 };
 
 struct Steps<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
     count: Arc<AtomicUsize>,
 }
 
 impl<'a> Steps<'a> {
-    fn start(conn: &'a Connection) -> Self {
+    fn start(conn: &'a mut Connection) -> Self {
         let count = Arc::new(AtomicUsize::new(0));
         let measured = Arc::clone(&count);
         conn.progress_handler(
@@ -20,20 +20,20 @@ impl<'a> Steps<'a> {
                 measured.fetch_add(1, Ordering::Relaxed);
                 false
             }),
-        );
+        ).unwrap();
         Self { conn, count }
     }
 }
 
 impl Drop for Steps<'_> {
     fn drop(&mut self) {
-        self.conn.progress_handler(0, None::<fn() -> bool>);
+        self.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     }
 }
 
 fn reconcile_work(count: usize, image: bool, analyze: bool) -> usize {
     let directory = tempfile::tempdir().unwrap();
-    let conn = crate::open_db(&directory.path().join("history.db")).unwrap();
+    let mut conn = crate::open_db(&directory.path().join("history.db")).unwrap();
     let tx = conn.unchecked_transaction().unwrap();
     let mut items = Vec::new();
     for index in 0..2 * count {
@@ -97,8 +97,8 @@ fn reconcile_work(count: usize, image: bool, analyze: bool) -> usize {
     if analyze {
         conn.execute_batch("ANALYZE").unwrap();
     }
-    let steps = Steps::start(&conn);
-    apply_capture(&conn, directory.path(), &captured).unwrap();
+    let steps = Steps::start(&mut conn);
+    apply_capture(steps.conn, directory.path(), &captured).unwrap();
     let measured = steps.count.load(Ordering::Relaxed);
     drop(steps);
     let (claims, targets): (usize, usize) = conn
