@@ -39,6 +39,11 @@ export default defineLayeredAgent({
   laneFiles: ["lead-prompt.md", "setup-lane.sh"],
   // The first repo is the lead's working directory and the ledger's repository.
   repos: ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud"],
+  // PR stewardship also covers the shared scrubber; technical/release review stays independent.
+  stewardship: {
+    repos: ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud", "AgentWorkforce/relayscrubber"],
+    stale: { everyHours: 1, goingStaleHours: 6, blockedHours: 1 },
+  },
   relayDescription: "relayhistory layered lead: relayhistory and relayhistory-cloud (EC2, Codex GPT-6.2 Astra)",
   names: { platformPrefix: `/relaycast-agent-host/${stage}` },
   lead: { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: `/relaycast-agent-host/${stage}/openai-api-key-relayhistory` },
