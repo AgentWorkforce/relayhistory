@@ -45,6 +45,7 @@ mod jsonl_temp;
 mod read_pool;
 pub mod retention;
 mod session_identities;
+mod session_lifecycle;
 mod session_store;
 mod session_usage;
 mod usage;
@@ -91,6 +92,7 @@ pub use ingest::HydrateSessionResult;
 pub use observations::{ObservationCheckpoint, ObservationKey, SessionObservation};
 pub use relationship_graph::{RelationshipCapabilities, SessionRelationship};
 pub use session_identities::{IdentityQuery, SessionIdentity};
+pub use session_lifecycle::SessionLifecycle;
 pub use session_store::{
     Block, BlockKind, Capability, CatalogIter, CatalogQuery, CatalogSession, ControlKind,
     Diagnostic, DiscoveryOptions, DiscoveryReport, DiscoveryState, Error, FileEdit, HydrateOptions,

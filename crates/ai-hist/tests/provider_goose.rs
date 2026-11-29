@@ -1268,3 +1268,35 @@ fn goose_native_export_remote_intake_preserves_native_order() {
     assert_eq!(retained.tool_calls, remote.tool_calls);
     assert_eq!(retained.tool_results, remote.tool_results);
 }
+
+/// `sessions.parent_session_id` names the spawning session by its native id;
+/// the catalog carries it in its own id space.
+#[test]
+fn goose_parent_session_reaches_the_lifecycle_in_catalog_id_space() {
+    let home = tempfile::tempdir().unwrap();
+    stage(home.path(), include_str!("fixtures/goose/schema17.sql"));
+    let store = open(home.path());
+    store.sync(SyncOptions::default()).unwrap();
+    let lifecycle = |store: &SessionStore| {
+        store
+            .session(&SessionRef::id(Source::Goose, SID), SessionQuery::default())
+            .unwrap()
+            .unwrap()
+            .session
+            .lifecycle
+    };
+    assert_eq!(lifecycle(&store).parent_session_id, None);
+
+    rusqlite::Connection::open(native_path(home.path()))
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET parent_session_id = '20261022_0', updated_at = datetime(updated_at, '+1 second')",
+            [],
+        )
+        .unwrap();
+    store.sync(SyncOptions::default()).unwrap();
+    assert_eq!(
+        lifecycle(&store).parent_session_id.as_deref(),
+        Some("default:32303236313032325f30")
+    );
+}

@@ -8,7 +8,7 @@ fn json_string_list(raw: Option<String>) -> Vec<String> {
 }
 
 pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShallowSession> {
-    let (session_kind, agent_name, locations) = kind_agent_and_locations(row)?;
+    let (session_kind, agent_name, lifecycle, locations) = kind_agent_and_locations(row)?;
     Ok(ShallowSession {
         source: row.get(0)?,
         session_id: row.get(1)?,
@@ -34,6 +34,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Shallo
         title: row.get(19)?,
         session_kind,
         agent_name,
+        lifecycle,
         locations,
         from_cache: true,
     })
@@ -44,7 +45,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Shallo
 /// values so malformed catalog data still takes the original cache-miss path,
 /// including invalid UTF-8; checking SQL `typeof` alone would miss that case.
 pub(super) fn row_to_capture_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShallowSession> {
-    for index in [3, 6, 7, 8, 9, 10, 12, 13, 15, 19, 20, 21] {
+    for index in [3, 6, 7, 8, 9, 10, 12, 13, 15, 19, 20, 21, 22] {
         let value = row.get_ref(index)?;
         value.as_str_or_null().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
@@ -70,8 +71,18 @@ pub(super) fn row_to_capture_session(row: &rusqlite::Row<'_>) -> rusqlite::Resul
     })
 }
 
-type KindAgentLocations = (Option<String>, Option<String>, Vec<String>);
+type KindAgentLocations = (
+    Option<String>,
+    Option<String>,
+    crate::SessionLifecycle,
+    Vec<String>,
+);
 
 fn kind_agent_and_locations(row: &rusqlite::Row<'_>) -> rusqlite::Result<KindAgentLocations> {
-    Ok((row.get(20)?, row.get(21)?, json_string_list(row.get(22)?)))
+    Ok((
+        row.get(20)?,
+        row.get(21)?,
+        crate::SessionLifecycle::from_column(row.get(22)?),
+        json_string_list(row.get(23)?),
+    ))
 }

@@ -1113,3 +1113,35 @@ fn kilo_pending_tool_rewrite_clears_prior_error_status() {
     assert_eq!(pending.tool_calls[0].is_error, None);
     assert!(pending.tool_results.is_empty());
 }
+
+/// `session.parent_id` names the spawning session by its native id; the
+/// catalog carries it in its own id space.
+#[test]
+fn kilo_parent_session_reaches_the_lifecycle_in_catalog_id_space() {
+    let home = tempfile::tempdir().unwrap();
+    stage(home.path(), include_str!("fixtures/kilo/schema-7-8-15.sql"));
+    let native = home.path().join(".local/share/kilo/kilo.db");
+    rusqlite::Connection::open(native)
+        .unwrap()
+        .execute(
+            "UPDATE session SET parent_id = 'ses_kiloLead001' WHERE id = 'ses_kiloTool002'",
+            [],
+        )
+        .unwrap();
+    let store = open(home.path());
+    store.sync(ai_hist::SyncOptions::default()).unwrap();
+    let lifecycle = store
+        .session(
+            &ai_hist::SessionRef::id(ai_hist::Source::Kilo, SID),
+            ai_hist::SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .session
+        .lifecycle;
+    assert_eq!(
+        lifecycle.parent_session_id.as_deref(),
+        Some("default:7365735f6b696c6f4c656164303031")
+    );
+    assert_eq!(lifecycle.archived, None, "not read, so not known");
+}

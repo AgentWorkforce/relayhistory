@@ -405,6 +405,13 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     conn.execute("UPDATE sessions SET first_prompt=?3 WHERE source=?1 AND session_id=?2 AND first_prompt IS NOT ?3",
         rusqlite::params![ID, sid, projection.first_prompt])?;
     crate::ingest::titles::set_session_title(conn, ID, sid, state["session"]["title"].as_str())?;
+    // `runtime-state.json` `session_metadata.reasoning_effort`, when set.
+    let effort = payload["runtime"]["session_metadata"]["reasoning_effort"].as_str();
+    let lifecycle = crate::SessionLifecycle {
+        reasoning_effort: crate::session_lifecycle::non_empty_id(effort),
+        ..Default::default()
+    };
+    crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
     shared.ensure_unchanged(conn, sid)?;
     Ok(projection.prompts)
 }

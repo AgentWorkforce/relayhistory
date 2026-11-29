@@ -22,7 +22,7 @@ pub(super) fn namespace(roots: &ProviderRoots, path: &Path) -> Result<String> {
         Sha256::digest(dir.as_os_str().as_encoded_bytes())
     ))
 }
-fn identity(namespace: &str, native: &str) -> String {
+pub(super) fn identity(namespace: &str, native: &str) -> String {
     format!("{namespace}:{}", hex(native.as_bytes()))
 }
 pub(super) fn databases(roots: &ProviderRoots) -> Result<Vec<PathBuf>> {

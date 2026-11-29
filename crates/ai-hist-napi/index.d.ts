@@ -496,6 +496,26 @@ export declare function getSessionRequestsPage(source: string, sessionId: string
 export declare function getSessionUsage(source: string, sessionId: string, options?: SessionUsageOptions | undefined | null): Promise<SessionUsage>
 /** Database statistics over already-indexed data. */
 export declare function stats(options?: StatsOptions | undefined | null): Promise<NativeStats>
+/**
+ * Durable lifecycle state the harness keeps about a thread. Every field is
+ * optional: absent means unknown, never `false`.
+ */
+export interface SessionLifecycle {
+  archived?: boolean
+  /** Unix milliseconds. */
+  archivedAtMs?: number
+  pinned?: boolean
+  hidden?: boolean
+  /** The session that spawned this one, as a catalog `sessionId`. */
+  parentSessionId?: string
+  /** The session this one was forked from, as a catalog `sessionId`. */
+  forkedFromSessionId?: string
+  shared?: boolean
+  /** The harness records the title as set by the person, not generated. */
+  renamed?: boolean
+  compactionCount?: number
+  reasoningEffort?: string
+}
 export interface CatalogSession {
   source: string
   sessionId: string
@@ -517,6 +537,8 @@ export interface CatalogSession {
    * e.g. an Agent Relay worker's name).
    */
   agentName?: string
+  /** Durable lifecycle state the harness keeps about the thread. */
+  lifecycle: SessionLifecycle
   models: Array<string>
   originator?: string
   agentVersion?: string

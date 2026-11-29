@@ -69,14 +69,24 @@ pub(super) fn write(conn: &Connection, payload: &Value) -> Result<usize> {
     )?;
     if complete {
         // Native session metadata reads the latest raw title independently of branch selection.
-        let title = payload["rows"]
+        let titled = payload["rows"]
             .as_array()
             .into_iter()
             .flatten()
             .rev()
-            .find(|r| r["subtype"] == "custom_title")
+            .find(|r| r["subtype"] == "custom_title");
+        let title = titled
             .and_then(|r| r["systemPayload"]["customTitle"].as_str())
             .filter(|s| !s.is_empty());
+        // `titleSource: "manual"` on the latest title row is a rename; no
+        // other value has been observed, so none is read as "not renamed".
+        let manual =
+            titled.map(|r| &r["systemPayload"]["titleSource"]) == Some(&Value::from("manual"));
+        let lifecycle = crate::SessionLifecycle {
+            renamed: manual.then_some(true),
+            ..Default::default()
+        };
+        crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
         conn.execute("UPDATE sessions SET first_prompt=?3,title=?4 WHERE source=?1 AND session_id=?2 AND (first_prompt IS NOT ?3 OR title IS NOT ?4)",rusqlite::params![ID,sid,preview,title])?;
     }
     Ok(inserted)

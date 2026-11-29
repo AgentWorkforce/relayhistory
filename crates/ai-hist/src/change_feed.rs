@@ -777,12 +777,13 @@ pub(crate) fn visit_rows_by_rowid(
 
 /// The typed row an upsert carries, per kind, so no second read is needed.
 ///
-/// The event row is boxed to keep the enum small; serde output is unchanged.
+/// The session and event rows are boxed to keep the enum small; serde output
+/// is unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "row", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EvidenceRow {
-    Session(ShallowSession),
+    Session(Box<ShallowSession>),
     SessionEvent(Box<SessionEvent>),
     ToolCall(SessionToolCall),
     FileEdit(SessionFileEdit),
@@ -1532,7 +1533,7 @@ fn upsert_sql(kind: ChangeKind, stored: &[String], filtered: bool) -> String {
 /// The typed row an upsert page leads with, for the kinds that have one.
 fn typed_evidence(kind: ChangeKind, row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
     Ok(match kind {
-        ChangeKind::Session => EvidenceRow::Session(row_to_session(row)?),
+        ChangeKind::Session => EvidenceRow::Session(Box::new(row_to_session(row)?)),
         ChangeKind::SessionEvent => EvidenceRow::SessionEvent(Box::new(row_to_session_event(row)?)),
         ChangeKind::ToolCall => EvidenceRow::ToolCall(row_to_tool_call(row)?),
         ChangeKind::FileEdit => EvidenceRow::FileEdit(row_to_file_edit(row)?),

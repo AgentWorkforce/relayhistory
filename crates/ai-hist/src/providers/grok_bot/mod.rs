@@ -14,7 +14,7 @@ pub(crate) mod profile;
 mod roster;
 
 const ID: &str = "grok-bot";
-const GENERATION: &str = "grok_bot_v2";
+const GENERATION: &str = "grok_bot_v3";
 const HEAD_LIMIT: u64 = 8 * 1024;
 const TAIL_LIMIT: u64 = 32 * 1024;
 const REPLICA_LIMIT: u64 = 2 * 1024 * 1024;

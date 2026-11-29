@@ -36,7 +36,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
         splits_requests: false,
     }),
 };
-const GENERATION: &str = "omp_v3_3";
+const GENERATION: &str = "omp_v3_4";
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
     acquire,

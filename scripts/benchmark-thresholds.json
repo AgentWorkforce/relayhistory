@@ -90,7 +90,8 @@
         "largeSessionBytes": 393216,
         "turns": 12,
         "toolResults": 2,
-        "toolResultBytes": 1024
+        "toolResultBytes": 1024,
+        "lifecycleRows": 1000
       },
       "measuredOn": {
         "machineClass": "github-hosted ubuntu-latest, 4 cores, 15.6 GiB, Node 20, debug build",
@@ -160,7 +161,8 @@
         "largeSessionBytes": 52428800,
         "turns": 12,
         "toolResults": 2,
-        "toolResultBytes": 1024
+        "toolResultBytes": 1024,
+        "lifecycleRows": 10000
       },
       "measuredOn": null,
       "phases": {},

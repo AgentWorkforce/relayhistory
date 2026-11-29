@@ -1262,7 +1262,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     source_stamp TEXT,
     discovery_state TEXT,
     project_key TEXT,
-    project_key_method TEXT, title TEXT, session_kind TEXT, agent_name TEXT,
+    project_key_method TEXT, title TEXT, session_kind TEXT, agent_name TEXT, lifecycle_json TEXT,
     PRIMARY KEY (session_id, source)
 );
 CREATE TABLE IF NOT EXISTS session_presences (

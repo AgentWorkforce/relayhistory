@@ -71,6 +71,12 @@ fn update_metadata(conn: &Connection, sid: &str, entries: &[Value], path: &Path)
         .as_str()
         .or_else(|| header["title"].as_str());
     crate::ingest::set_session_title(conn, ID, sid, title)?;
+    // `session_start.isSessionTitleManuallySet`, on builds that write it.
+    let lifecycle = crate::SessionLifecycle {
+        renamed: header["isSessionTitleManuallySet"].as_bool(),
+        ..Default::default()
+    };
+    crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
     let models: std::collections::BTreeSet<_> = entries
         .iter()
         .filter(|row| row["type"] == "message" && row["message"]["role"] == "assistant")

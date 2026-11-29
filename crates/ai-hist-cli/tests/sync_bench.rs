@@ -48,6 +48,17 @@
 //!   with a driver-produced baseline.
 //! * **DB and WAL growth** — file sizes after the phase.
 //!
+//! # The lifecycle stores
+//!
+//! Codex, the Cursor editor and the Claude desktop app keep facts about a
+//! session (archived, pinned, its parent) in a store beside the transcripts,
+//! and the sweep reads those on every tick. With `AI_HIST_BENCH_LIFECYCLE_ROWS`
+//! above zero and `AI_HIST_BENCH_MANIFEST` naming the generator's manifest,
+//! `cold_sync` writes that many rows into each of the three stores before its
+//! clock starts, so every phase after it pays what a machine with that many
+//! sessions pays. They are written here rather than by the generator because
+//! two of them are SQLite databases and the gate's Node has no SQLite.
+//!
 //! It is `#[ignore]`d for the same reason `discovery_bench.rs` is: it writes
 //! and parses tens of megabytes, and its headline numbers are wall clocks.
 
@@ -186,6 +197,123 @@ fn isolate_home(home: &Path) {
         home.join(".local/share/opencode/opencode.db"),
     );
     std::env::remove_var("AI_HIST_DB");
+    // A developer's own store overrides would have the phases read that
+    // store, and not the synthetic one the lifecycle stores are written to.
+    for name in [
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "GROK_HOME",
+    ] {
+        std::env::remove_var(name);
+    }
+}
+
+/// Where a desktop app keeps its data under `home` on this platform.
+fn app_data(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        home.join("AppData/Roaming")
+    } else {
+        home.join(".config")
+    }
+}
+
+/// `rows` session ids for `source`: the store's own sessions first, so the
+/// facts land on catalog rows, then ids no transcript has, the way a
+/// harness's store outlives the transcripts it once described.
+fn lifecycle_ids(manifest: &Value, source: &str, rows: usize) -> Vec<String> {
+    let known = manifest["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|session| session["source"] == source)
+        .filter_map(|session| session["sessionId"].as_str().map(str::to_string));
+    let padding = (0..rows).map(|index| format!("bench-{source}-gone-{index:06}"));
+    known.chain(padding).take(rows).collect()
+}
+
+/// Write the stores the sweep's lifecycle pass reads, `rows` sessions each:
+/// Codex's thread table, the Cursor editor's composer index and the Claude
+/// desktop app's session files. See the module docs.
+fn write_lifecycle_stores(home: &Path, manifest: &Value, rows: usize) {
+    let codex = home.join(".codex/state_5.sqlite");
+    fs::create_dir_all(codex.parent().expect("codex root")).expect("create codex root");
+    let mut db = rusqlite::Connection::open(&codex).expect("create codex state db");
+    db.execute_batch(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER, archived_at INTEGER, \
+         is_pinned INTEGER, source TEXT, reasoning_effort TEXT);",
+    )
+    .expect("create threads");
+    let tx = db.transaction().expect("begin");
+    for (index, id) in lifecycle_ids(manifest, "codex", rows).iter().enumerate() {
+        let archived = index % 5 == 0;
+        tx.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3, ?4, 'cli', 'high')",
+            rusqlite::params![
+                id,
+                archived,
+                archived.then_some(1_790_000_000_i64),
+                index % 7 == 0
+            ],
+        )
+        .expect("insert thread");
+    }
+    tx.commit().expect("commit threads");
+    drop(db);
+
+    let cursor = app_data(home).join("Cursor/User/globalStorage/state.vscdb");
+    fs::create_dir_all(cursor.parent().expect("cursor root")).expect("create cursor root");
+    let mut db = rusqlite::Connection::open(&cursor).expect("create cursor state db");
+    db.execute_batch(
+        "CREATE TABLE composerHeaders (composerId TEXT PRIMARY KEY, isArchived INTEGER);",
+    )
+    .expect("create composerHeaders");
+    let tx = db.transaction().expect("begin");
+    for (index, id) in lifecycle_ids(manifest, "cursor", rows).iter().enumerate() {
+        tx.execute(
+            "INSERT INTO composerHeaders VALUES (?1, ?2)",
+            rusqlite::params![id, index % 4 == 0],
+        )
+        .expect("insert composer");
+    }
+    tx.commit().expect("commit composers");
+    drop(db);
+
+    let app = app_data(home).join("Claude/claude-code-sessions/bench-account/bench-org");
+    fs::create_dir_all(&app).expect("create claude app sessions");
+    for (index, id) in lifecycle_ids(manifest, "claude", rows).iter().enumerate() {
+        let session = json!({
+            "sessionId": format!("local_{index:06}"),
+            "cliSessionId": id,
+            "isArchived": index % 3 == 0,
+            "archiveSetAtMs": 1_790_000_000_000_i64,
+            "effort": "high",
+            "title": "Synthetic session for the sync benchmark",
+            "spawnedFrom": (index % 6 == 1).then(|| json!({"sessionId": "local_000000"})),
+        });
+        fs::write(
+            app.join(format!("local_{index:06}.json")),
+            session.to_string(),
+        )
+        .expect("write claude app session");
+    }
+}
+
+/// The lifecycle stores a cold run starts with, when the driver asked for
+/// them. Outside the timed region and the read counters.
+fn prepare_lifecycle_stores(home: &Path) {
+    let rows = std::env::var("AI_HIST_BENCH_LIFECYCLE_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse::<usize>().ok())
+        .unwrap_or(0);
+    if rows == 0 {
+        return;
+    }
+    let manifest = fs::read(env_path("AI_HIST_BENCH_MANIFEST")).expect("read the manifest");
+    let manifest: Value = serde_json::from_slice(&manifest).expect("the manifest is JSON");
+    write_lifecycle_stores(home, &manifest, rows);
 }
 
 fn sync_once(db_path: &Path, home: &Path) {
@@ -507,6 +635,11 @@ fn benchmark_phase() {
     let db_path = env_path("AI_HIST_BENCH_DB");
     isolate_home(&home);
 
+    // Setup, before the read counters are sampled: reading the manifest is
+    // not the phase's work, and the clock does not cover it either.
+    if phase == "cold_sync" {
+        prepare_lifecycle_stores(&home);
+    }
     let io_before = proc_io();
     let measurement = run_phase(&phase, &home, &db_path);
     let io_after = proc_io();

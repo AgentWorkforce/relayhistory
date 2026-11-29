@@ -16,6 +16,53 @@
 
 use super::*;
 
+mod lifecycle;
+
+/// The single files a sweep reads that no discovery adapter enumerates: the
+/// flat per-harness logs, Codex's thread-name index, and the stores the
+/// lifecycle pass reads. Each is one stat in the sweep's fingerprint, so a
+/// change confined to one of them still runs the sweep.
+pub(super) fn sweep_only_paths(roots: &crate::ProviderRoots) -> Vec<PathBuf> {
+    let mut paths = vec![
+        roots.claude.join("history.jsonl"),
+        roots.codex.join("history.jsonl"),
+        codex_thread_names::session_index_path(&roots.codex),
+        grok_unified_log_path(&roots.grok),
+    ];
+    paths.extend(lifecycle::store_paths(roots));
+    paths
+}
+
+/// The lifecycle stores the fingerprint counts by a stamp of their facts
+/// rather than of their file, as fingerprint inputs.
+pub(super) fn sweep_only_stamped(roots: &crate::ProviderRoots) -> Vec<Candidate> {
+    let input = |(locator, stamp)| Candidate {
+        source: "sweep",
+        locator,
+        session_id: None,
+        recency_hint_ms: None,
+        stamp,
+    };
+    lifecycle::store_stamps(roots)
+        .into_iter()
+        .map(input)
+        .collect()
+}
+
+/// What the sealed fingerprint is replaced with when a sweep that cannot
+/// seal one changed what it vouches for. No real fingerprint equals it, so
+/// the next full sweep runs and seals again.
+const UNSEALED: &str = "unsealed:lifecycle";
+
+fn unseal(state: &mut Map<String, Value>) {
+    if state.contains_key(super::SOURCE_FINGERPRINT_KEY) {
+        state.insert(
+            super::SOURCE_FINGERPRINT_KEY.to_string(),
+            Value::from(UNSEALED),
+        );
+    }
+}
+
 /// The local sources a sweep reads. `None` is every one of them.
 ///
 /// `paths` narrows a source to the transcripts under those paths. `None`
@@ -163,6 +210,25 @@ impl SweepPhases<'_, '_> {
     pub(super) fn run(&mut self, scope: &SweepScope) -> Result<()> {
         for source in source_order(self.conn, scope)? {
             self.run_source(source, scope)?;
+            // After the phase, so the rows its facts describe exist.
+            let full = scope.paths().is_none();
+            let pass = lifecycle::apply_for_source(self.conn, self.state, self.roots, source, full);
+            // A sweep that is not a full one cannot seal the fingerprint, and
+            // the one already sealed says the catalog holds what the stores
+            // held then. Facts it has just changed break that: a flag put
+            // back to its old value (a chat archived, then unarchived) would
+            // match the sealed fingerprint and never be read again.
+            if pass.changed && *scope != SweepScope::everything() {
+                unseal(self.state);
+                self.checkpoints.save(self.state);
+            } else if pass.checkpoint {
+                self.checkpoints.save(self.state);
+            }
+            // Its stores are in the fingerprint; sealing it over a store that
+            // was not read would skip the sweep that retries the read.
+            if pass.unread {
+                self.coverage.note_unread();
+            }
         }
         check_capture_cancelled()
     }

@@ -43,8 +43,13 @@ function option(argv, name, fallback) {
   return fallback;
 }
 
-function integer(argv, name, fallback) {
+export function integer(argv, name, fallback) {
   const raw = option(argv, name, undefined);
+  // Given without a value (`--seed` last, or `--seed=`): the store would be
+  // generated from the fallback, or from zero, and say nothing.
+  if (raw === "" || (raw === undefined && argv.includes(`--${name}`))) {
+    throw new Error(`--${name} needs a value`);
+  }
   if (raw === undefined) return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -339,6 +344,7 @@ async function main(argv) {
     toolResults: integer(argv, "tool-results", 2),
     toolResultBytes: integer(argv, "tool-result-bytes", 1024),
     largeSessionBytes: integer(argv, "large-session-bytes", 0),
+    lifecycleRows: integer(argv, "lifecycle-rows", 0),
   });
   const manifest = await generateStore(plan, out);
   const manifestPath = option(argv, "manifest", join(dirname(out), `${out.split(/[\\/]/).pop()}.manifest.json`));
