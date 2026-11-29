@@ -44,11 +44,30 @@ pub(super) fn reconcile_titles(
             continue;
         }
         let sid = roots::identity_for_native(context.roots, brain_root, &native_id)?;
+        if !session_belongs_to_brain(conn, &sid, brain_root)? {
+            continue;
+        }
         if crate::ingest::set_session_title(conn, ID, &sid, Some(&title))? {
             updated += 1;
         }
     }
     Ok(updated)
+}
+
+fn session_belongs_to_brain(conn: &Connection, sid: &str, brain_root: &Path) -> Result<bool> {
+    let raw_path: Option<String> = conn
+        .query_row(
+            "SELECT raw_path FROM sessions WHERE source = ?1 AND session_id = ?2",
+            [ID, sid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(raw_path) = raw_path else {
+        return Ok(false);
+    };
+    Ok(roots::brain_root_of(Path::new(&raw_path))
+        .is_some_and(|session_root| roots::same_brain_root(session_root, brain_root)))
 }
 
 pub(super) fn read_titles_for_brain(

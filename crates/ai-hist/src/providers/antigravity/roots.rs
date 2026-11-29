@@ -108,3 +108,33 @@ pub(super) fn identity(roots: &ProviderRoots, path: &Path) -> Result<String> {
     let (root, native) = locate(roots, path)?;
     identity_for_native(roots, root, &native)
 }
+
+/// Extract `<brain_root>` from `<brain_root>/<conv>/.system_generated/logs/<transcript>`.
+pub(super) fn brain_root_of(path: &Path) -> Option<&Path> {
+    let logs = path.parent()?;
+    let sys = logs.parent()?;
+    let conv = sys.parent()?;
+    (logs.file_name() == Some(std::ffi::OsStr::new("logs"))
+        && sys.file_name() == Some(std::ffi::OsStr::new(".system_generated")))
+    .then(|| conv.parent())
+    .flatten()
+}
+
+/// Extract `<brain_root>` from `<brain_root>/<conv>/.system_generated/subagents/<child>.json`.
+pub(super) fn brain_root_of_subagent_locator(path: &Path) -> Option<&Path> {
+    let subagents = path.parent()?;
+    let sys = subagents.parent()?;
+    let conv = sys.parent()?;
+    (subagents.file_name() == Some(std::ffi::OsStr::new("subagents"))
+        && sys.file_name() == Some(std::ffi::OsStr::new(".system_generated")))
+    .then(|| conv.parent())
+    .flatten()
+}
+
+pub(super) fn same_brain_root(a: &Path, b: &Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(ca, cb)| ca == cb)
+}
