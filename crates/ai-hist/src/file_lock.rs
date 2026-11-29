@@ -10,14 +10,13 @@ pub fn unlock(file: &File) -> io::Result<()> {
     imp::unlock(file)
 }
 
+// Keep rustix's `flock` on Unix: Rust 1.89's stdlib `File::try_lock` still
+// returns `Unsupported` on OpenBSD and Android, and `rustix` is already a
+// Unix dependency for `statfs`/`statvfs` and `kill(pid, 0)`.
 #[cfg(unix)]
 mod imp {
     use super::*;
     use rustix::fs::FlockOperation;
-
-    fn flock(file: &File, operation: FlockOperation) -> io::Result<()> {
-        rustix::fs::flock(file, operation).map_err(io::Error::from)
-    }
 
     pub fn try_lock_exclusive(file: &File) -> io::Result<()> {
         match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
@@ -32,20 +31,27 @@ mod imp {
     }
 
     pub fn unlock(file: &File) -> io::Result<()> {
-        flock(file, FlockOperation::Unlock)
+        rustix::fs::flock(file, FlockOperation::Unlock).map_err(io::Error::from)
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 mod imp {
     use super::*;
-    use fs2::FileExt;
+    use std::fs::TryLockError;
 
     pub fn try_lock_exclusive(file: &File) -> io::Result<()> {
-        FileExt::try_lock_exclusive(file)
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "file is locked by another process",
+            )),
+            Err(TryLockError::Error(err)) => Err(err),
+        }
     }
 
     pub fn unlock(file: &File) -> io::Result<()> {
-        FileExt::unlock(file)
+        file.unlock()
     }
 }
