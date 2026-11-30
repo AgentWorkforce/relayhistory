@@ -1,8 +1,7 @@
 //! Durable first acquisition of a large primary Claude transcript.
 
 use super::transcript_cursor::{
-    committed_prefix_matches, load_cursor, store_cursor, CursorKey, IncrementalPass,
-    TranscriptCursorState, TranscriptFileCursor,
+    load_cursor, store_cursor, CursorKey, IncrementalPass, TranscriptCursorState,
 };
 use super::*;
 
@@ -10,15 +9,17 @@ mod generation;
 mod identities;
 use identities::{has_events, Identities};
 mod order;
-use generation::Version;
+pub(super) mod prompts;
+use generation::{Prefix, Version};
 pub(super) mod scan;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Progress {
     version: Version,
-    /// An append must preserve the previously observed end of the file as
-    /// well as the cursor's own committed prefix.
-    append_anchor: TranscriptFileCursor,
+    /// Authenticate every byte used by the metadata fold before trusting
+    /// growth. Earlier cursor documents used sampled windows alone.
+    #[serde(default)]
+    prefix: Prefix,
     restarting: bool,
     scan_done: bool,
     decoded: bool,
@@ -30,62 +31,14 @@ pub(super) struct Progress {
     records_done: bool,
     complete_order: bool,
     order: Option<order::Position>,
+    #[serde(default)]
+    order_repair: Option<order::Repair>,
     order_verified: bool,
     order_started: bool,
     order_done: bool,
     revision: i64,
-}
-
-impl Progress {
-    fn new(
-        path: &Path,
-        version: Version,
-        restarting: bool,
-        measured: &mut IncrementalPass,
-    ) -> Result<Self> {
-        let append_anchor = generation::anchor(path, &version, measured)?;
-        Ok(Self {
-            version,
-            append_anchor,
-            restarting,
-            scan_done: false,
-            decoded: false,
-            undecodable: false,
-            records: 0,
-            oversized_records: 0,
-            deferral_overflowed: false,
-            identities: None,
-            records_done: false,
-            complete_order: false,
-            order: None,
-            order_verified: false,
-            order_started: false,
-            order_done: false,
-            revision: 0,
-        })
-    }
-
-    fn advance_version(
-        &mut self,
-        path: &Path,
-        observed: &Version,
-        measured: &mut IncrementalPass,
-    ) -> Result<bool> {
-        if self.order_started || !observed.can_append_to(&self.version) {
-            return Ok(false);
-        }
-        let check = committed_prefix_matches(&self.append_anchor, path);
-        measured.bytes_read += check.bytes_read;
-        measured.validation_bytes += check.bytes_read;
-        if !check.valid {
-            return Ok(false);
-        }
-        self.append_anchor = generation::anchor(path, observed, measured)?;
-        self.version = observed.clone();
-        self.scan_done = false;
-        self.records_done = false;
-        Ok(true)
-    }
+    #[serde(default)]
+    prompt_generation: i64,
 }
 
 pub(super) fn slice_limit(records: usize, bytes: u64) -> bool {
@@ -142,10 +95,12 @@ fn restart(
     path: &Path,
     key: &CursorKey<'_>,
     version: Version,
+    prompt_generation: i64,
     measured: &mut IncrementalPass,
 ) -> Result<(TranscriptCursorState, Progress)> {
     let mut cursor = TranscriptCursorState::default();
-    let progress = Progress::new(path, version, true, measured)?;
+    let mut progress = Progress::new(version, true);
+    progress.prompt_generation = prompt_generation;
     let tx = crate::store::immediate_transaction(conn)?;
     clear_order(&tx, &path.to_string_lossy())?;
     publish(&tx, key, &mut cursor, &progress, path)?;
@@ -179,7 +134,10 @@ fn publish(
     progress: &Progress,
     path: &Path,
 ) -> Result<()> {
-    progress.version.verify(path)?;
+    progress
+        .prefix
+        .current_version(&progress.version)
+        .verify(path)?;
     cursor
         .claude
         .get_or_insert_with(Default::default)
@@ -203,7 +161,9 @@ pub(super) fn acquire(
     };
     loop {
         check_capture_cancelled()?;
-        walk.refresh_version()?;
+        if walk.refresh_version()? {
+            continue;
+        }
         if !walk.progress.scan_done {
             walk.scan()?;
             continue;
@@ -282,7 +242,7 @@ impl<'a> Acquisition<'a> {
             .as_ref()
             .and_then(|claude| claude.first_acquisition.clone());
         let version = Version::read(path)?;
-        let mut measured = IncrementalPass::default();
+        let measured = IncrementalPass::default();
         let progress = match saved {
             Some(saved) => saved,
             None => {
@@ -294,7 +254,7 @@ impl<'a> Acquisition<'a> {
                 if let Some(claude) = cursor.claude.as_mut() {
                     claude.scan = None;
                 }
-                Progress::new(path, version.clone(), started, &mut measured)?
+                Progress::new(version.clone(), started)
             }
         };
         let mut walk = Self {
@@ -318,18 +278,49 @@ impl<'a> Acquisition<'a> {
         Ok(())
     }
 
-    fn refresh_version(&mut self) -> Result<()> {
+    /// True after a validation or restart unit. The loop checks cancellation
+    /// again before starting another unit or resuming the transcript walk.
+    fn refresh_version(&mut self) -> Result<bool> {
         let version = Version::read(self.path)?;
-        if version != self.progress.version {
-            self.eligible_identities = None;
-            if !self
-                .progress
-                .advance_version(self.path, &version, &mut self.measured)?
-            {
+        if version == self.progress.version && self.progress.prefix.validation.is_none() {
+            return Ok(false);
+        }
+        self.eligible_identities = None;
+        if !self.can_validate_append(&version) {
+            self.restart(version)?;
+            return Ok(true);
+        }
+        match self
+            .progress
+            .prefix
+            .validate_next(self.path, &version, &mut self.measured)?
+        {
+            generation::Validation::Mismatch => {
+                self.progress.prompt_generation += 1;
                 self.restart(version)?;
             }
+            generation::Validation::Pending => self.commit_position()?,
+            generation::Validation::Complete => {
+                self.progress.accept_append(version);
+                self.commit_position()?;
+            }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn can_validate_append(&self, version: &Version) -> bool {
+        !self.progress.order_started
+            && version.can_append_to(&self.progress.version)
+            && self.progress.prefix.end() == self.scan_offset()
+    }
+
+    fn scan_offset(&self) -> u64 {
+        self.cursor
+            .claude
+            .as_ref()
+            .and_then(|claude| claude.scan.as_ref())
+            .and_then(|scan| scan.file.as_ref())
+            .map_or(0, |file| file.offset)
     }
 
     fn restart(&mut self, version: Version) -> Result<()> {
@@ -339,6 +330,7 @@ impl<'a> Acquisition<'a> {
             self.path,
             &locator_key(&locator),
             version,
+            self.progress.prompt_generation,
             &mut self.measured,
         )?;
         self.eligible_identities = None;
@@ -347,7 +339,7 @@ impl<'a> Acquisition<'a> {
 
     fn scan(&mut self) -> Result<()> {
         let position = &mut self.cursor.claude.get_or_insert_with(Default::default).scan;
-        let pass = scan::scan_slice(self.path, position, true)?;
+        let pass = scan::scan_slice(self.path, position, true).map_err(scan::file_error)?;
         anyhow::ensure!(
             !pass.superseded,
             "Claude transcript changed during metadata acquisition"
@@ -360,6 +352,14 @@ impl<'a> Acquisition<'a> {
         self.progress.undecodable |= pass.undecodable != 0;
         self.measured.bytes_read += pass.bytes_read;
         self.measured.validation_bytes += pass.validation_bytes;
+        let offset = self.scan_offset();
+        self.progress
+            .prefix
+            .record_through(self.path, offset, &mut self.measured)?;
+        self.commit_position()
+    }
+
+    fn commit_position(&mut self) -> Result<()> {
         let tx = crate::store::immediate_transaction(self.conn)?;
         self.publish(&tx)?;
         check_capture_cancelled()?;
@@ -381,11 +381,10 @@ impl<'a> Acquisition<'a> {
         &mut self,
         expected: Option<&str>,
     ) -> Result<Option<(ClaudeSessionMeta, Identities)>> {
-        anyhow::ensure!(
-            self.progress.decoded || !self.progress.undecodable,
-            "could not read Claude transcript {}: no record decoded",
-            self.path.display()
-        );
+        if !self.progress.decoded && self.progress.undecodable {
+            discard(self.conn, self.path)?;
+            return Err(scan::file_error(anyhow::anyhow!("no record decoded")));
+        }
         let fold = self.fold()?;
         let Some(meta) = fold.finish(self.path) else {
             return Ok(None);
@@ -418,17 +417,19 @@ impl<'a> Acquisition<'a> {
         let write = SweepWrite::begin(self.conn)?;
         let locator = self.path.to_string_lossy();
         if self.progress.identities.is_none() {
-            upsert_session(
+            discover::upsert_shallow_session(
                 self.conn,
-                &SessionCatalogRow {
-                    session_id: &meta.session_id,
-                    source: "claude",
-                    cwd: meta.cwd.as_deref(),
-                    git_branch: meta.git_branch.as_deref(),
-                    first_ts: meta.first_ts,
-                    last_ts: meta.last_ts,
-                    last_assistant_text: meta.last_assistant_text.as_deref(),
-                    raw_path: Some(&locator),
+                &discover::ShallowSession {
+                    session_id: meta.session_id,
+                    source: "claude".into(),
+                    cwd: meta.cwd,
+                    git_branch: meta.git_branch,
+                    first_activity_ms: (meta.first_ts > 0).then_some(meta.first_ts),
+                    last_activity_ms: (meta.last_ts > 0).then_some(meta.last_ts),
+                    last_assistant_text: meta.last_assistant_text,
+                    raw_path: Some(locator.to_string()),
+                    discovery_state: "shallow".into(),
+                    ..Default::default()
                 },
             )?;
         }
@@ -454,7 +455,7 @@ impl<'a> Acquisition<'a> {
         self.measured.validation_bytes += pass.validation_bytes;
         self.progress.revision = head(self.conn)?;
         self.publish(self.conn)?;
-        journal.persist(&locator)?;
+        journal.persist(&locator, self.progress.prompt_generation)?;
         check_capture_cancelled()?;
         write.commit()
     }

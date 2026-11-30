@@ -1,7 +1,9 @@
 //! Stat and content proofs for a provisional transcript generation.
 
-use super::transcript_cursor::{change_time_ns, file_identity, whole_file_cursor};
+use super::transcript_cursor::{change_time_ns, file_identity};
 use super::*;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Version {
@@ -38,14 +40,139 @@ impl Version {
     }
 }
 
-pub(super) fn anchor(
+impl Progress {
+    pub(super) fn new(version: Version, restarting: bool) -> Self {
+        Self {
+            version,
+            prefix: Prefix::default(),
+            restarting,
+            scan_done: false,
+            decoded: false,
+            undecodable: false,
+            records: 0,
+            oversized_records: 0,
+            deferral_overflowed: false,
+            identities: None,
+            records_done: false,
+            complete_order: false,
+            order: None,
+            order_repair: None,
+            order_verified: false,
+            order_started: false,
+            order_done: false,
+            revision: 0,
+            prompt_generation: 0,
+        }
+    }
+
+    pub(super) fn accept_append(&mut self, version: Version) {
+        self.version = version;
+        self.prefix.validation = None;
+        self.scan_done = false;
+        self.records_done = false;
+    }
+}
+
+const RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Prefix {
+    ranges: Vec<Range>,
+    pub(super) validation: Option<AppendProof>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Range {
+    end: u64,
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct AppendProof {
+    observed: Version,
+    next: usize,
+}
+
+pub(super) enum Validation {
+    Pending,
+    Complete,
+    Mismatch,
+}
+
+impl Prefix {
+    pub(super) fn end(&self) -> u64 {
+        self.ranges.last().map_or(0, |range| range.end)
+    }
+
+    pub(super) fn current_version<'a>(&'a self, saved: &'a Version) -> &'a Version {
+        self.validation
+            .as_ref()
+            .map_or(saved, |proof| &proof.observed)
+    }
+
+    pub(super) fn record_through(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        measured: &mut IncrementalPass,
+    ) -> Result<()> {
+        let mut start = self.end();
+        while start < offset {
+            let end = start.saturating_add(RANGE_BYTES).min(offset);
+            let digest = hash_range(path, start, end, measured)?;
+            self.ranges.push(Range { end, digest });
+            start = end;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_next(
+        &mut self,
+        path: &Path,
+        observed: &Version,
+        measured: &mut IncrementalPass,
+    ) -> Result<Validation> {
+        let next = self
+            .validation
+            .as_ref()
+            .filter(|proof| proof.observed == *observed)
+            .map_or(0, |proof| proof.next);
+        let Some(range) = self.ranges.get(next) else {
+            return Ok(Validation::Complete);
+        };
+        let start = next
+            .checked_sub(1)
+            .map_or(0, |prior| self.ranges[prior].end);
+        if hash_range(path, start, range.end, measured)? != range.digest {
+            return Ok(Validation::Mismatch);
+        }
+        self.validation = Some(AppendProof {
+            observed: observed.clone(),
+            next: next + 1,
+        });
+        Ok(Validation::Pending)
+    }
+}
+
+fn hash_range(
     path: &Path,
-    version: &Version,
+    start: u64,
+    end: u64,
     measured: &mut IncrementalPass,
-) -> Result<TranscriptFileCursor> {
-    let (file, bytes) = whole_file_cursor(path)?;
-    version.verify(path)?;
-    measured.bytes_read += bytes;
-    measured.validation_bytes += bytes;
-    Ok(file)
+) -> Result<[u8; 32]> {
+    let mut file = transcript_file::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut remaining = end - start;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    while remaining > 0 {
+        check_capture_cancelled()?;
+        let size = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..size])?;
+        hash.update(&buffer[..size]);
+        remaining -= size as u64;
+    }
+    measured.bytes_read += end - start;
+    measured.validation_bytes += end - start;
+    Ok(hash.finalize().into())
 }

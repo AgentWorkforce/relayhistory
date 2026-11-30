@@ -178,6 +178,7 @@ pub(super) fn writable_schema_is_current(conn: &Connection) -> Result<bool> {
             &mut table,
             &[
                 "claude_pending_order",
+                "claude_pending_prompts",
                 "store_settings",
                 "retention_consumers",
                 "retention_sweep",

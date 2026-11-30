@@ -10,10 +10,29 @@ pub(super) struct Position {
     pub(super) last_rank: i64,
 }
 
-/// The upsert already appends known local ranks in the usual case. Confirm
-/// that these ranks agree with the complete native sequence in bounded units.
-/// A changed sequence or a retained prior generation uses the existing
-/// atomic planner, which also preserves surviving ranks and remote anchors.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Repair {
+    session: String,
+    timestamp: i64,
+    after: i64,
+    next_rank: Option<i64>,
+}
+
+impl Repair {
+    fn new(session: String, timestamp: i64) -> Self {
+        Self {
+            session,
+            timestamp,
+            after: i64::MIN,
+            next_rank: None,
+        }
+    }
+}
+
+/// Fresh local captures own every rank they observed. When record upserts
+/// left a bucket out of order, clear its provisional ranks before assigning
+/// the dense native sequence. Known ranks are unique at every commit. Prior
+/// evidence still goes through the existing planner's atomic anchor checks.
 pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<bool> {
     if !progress.complete_order || progress.order_verified {
         let removed = conn.execute(
@@ -21,22 +40,39 @@ pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) 
              (SELECT position FROM claude_pending_order WHERE locator=?1 LIMIT ?2)",
             params![locator, JSONL_CHUNK_LINES],
         )?;
-        progress.order_done = removed < JSONL_CHUNK_LINES;
+        if removed < JSONL_CHUNK_LINES {
+            progress.order_done = prompts::settle(conn, locator, progress.prompt_generation)?;
+        }
         return Ok(true);
     }
-    if !progress.restarting && verify_batch(conn, locator, progress)? {
-        return Ok(true);
+    if progress.restarting {
+        settle_constrained(conn, locator)?;
+        progress.order_verified = true;
+        return Ok(false);
     }
-    settle_constrained(conn, locator)?;
-    progress.order_done = true;
-    Ok(false)
+    if let Some(mut repair) = progress.order_repair.take() {
+        if repair_batch(conn, locator, &mut repair)? {
+            progress.order = Some(Position {
+                session: repair.session,
+                ts_ms: repair.timestamp,
+                ordinal: i64::MAX,
+                last_rank: 0,
+            });
+        } else {
+            progress.order_repair = Some(repair);
+        }
+    } else {
+        verify_batch(conn, locator, progress)?;
+    }
+    Ok(true)
 }
 
-fn verify_batch(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<bool> {
+fn verify_batch(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<()> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.session_id,p.ts_ms,p.position,e.source_order FROM claude_pending_order p
+        "SELECT p.session_id,p.ts_ms,p.position,e.source_order,e.location
+         FROM claude_pending_order p
          LEFT JOIN session_events e ON e.source='claude' AND e.session_id=p.session_id
-              AND e.event_uid=p.event_uid AND e.ts_ms=p.ts_ms AND e.location='local'
+              AND e.event_uid=p.event_uid AND e.ts_ms=p.ts_ms
          WHERE p.locator=?1 AND (p.session_id,p.ts_ms,p.position)>(?2,?3,?4)
          ORDER BY p.session_id,p.ts_ms,p.position LIMIT ?5",
     )?;
@@ -49,14 +85,21 @@ fn verify_batch(conn: &Connection, locator: &str, progress: &mut Progress) -> Re
     let mut rows = stmt.query(params![locator, session, ts, ordinal, JSONL_CHUNK_LINES])?;
     let mut count = 0;
     while let Some(row) = rows.next()? {
-        let Some(position) = verified_position(row, progress.order.as_ref())? else {
-            return Ok(false);
-        };
-        progress.order = Some(position);
-        count += 1;
+        check_capture_cancelled()?;
+        anyhow::ensure!(
+            row.get::<_, Option<String>>(4)?.as_deref() == Some("local"),
+            "FILE_HISTORY_ORDER_OBSERVATION_CHANGED: a fresh Claude event is no longer local"
+        );
+        if let Some(position) = verified_position(row, progress.order.as_ref())? {
+            progress.order = Some(position);
+            count += 1;
+        } else {
+            progress.order_repair = Some(Repair::new(row.get(0)?, row.get(1)?));
+            return Ok(());
+        }
     }
     progress.order_verified = count < JSONL_CHUNK_LINES;
-    Ok(true)
+    Ok(())
 }
 
 fn verified_position(
@@ -80,6 +123,61 @@ fn verified_position(
         return Ok(None);
     }
     Ok(Some(position))
+}
+
+/// While clearing, next_rank is absent. Assignment begins only once the
+/// entire bucket has been cleared and resumes at the next journal ordinal.
+fn repair_batch(conn: &Connection, locator: &str, repair: &mut Repair) -> Result<bool> {
+    let mut select = conn.prepare_cached(
+        "SELECT position,event_uid FROM claude_pending_order
+         WHERE locator=?1 AND session_id=?2 AND ts_ms=?3 AND position>?4
+         ORDER BY position LIMIT ?5",
+    )?;
+    let mut rows = select.query(params![
+        locator,
+        repair.session,
+        repair.timestamp,
+        repair.after,
+        JSONL_CHUNK_LINES,
+    ])?;
+    let mut update = conn.prepare_cached(
+        "UPDATE session_events SET source_order=?1
+         WHERE source='claude' AND session_id=?2 AND ts_ms=?3 AND event_uid=?4 AND location='local'",
+    )?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        check_capture_cancelled()?;
+        let uid: String = row.get(1)?;
+        anyhow::ensure!(
+            update.execute(params![
+                repair.next_rank,
+                repair.session,
+                repair.timestamp,
+                uid
+            ])? == 1,
+            "FILE_HISTORY_ORDER_OBSERVATION_CHANGED: a fresh Claude event is no longer local"
+        );
+        repair.after = row.get(0)?;
+        repair.next_rank = advance_rank(repair.next_rank)?;
+        count += 1;
+    }
+    if count == JSONL_CHUNK_LINES {
+        return Ok(false);
+    }
+    if repair.next_rank.is_some() {
+        return Ok(true);
+    }
+    repair.after = i64::MIN;
+    repair.next_rank = Some(0);
+    Ok(false)
+}
+
+fn advance_rank(rank: Option<i64>) -> Result<Option<i64>> {
+    rank.map(|rank| {
+        rank.checked_add(1)
+            .context("FILE_HISTORY_SOURCE_ORDER_OVERFLOW")
+    })
+    .transpose()
 }
 
 fn settle_constrained(conn: &Connection, locator: &str) -> Result<()> {

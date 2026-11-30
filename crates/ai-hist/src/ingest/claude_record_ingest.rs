@@ -351,7 +351,7 @@ fn sync_claude_user_history(
         }
         claude_untimed::retire_history_stored_at_zero(conn, time, meta.session_id, raw, current)?;
         if let Some(prompt) = current {
-            insert_history(
+            let inserted = insert_history(
                 conn,
                 &HistoryEntry {
                     event_uid: None,
@@ -364,6 +364,7 @@ fn sync_claude_user_history(
                     timestamp_ms: meta.ts_ms,
                 },
             )?;
+            super::native_order::note_claude_prompt(conn, meta.ts_ms, prompt, inserted != 0);
         }
     }
     Ok((raw_user_text, record_control))

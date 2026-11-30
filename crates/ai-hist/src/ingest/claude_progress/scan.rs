@@ -149,3 +149,21 @@ pub(super) fn scan_slice(
         continuity: (!partial).then(|| fold.finish_continuity(path)).flatten(),
     })
 }
+
+/// Isolate transcript decode and metadata reads in an ordinary source walk.
+#[derive(Debug)]
+pub(in crate::ingest) struct ReadFailure;
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("reading Claude transcript metadata")
+    }
+}
+
+pub(super) fn file_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<CaptureCancelled>() {
+        error
+    } else {
+        error.context(ReadFailure)
+    }
+}

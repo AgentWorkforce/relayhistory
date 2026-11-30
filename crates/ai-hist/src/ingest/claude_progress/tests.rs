@@ -66,7 +66,7 @@ fn write_transcript(path: &Path, count: usize, label: &str) {
             SESSION
         };
         let uid = if n == 2_010 { 1_990 } else { n };
-        let timestamp = if n == 2_010 {
+        let timestamp = if n == 2_010 || (label == "rank-repair" && n == 0) {
             "2026-11-29T18:17:00.000Z"
         } else {
             SAME_TIME
@@ -158,7 +158,11 @@ fn checkpoint(store: &SessionStore, path: &Path) -> Checkpoint {
             "SELECT (SELECT count(*) FROM session_events WHERE source='claude'),
                 EXISTS(SELECT 1 FROM session_hydration_checkpoints WHERE source='claude')
                 OR EXISTS(SELECT 1 FROM session_observations WHERE source='claude'
-                          AND discovery_state='full')",
+                          AND discovery_state='full')
+                OR EXISTS(SELECT 1 FROM session_presences WHERE source='claude'
+                          AND discovery_state='full')
+                OR EXISTS(SELECT 1 FROM sessions WHERE source='claude'
+                          AND COALESCE(discovery_state,'full')='full')",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -495,6 +499,176 @@ fn first_acquisition_preserves_inherited_session_order() {
     cancel(&store, opts.clone(), 7);
     let state = checkpoint(&store, &fixture.path);
     assert!(state.records > 0 && state.events > 0, "{state:?}");
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+fn append_user(path: &Path, uid: &str, text: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "type":"user","sessionId":SESSION, "uuid":uid, "timestamp":SAME_TIME,
+            "message":{"role":"user","content":text}
+        })
+    )
+    .unwrap();
+}
+
+#[test]
+fn first_acquisition_detects_a_middle_rewrite_followed_by_growth() {
+    use std::io::{Seek, SeekFrom};
+
+    for exact in [false, true] {
+        let fixture = Fixture::new();
+        let opts = fixture.options(exact);
+        let store = fixture.store("rewritten");
+        cancel(&store, opts.clone(), 7);
+        let before = checkpoint(&store, &fixture.path);
+        let text = fs::read(&fixture.path).unwrap();
+        let old = b"original 600 ";
+        let offset = text
+            .windows(old.len())
+            .position(|bytes| bytes == old)
+            .unwrap();
+        assert!(offset as u64 > 2 * transcript_cursor::PREFIX_WINDOW_BYTES);
+        assert!(before.records - offset as u64 > 2 * transcript_cursor::PREFIX_WINDOW_BYTES);
+        let original = Version::read(&fixture.path).unwrap();
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&fixture.path)
+                .unwrap();
+            file.seek(SeekFrom::Start(offset as u64)).unwrap();
+            file.write_all(b"rewritten600 ").unwrap();
+        }
+        append_user(&fixture.path, "appended", "new suffix");
+        let modified = Version::read(&fixture.path).unwrap();
+        assert_eq!(original.identity, modified.identity);
+        assert!(modified.size > original.size);
+        let store = fixture.store("rewritten");
+        store.sync(opts.clone()).unwrap();
+        let oracle = fixture.store("oracle");
+        legacy_sync(&oracle, opts);
+        assert_same_evidence(&store, &oracle);
+    }
+}
+
+#[test]
+fn a_large_undecodable_transcript_preserves_the_ordinary_sibling_walk() {
+    let fixture = Fixture::new();
+    let broken = fixture.path.with_file_name("000-broken.jsonl");
+    let mut file = BufWriter::new(fs::File::create(&broken).unwrap());
+    let mut line = vec![0xff; 2_048];
+    line.push(b'\n');
+    for _ in 0..4_200 {
+        file.write_all(&line).unwrap();
+    }
+    drop(file);
+    let healthy = fixture.path.with_file_name("zzz-healthy.jsonl");
+    fs::rename(&fixture.path, &healthy).unwrap();
+
+    let opts = fixture.options(false);
+    let store = fixture.store("damaged");
+    let token = StopToken::new();
+    let stopped = token.clone();
+    let name = broken.clone();
+    transcript_cursor::set_before_commit_hook_for_test(Some(Box::new(move |path| {
+        if path == name {
+            stopped.stop();
+        }
+    })));
+    let reset = StopAtCommit;
+    let result = store.sync(opts.clone().stop(token));
+    drop(reset);
+    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+
+    let result = store.sync(opts.clone());
+    let oracle = fixture.store("oracle");
+    let expected = with_legacy(|| oracle.sync(opts));
+    assert_eq!(result.is_ok(), expected.is_ok());
+    for report in [result.unwrap(), expected.unwrap()] {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { format!("{diagnostic:?}").contains("000-broken.jsonl") }),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    assert!(evidence(&store).len() > 1_000);
+    assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn exact_first_acquisition_stays_shallow_across_reopen_and_order_cancellation() {
+    let fixture = Fixture::new();
+    let opts = fixture.options(true);
+    let store = fixture.store("shallow");
+    cancel(&store, opts.clone(), 7);
+    let state = checkpoint(&store, &fixture.path);
+    assert!(state.records > 0 && !state.completed, "{state:?}");
+    drop(store);
+    let reopened = fixture.store("shallow");
+    assert!(!checkpoint(&reopened, &fixture.path).completed);
+    let token = StopToken::new();
+    let cancel = token.clone();
+    AFTER_ORDER_COMMIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || cancel.stop())));
+    let result = reopened.sync(opts.clone().stop(token));
+    assert!(matches!(result, Err(Error::Cancelled(_))), "{result:?}");
+    assert!(!checkpoint(&reopened, &fixture.path).completed);
+    reopened.sync(opts).unwrap();
+    assert!(checkpoint(&reopened, &fixture.path).completed);
+}
+
+#[test]
+fn fresh_local_order_repair_is_bounded_and_resumable() {
+    let fixture = Fixture::new();
+    write_transcript(&fixture.path, LINES, "rank-repair");
+    append_user(
+        &fixture.path,
+        "turn-0",
+        "moved the first record into the large bucket",
+    );
+    let opts = fixture.options(true);
+    let store = fixture.store("ranks");
+    // One verifier unit, five clearing units, then an assigning unit.
+    let mut bucket_size = 0;
+    for phase in 0..7 {
+        let token = StopToken::new();
+        let cancel = token.clone();
+        AFTER_ORDER_COMMIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || cancel.stop())));
+        let report = store.sync(opts.clone().stop(token));
+        assert!(matches!(report, Err(Error::Cancelled(_))), "{report:?}");
+        let conn = Connection::open(store.db_path()).unwrap();
+        let (total, unknown, duplicates): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT count(*), count(*) FILTER (WHERE source_order IS NULL),
+                count(source_order) - count(DISTINCT source_order)
+             FROM session_events
+             WHERE source='claude' AND ts_ms=(SELECT min(ts_ms) FROM session_events)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        if phase == 0 {
+            bucket_size = total;
+            assert!(bucket_size > 8_000 && bucket_size < 10_000);
+        }
+        assert_eq!(total, bucket_size);
+        let expected = if phase < 6 {
+            (phase * 2_000).min(bucket_size)
+        } else {
+            bucket_size - 2_000
+        };
+        assert_eq!(unknown, expected, "order phase {phase}");
+        assert_eq!(duplicates, 0);
+        assert!(!checkpoint(&store, &fixture.path).completed);
+    }
     store.sync(opts.clone()).unwrap();
     let oracle = fixture.store("oracle");
     legacy_sync(&oracle, opts);

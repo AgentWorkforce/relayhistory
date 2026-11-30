@@ -19,6 +19,7 @@ struct Frame {
     groups: BTreeMap<String, Events>,
     complete: bool,
     journal: Option<Vec<OrderChange>>,
+    prompts: Vec<super::claude_progress::prompts::Note>,
 }
 
 enum OrderChange {
@@ -82,6 +83,7 @@ fn begin_capture<'a>(
             groups: BTreeMap::new(),
             complete: true,
             journal: journal.then(Vec::new),
+            prompts: Vec::new(),
         })
     });
     Ok(Capture {
@@ -217,6 +219,22 @@ pub(super) fn forget(conn: &Connection, source: &str, session: &str, uids: &[Str
     });
 }
 
+/// Record a transcript's own prompt insert while its file is provisional.
+pub(super) fn note_claude_prompt(conn: &Connection, timestamp: i64, prompt: &str, inserted: bool) {
+    FRAMES.with(|frames| {
+        if let Some(frame) = frames.borrow_mut().iter_mut().rev().find(|frame| {
+            frame.conn == std::ptr::from_ref(conn) as usize && frame.journal.is_some()
+        }) {
+            let note = if inserted {
+                super::claude_progress::prompts::Note::Inserted(conn.last_insert_rowid())
+            } else {
+                super::claude_progress::prompts::Note::Retained(timestamp, prompt.to_owned())
+            };
+            frame.prompts.push(note);
+        }
+    });
+}
+
 impl Capture<'_> {
     fn take(&self) -> Option<Frame> {
         FRAMES.with(|frames| {
@@ -231,11 +249,12 @@ impl Capture<'_> {
     /// Save this slice's changes in the same transaction as its evidence and
     /// byte cursor. The first observation of a UID keeps its position, even
     /// when a later record moves its timestamp.
-    pub(super) fn persist(mut self, locator: &str) -> Result<()> {
-        let journal = self
+    pub(super) fn persist(mut self, locator: &str, generation: i64) -> Result<()> {
+        let frame = self
             .take()
-            .and_then(|frame| frame.journal)
-            .unwrap_or_default();
+            .ok_or_else(|| anyhow::anyhow!("Claude journal disappeared"))?;
+        let journal = frame.journal.unwrap_or_default();
+        super::claude_progress::prompts::record(self.conn, locator, generation, frame.prompts)?;
         let mut note = self.conn.prepare_cached(
             "INSERT INTO claude_pending_order(locator,session_id,event_uid,ts_ms)
              VALUES (?1,?2,?3,?4)

@@ -120,8 +120,14 @@ impl ClaudeSyncCtx<'_> {
         }
         // A partial initial walk is owed even when its existing rows would
         // otherwise look like a backfill target or a complete transcript.
-        if self.try_acquire_primary(path, !indexed, misread_as_sidecar)? {
-            return Ok(());
+        match self.try_acquire_primary(path, !indexed, misread_as_sidecar) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) if error.is::<claude_progress::scan::ReadFailure>() => {
+                self.note_read_error(path, known_before, error);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
         if force_reread {
             transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
@@ -222,27 +228,14 @@ impl ClaudeSyncCtx<'_> {
         let mut scan = scan_cursor.claude.clone().unwrap_or_default().scan;
         let scanned = match scan_claude_session_file_resumed(path, &mut scan) {
             Ok(scanned) if scanned.read_nothing_decodable() => {
-                self.walked_every_known_root &= !known_before;
                 transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
-                let error = anyhow::anyhow!(
-                    "could not read claude transcript {}: no record decoded",
-                    path.display()
-                );
-                output::note(format_args!("  [claude-sessions] {error:#}"));
-                self.read_error.get_or_insert(error);
+                self.note_read_error(path, known_before, anyhow::anyhow!("no record decoded"));
                 return Ok(());
             }
             Ok(scanned) => scanned,
+            Err(error) if error.is::<CaptureCancelled>() => return Err(error),
             Err(error) => {
-                if error.is::<CaptureCancelled>() {
-                    return Err(error);
-                }
-                self.walked_every_known_root &= !known_before;
-                output::note(format_args!(
-                    "  [claude-sessions] could not read {}: {error:#}",
-                    path.display()
-                ));
-                self.read_error.get_or_insert(error);
+                self.note_read_error(path, known_before, error);
                 return Ok(());
             }
         };
@@ -273,6 +266,23 @@ impl ClaudeSyncCtx<'_> {
             )?;
         }
         write.commit()
+    }
+
+    fn note_read_error(&mut self, path: &Path, known_before: bool, error: anyhow::Error) {
+        self.walked_every_known_root &= !known_before;
+        provider_diagnostics::provider_diagnostic(provider_diagnostics::ProviderSkip {
+            source: crate::Source::Claude,
+            code: "CLAUDE_TRANSCRIPT_READ_FAILED",
+            subject: None,
+            what: format_args!("could not read Claude transcript {}", path.display()),
+            detail: format_args!("{error:#}"),
+        });
+        self.read_error.get_or_insert_with(|| {
+            error.context(format!(
+                "could not read claude transcript {}",
+                path.display()
+            ))
+        });
     }
 
     fn ingest_primary_session(
