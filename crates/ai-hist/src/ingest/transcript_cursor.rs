@@ -241,6 +241,9 @@ pub(crate) struct ClaudeCursorState {
     /// The metadata walk's position and fold over the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ClaudeScanState>,
+    /// Private state of an unfinished first acquisition of a large primary file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) first_acquisition: Option<super::claude_progress::Progress>,
     /// The continuity walk's position and fold over the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuity: Option<ClaudeContinuityState>,
@@ -955,6 +958,10 @@ pub(crate) struct IncrementalPass {
     /// The file was rewritten while this pass was reading it, so the pass
     /// recorded no cursor and the next one reads the same region again.
     pub superseded: bool,
+    /// More records remain after an internal acquisition slice.
+    pub partial: bool,
+    /// This pass ended at the fully observed newline-terminated boundary.
+    pub complete_order: bool,
 }
 
 #[cfg(test)]

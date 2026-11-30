@@ -28,6 +28,13 @@ fn transcript_unchanged_with_settle(
             locator: &locator,
         },
     )?;
+    if cursor
+        .claude
+        .as_ref()
+        .is_some_and(|claude| claude.first_acquisition.is_some())
+    {
+        return Ok(false);
+    }
     let Some(file) = cursor.file.as_ref() else {
         return Ok(false);
     };

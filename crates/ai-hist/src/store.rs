@@ -1310,6 +1310,19 @@ CREATE TABLE IF NOT EXISTS transcript_cursors (
     updated_ms INTEGER NOT NULL,
     PRIMARY KEY (source, locator)
 );
+-- Observed event identities for a Claude primary transcript's unfinished
+-- first acquisition. Ranks become canonical only after the complete read.
+CREATE TABLE IF NOT EXISTS claude_pending_order (
+    position INTEGER PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'claude' CHECK (source = 'claude'),
+    locator TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    event_uid TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    UNIQUE (locator, session_id, event_uid),
+    FOREIGN KEY (source, locator) REFERENCES transcript_cursors(source, locator) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_claude_pending_order ON claude_pending_order(locator, session_id, ts_ms, position);
 -- Per-inference usage rows read from Grok's process-wide, append-only
 -- `logs/unified.jsonl`. The log is read once, from a byte cursor in
 -- `transcript_cursors`, so these rows are the durable copy: a Grok session

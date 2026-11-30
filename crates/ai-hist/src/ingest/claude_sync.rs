@@ -118,11 +118,40 @@ impl ClaudeSyncCtx<'_> {
         if !transcript_is_readable(path) {
             return self.handle_unreadable_transcript(path, known_before);
         }
+        // A partial initial walk is owed even when its existing rows would
+        // otherwise look like a backfill target or a complete transcript.
+        if self.try_acquire_primary(path, !indexed, misread_as_sidecar)? {
+            return Ok(());
+        }
         if force_reread {
             transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
         }
         self.scanned += 1;
         self.scan_and_ingest(path, known_before, misread_as_sidecar)
+    }
+
+    fn try_acquire_primary(
+        &mut self,
+        path: &Path,
+        new_candidate: bool,
+        misread_as_sidecar: bool,
+    ) -> Result<bool> {
+        if misread_as_sidecar {
+            return Ok(false);
+        }
+        let Some(mut acquired) = claude_progress::acquire(self.conn, path, None, new_candidate)?
+        else {
+            return Ok(false);
+        };
+        let (_claude_write, write) = claude_write_fence::begin_sweep(self.conn)?;
+        acquired.finalize(self.conn, path, true)?;
+        self.upsert_primary(path, &acquired.meta, false, misread_as_sidecar)?;
+        self.holding_records |= !acquired.records.in_progress.is_empty();
+        self.finish_primary(path, &acquired.meta, false, acquired.continuity)?;
+        check_capture_cancelled()?;
+        write.commit()?;
+        self.scanned += 1;
+        Ok(true)
     }
 
     fn is_misread_as_sidecar(&self, path: &Path) -> Result<bool> {
@@ -255,6 +284,27 @@ impl ClaudeSyncCtx<'_> {
         misread_as_sidecar: bool,
         write: &mut SweepWrite<'_>,
     ) -> Result<()> {
+        self.upsert_primary(path, meta, scan_superseded, misread_as_sidecar)?;
+        let pass = incremental::ingest_claude_transcript_at_locator_batched(
+            self.conn,
+            path,
+            None,
+            Some(&mut || write.record()),
+        )?;
+        self.holding_records |= !pass.in_progress.is_empty();
+        if scan_superseded {
+            transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
+        }
+        self.finish_primary(path, meta, scan_superseded, continuity)
+    }
+
+    fn upsert_primary(
+        &self,
+        path: &Path,
+        meta: &ClaudeSessionMeta,
+        scan_superseded: bool,
+        misread_as_sidecar: bool,
+    ) -> Result<()> {
         if misread_as_sidecar || claude_delegation_cites(self.conn, path)? {
             retract_claude_delegation_evidence(self.conn, path)?;
         }
@@ -274,16 +324,16 @@ impl ClaudeSyncCtx<'_> {
         if !scan_superseded {
             set_claude_first_prompt(self.conn, meta, path)?;
         }
-        let pass = incremental::ingest_claude_transcript_at_locator_batched(
-            self.conn,
-            path,
-            None,
-            Some(&mut || write.record()),
-        )?;
-        self.holding_records |= !pass.in_progress.is_empty();
-        if scan_superseded {
-            transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
-        }
+        Ok(())
+    }
+
+    fn finish_primary(
+        &mut self,
+        path: &Path,
+        meta: &ClaudeSessionMeta,
+        scan_superseded: bool,
+        continuity: Option<crate::continuity::ContinuityEvidence>,
+    ) -> Result<()> {
         record_claude_remote_relationship(self.conn, meta, true)?;
         if !scan_superseded {
             crate::continuity::capture_folded(self.conn, path, continuity)?;

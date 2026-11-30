@@ -604,8 +604,14 @@ and size, not image semantics or visual redaction.
 The capture matrix above remains the evidence contract. Embedders can now retain
 exact watcher paths through `SyncOptions::paths` and reconcile provider-owned
 watch roots with a resumable `Reconciliation` round. Primary Claude/Codex JSONL
-uses durable byte cursors without global stamp-map work; sidecar and provider DB
-inputs retain their existing acquisition boundaries. This does not broaden
+uses durable byte cursors without global stamp-map work. During first acquisition
+of a large Claude primary transcript, ordinary and exact-path sync commit
+validated metadata and records in resumable batches. The record checkpoint commits
+with the evidence it describes. Native order can be settled in batches once the
+whole transcript has been observed. Exact acquisition publishes its completion
+checkpoint after those batches finish. Existing shared evidence can require
+atomic order reconciliation. Sidecar and provider database inputs retain their
+existing acquisition boundaries. This does not broaden
 selected-only consent or replace the full destination-repair audit. See
 [sourcing SDK scheduling](../sourcing-sdk.md#incremental-embedder-scheduling)
 for the per-input limitations and continuity recovery cadence.

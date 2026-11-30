@@ -15,6 +15,7 @@ mod entry;
 #[cfg(test)]
 use entry::hydrate_session_at_with_roots_connectors_and_claude_snapshot;
 pub(crate) use entry::{hydrate_local_session_on, hydrate_session_at_with_roots_and_connectors};
+mod claude;
 mod continuity;
 mod cursor_hydrate;
 mod grok_log;
@@ -615,6 +616,7 @@ fn commit_local_pass(
         local_observation,
     } = pass;
     super::check_capture_cancelled()?;
+    let first_claude = claude::prepare_first_exact(conn, options, snapshot, previous_parser)?;
     // Unchecked because the connection may be shared with the caller (see
     // `hydrate_local_session_on`); it is in autocommit, so this is the same
     // IMMEDIATE transaction an owned connection would open.
@@ -657,6 +659,7 @@ fn commit_local_pass(
         path: snapshot.path.as_deref(),
         claude_subagents: &snapshot.claude_subagents,
         claude_snapshot: snapshot.claude_transcript.as_ref(),
+        first_claude,
         devin_session: snapshot.devin_session.as_ref(),
         provider_session: snapshot.provider_session.as_ref(),
         cursor: &mut cursor,
@@ -2155,6 +2158,7 @@ pub(crate) struct SelectedIngest<'a> {
     pub(crate) path: Option<&'a Path>,
     pub(crate) claude_subagents: &'a [ClaudeSubagentEvidence],
     pub(crate) claude_snapshot: Option<&'a ClaudeTranscriptSnapshot>,
+    first_claude: Option<super::claude_progress::Acquired>,
     pub(crate) devin_session: Option<&'a crate::ingest::devin::DevinSession>,
     /// Read by provider-owned selected parsers.
     pub(crate) provider_session: Option<&'a crate::providers::AcquiredSession>,
@@ -2214,17 +2218,7 @@ fn ingest_selected(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
 }
 
 pub(crate) fn ingest_selected_claude(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
-    let path = ctx.file()?;
-    ingest_claude(
-        ctx.conn,
-        ctx.options,
-        path,
-        ctx.claude_subagents,
-        ctx.claude_snapshot,
-        ctx.cursor,
-        ctx.parser_upgrade,
-    )
-    .map(|outcome| (outcome, Vec::new(), None))
+    claude::ingest(ctx).map(|outcome| (outcome, Vec::new(), None))
 }
 
 pub(crate) fn ingest_selected_cursor(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
@@ -2315,136 +2309,6 @@ pub(crate) fn ingest_selected_devin(ctx: SelectedIngest<'_>) -> Result<SelectedI
         Vec::new(),
         None,
     ))
-}
-
-fn ingest_claude(
-    conn: &Connection,
-    options: &HydrateSessionOptions,
-    path: &Path,
-    subagents: &[ClaudeSubagentEvidence],
-    snapshot: Option<&ClaudeTranscriptSnapshot>,
-    cursor: &mut TranscriptCursorState,
-    parser_upgrade: bool,
-) -> Result<IngestOutcome> {
-    let exact = super::path_capture::capturing_exact_paths()
-        .then(|| crate::continuity::CaptureScope::begin(conn, "claude", path))
-        .transpose()?;
-
-    // Resumed from the same cursor document the record walk uses, so a
-    // hydration of a transcript that grew by a kilobyte reads a kilobyte in
-    // total. Skipped entirely when the hook already handed over the bytes:
-    // there is nothing to resume from and nothing to read.
-    let mut scan = cursor.claude.clone().unwrap_or_default().scan;
-    let (meta, scanned_bytes, scan_validation, scan_superseded, scan_continuity) = match snapshot {
-        Some(snapshot) => (snapshot.meta(), 0, 0, false, None),
-        None => {
-            let pass = scan_claude_session_file_resumed(path, &mut scan)?;
-            (
-                pass.meta,
-                pass.bytes_read,
-                pass.validation_bytes,
-                pass.superseded,
-                pass.continuity,
-            )
-        }
-    };
-    let meta = claude_catalog_identity(meta, &options.session_id)?;
-    // The selected transcript is the session's own, so it is no delegation's
-    // evidence; see `retract_claude_delegation_evidence`. One indexed probe
-    // when nothing cites it, which is every transcript the current build read.
-    if crate::ingest::claude_delegation_cites(conn, path)? {
-        crate::ingest::retract_claude_delegation_evidence(conn, path)?;
-    }
-    upsert_session(
-        conn,
-        &SessionCatalogRow {
-            session_id: &meta.session_id,
-            source: "claude",
-            cwd: meta.cwd.as_deref(),
-            git_branch: meta.git_branch.as_deref(),
-            first_ts: meta.first_ts,
-            last_ts: meta.last_ts,
-            last_assistant_text: meta.last_assistant_text.as_deref(),
-            raw_path: Some(&path.to_string_lossy()),
-        },
-    )?;
-    // The fold above walked the whole transcript, so its first prompt is the
-    // catalog's, null included -- unless the file was rewritten under the
-    // walk, in which case the fold describes no generation that exists and
-    // the next pass, which rescans, settles it.
-    if !scan_superseded {
-        crate::ingest::set_claude_first_prompt(conn, &meta, path)?;
-    }
-    let mut outcome = IngestOutcome {
-        bytes_read: scanned_bytes as i64,
-        validation_bytes: scan_validation as i64,
-        // The metadata walk is a walk like any other: if the file moved under
-        // it, this hydration says so.
-        superseded: scan_superseded,
-        ..Default::default()
-    };
-    match snapshot {
-        // The hook's bytes, parsed once — and a cursor recorded over exactly
-        // them. Writing none left the file looking never-read: the sweep and
-        // the next hook both decide "unchanged" from the cursor, so every one
-        // of them re-read a transcript the hook had already indexed. The
-        // offset is the snapshot's length, not the file's: if the file grew
-        // after the hook captured it, the next pass resumes at the tail rather
-        // than claiming bytes nobody parsed.
-        Some(snapshot) => ingest_claude_hook_snapshot(conn, path, snapshot, cursor)?,
-        None => {
-            // The record walk reads the file's session from this pass's fold
-            // and keeps it on the `cursor.claude` it rewrites.
-            cursor.claude.get_or_insert_with(Default::default).scan = scan;
-            outcome.absorb(incremental::ingest_claude_transcript_incremental(
-                conn, path, None, cursor,
-            )?);
-        }
-    }
-    continuity::capture_claude(
-        conn,
-        options,
-        path,
-        &meta,
-        exact,
-        snapshot,
-        (scan_superseded, scan_continuity),
-    )?;
-    // The snapshot already walked and parsed these sidecars to stamp them, so
-    // this pass indexes that evidence instead of finding it a second time.
-    // Each sidecar carries its own locator-keyed cursor, so one that grows
-    // does not drag the parent transcript through a re-parse. A parser
-    // upgrade re-reads each sidecar from byte zero like the parent: a cursor
-    // the older parser committed would skip the records the new one stores.
-    // The sidecar's own cursor says which generation committed it, so a
-    // sidecar a root-only hydration left unread after the upgrade restarts
-    // too, on whichever later pass reaches it.
-    for evidence in subagents {
-        super::check_capture_cancelled()?;
-        restart_stale_claude_sidecar_record_walk(conn, &evidence.path, parser_upgrade)?;
-        outcome.absorb_outcome(ingest_claude_subagent(conn, &options.session_id, evidence)?);
-    }
-    Ok(outcome)
-}
-
-/// The transcript's session identity, which must be the catalog row's.
-fn claude_catalog_identity(
-    meta: Option<ClaudeSessionMeta>,
-    session_id: &str,
-) -> Result<ClaudeSessionMeta> {
-    let meta = meta.ok_or_else(|| {
-        hydration_error(
-            "SESSION_SOURCE_MISMATCH",
-            "Claude transcript has no session identity",
-        )
-    })?;
-    if meta.session_id != session_id {
-        return Err(hydration_error(
-            "SESSION_SOURCE_MISMATCH",
-            "Claude transcript identity does not match the catalog row",
-        ));
-    }
-    Ok(meta)
 }
 
 /// Index the hook's transcript bytes and record a cursor over exactly them.
@@ -4236,15 +4100,23 @@ mod tests {
                 stop
             },
             || {
-                ingest_claude(
-                    &tx,
-                    &options("claude", "cancel-session"),
-                    &transcript,
-                    &[],
-                    None,
-                    &mut cursor,
-                    false,
-                )
+                let request = options("claude", "cancel-session");
+                let target = catalog_target(&tx, &request)?;
+                claude::ingest(SelectedIngest {
+                    conn: &tx,
+                    options: &request,
+                    target: &target,
+                    path: Some(&transcript),
+                    claude_subagents: &[],
+                    claude_snapshot: None,
+                    first_claude: None,
+                    devin_session: None,
+                    provider_session: None,
+                    cursor: &mut cursor,
+                    parser_upgrade: false,
+                    records: 0,
+                    opencode_layout: None,
+                })
             },
         )
         .unwrap_err();
@@ -4445,6 +4317,7 @@ mod tests {
             path: snapshot.path.as_deref(),
             claude_subagents: &snapshot.claude_subagents,
             claude_snapshot: snapshot.claude_transcript.as_ref(),
+            first_claude: None,
             devin_session: snapshot.devin_session.as_ref(),
             provider_session: snapshot.provider_session.as_ref(),
             cursor: &mut cursor,

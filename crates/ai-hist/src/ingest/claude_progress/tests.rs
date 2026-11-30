@@ -1,0 +1,502 @@
+use super::*;
+use crate::{Error, ProviderRoots, SessionStore, Source, StopToken, StoreOptions, SyncOptions};
+use std::cell::Cell;
+use std::io::{BufWriter, Write};
+
+const SESSION: &str = "synthetic";
+const LINES: usize = 8_200;
+const SAME_TIME: &str = "2026-11-29T18:16:00.000Z";
+
+struct Fixture {
+    home: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/p");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{SESSION}.jsonl"));
+        write_transcript(&path, LINES, "original");
+        assert!(fs::metadata(&path).unwrap().len() > cold_read::CAPTURE_MAX_BYTES);
+        Self { home, path }
+    }
+
+    fn store(&self, name: &str) -> SessionStore {
+        open_store(self.home.path(), name)
+    }
+
+    fn options(&self, exact: bool) -> SyncOptions {
+        options(&self.path, exact)
+    }
+}
+
+fn open_store(home: &Path, name: &str) -> SessionStore {
+    // Keep full-sweep state sidecars isolated between actual and oracle.
+    let dir = home.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    SessionStore::open(
+        StoreOptions::default()
+            .db_path(dir.join("history.db"))
+            .roots(ProviderRoots::from_home(
+                home.to_path_buf(),
+                home.join("opencode.db"),
+            )),
+    )
+    .unwrap()
+}
+
+fn options(path: &Path, exact: bool) -> SyncOptions {
+    let opts = SyncOptions::default().sources([Source::Claude]);
+    if exact {
+        opts.paths([path.to_path_buf()])
+    } else {
+        opts
+    }
+}
+
+fn write_transcript(path: &Path, count: usize, label: &str) {
+    let mut file = BufWriter::new(fs::File::create(path).unwrap());
+    let payload = "x".repeat(920);
+    for n in 0..count {
+        let session = if label == "mixed" && n < 2_400 {
+            "parent"
+        } else {
+            SESSION
+        };
+        let uid = if n == 2_010 { 1_990 } else { n };
+        let timestamp = if n == 2_010 {
+            "2026-11-29T18:17:00.000Z"
+        } else {
+            SAME_TIME
+        };
+        let record = match n {
+            // A signature-only opening at the slice boundary needs the
+            // next record before the parser can decide whether it stands alone.
+            1_999 => json!({
+                "type":"assistant","sessionId":session,"uuid":"stream-opening","timestamp":timestamp,
+                "message":{"id":"stream","role":"assistant","model":"claude-opus-4",
+                           "stop_reason":null,"content":[{"type":"thinking","signature":"signed"}]}
+            }),
+            2_000 => json!({
+                "type":"assistant","sessionId":session,"uuid":"stream-text","timestamp":timestamp,
+                "message":{"id":"stream","role":"assistant","model":"claude-opus-4",
+                           "stop_reason":"end_turn","content":[{"type":"text","text":"stream text"}]}
+            }),
+            3_999 | 4_001 => json!({
+                "type":"user","sessionId":session,"uuid":format!("result-{n}"),"timestamp":timestamp,
+                "message":{"role":"user","content":[{"type":"tool_result",
+                            "tool_use_id":"repeat-call","content":format!("result {n}")}]}
+            }),
+            _ => json!({
+                "type":"user","sessionId":session,"uuid":format!("turn-{uid}"),
+                "timestamp":timestamp,"cwd":"/synthetic/project",
+                "message":{"role":"user","content":format!("{label} {n} {payload}")}
+            }),
+        };
+        writeln!(file, "{record}").unwrap();
+    }
+}
+
+struct StopAtCommit;
+
+impl StopAtCommit {
+    fn install(action: impl FnOnce() + 'static, ordinal: usize) -> Self {
+        let remaining = Cell::new(ordinal);
+        let action = std::cell::RefCell::new(Some(action));
+        transcript_cursor::set_before_commit_hook_for_test(Some(Box::new(move |candidate| {
+            if candidate.file_stem().is_none_or(|stem| stem != SESSION) {
+                return;
+            }
+            let left = remaining.get().saturating_sub(1);
+            remaining.set(left);
+            if left == 0 {
+                if let Some(action) = action.borrow_mut().take() {
+                    action();
+                }
+            }
+        })));
+        Self
+    }
+}
+
+impl Drop for StopAtCommit {
+    fn drop(&mut self) {
+        transcript_cursor::set_before_commit_hook_for_test(None);
+    }
+}
+
+fn cancel(store: &SessionStore, opts: SyncOptions, ordinal: usize) {
+    let token = StopToken::new();
+    let observer = token.clone();
+    let _stop = StopAtCommit::install(move || observer.stop(), ordinal);
+    assert!(matches!(
+        store.sync(opts.stop(token)),
+        Err(Error::Cancelled(_))
+    ));
+}
+
+#[derive(Debug)]
+struct Checkpoint {
+    metadata: u64,
+    records: u64,
+    events: i64,
+    completed: bool,
+}
+
+fn checkpoint(store: &SessionStore, path: &Path) -> Checkpoint {
+    let conn = Connection::open(store.db_path()).unwrap();
+    let cursor = load_cursor(&conn, &locator_key(&path.to_string_lossy())).unwrap();
+    let metadata = cursor
+        .claude
+        .and_then(|claude| claude.scan)
+        .and_then(|scan| scan.file)
+        .map_or(0, |file| file.offset);
+    let (events, completed) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM session_events WHERE source='claude'),
+                EXISTS(SELECT 1 FROM session_hydration_checkpoints WHERE source='claude')
+                OR EXISTS(SELECT 1 FROM session_observations WHERE source='claude'
+                          AND discovery_state='full')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let indexed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session_events_fts_docsize",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        events, indexed,
+        "WAL units must publish the events and FTS together"
+    );
+    Checkpoint {
+        metadata,
+        records: cursor.file.map_or(0, |file| file.offset),
+        events,
+        completed,
+    }
+}
+
+fn evidence(store: &SessionStore) -> Vec<Vec<rusqlite::types::Value>> {
+    let conn = Connection::open(store.db_path()).unwrap();
+    let mut all = Vec::new();
+    for sql in [
+        "SELECT session_id, event_uid, ts_ms, source_order, length(text), substr(text,1,45),
+                call_index, event_index FROM session_events
+         ORDER BY session_id, ts_ms, COALESCE(source_order,id), id",
+        "SELECT session_id, marker_uid, kind, ts_ms, message_id, payload_json FROM session_markers
+         ORDER BY session_id, marker_uid, kind",
+        "SELECT session_id, timestamp_ms, length(prompt), substr(prompt,1,45) FROM history ORDER BY timestamp_ms, prompt",
+    ] {
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        all.extend(
+            statement
+                .query_map([], |row| {
+                    (0..columns).map(|column| row.get(column)).collect()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap(),
+        );
+    }
+    all
+}
+
+fn assert_same_evidence(actual: &SessionStore, oracle: &SessionStore) {
+    let actual = evidence(actual);
+    let expected = evidence(oracle);
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert_eq!(actual, expected);
+    }
+}
+
+fn with_legacy<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            USE_LEGACY.set(false);
+        }
+    }
+    let _restore = Restore;
+    USE_LEGACY.set(true);
+    run()
+}
+
+fn legacy_sync(store: &SessionStore, opts: SyncOptions) {
+    with_legacy(|| store.sync(opts).unwrap());
+}
+
+#[test]
+fn first_acquisition_advances_across_cancellation_and_reopen() {
+    for exact in [false, true] {
+        let fixture = Fixture::new();
+        let opts = fixture.options(exact);
+        let mut previous_metadata = 0;
+        for _ in 0..3 {
+            let store = fixture.store("interrupted");
+            cancel(&store, opts.clone(), 2);
+            let state = checkpoint(&store, &fixture.path);
+            assert!(state.metadata > previous_metadata, "{exact}: {state:?}");
+            assert_eq!(state.records, 0, "{exact}: {state:?}");
+            assert_eq!(state.events, 0);
+            assert!(!state.completed);
+            previous_metadata = state.metadata;
+        }
+
+        let store = fixture.store("interrupted");
+        cancel(&store, opts.clone(), 4);
+        let first = checkpoint(&store, &fixture.path);
+        assert!(first.records > 0 && first.events > 0, "{exact}: {first:?}");
+        assert!(!first.completed);
+        let store = fixture.store("interrupted");
+        cancel(&store, opts.clone(), 2);
+        let second = checkpoint(&store, &fixture.path);
+        assert!(
+            second.records > first.records && second.events > first.events,
+            "{exact}: {second:?}"
+        );
+        assert!(!second.completed);
+
+        let report = store.sync(opts.clone()).unwrap();
+        assert!(report.swept);
+        let oracle = fixture.store("oracle");
+        legacy_sync(&oracle, opts.clone());
+        assert_same_evidence(&store, &oracle);
+
+        // Finished, resumed and exact acquisition must all append the same
+        // native record (including an equal-time event and its order state).
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.path)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user","sessionId":SESSION,
+            "uuid":"appended","timestamp":SAME_TIME,
+            "message":{"role":"user","content":"appended"}})
+        )
+        .unwrap();
+        store.sync(opts.clone()).unwrap();
+        legacy_sync(&oracle, opts);
+        assert_same_evidence(&store, &oracle);
+    }
+}
+
+#[test]
+fn first_acquisition_can_resume_a_cancelled_order_batch() {
+    let fixture = Fixture::new();
+    let store = fixture.store("order");
+    let opts = fixture.options(true);
+    for expected in [2_000, 4_000] {
+        let token = StopToken::new();
+        let observer = token.clone();
+        AFTER_ORDER_COMMIT
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(move || observer.stop())));
+        assert!(matches!(
+            store.sync(opts.clone().stop(token)),
+            Err(Error::Cancelled(_))
+        ));
+
+        let conn = Connection::open(store.db_path()).unwrap();
+        let cursor = load_cursor(&conn, &locator_key(&fixture.path.to_string_lossy())).unwrap();
+        let state = cursor.claude.unwrap().first_acquisition.unwrap();
+        let position = state.order.unwrap();
+        assert_eq!(position.last_rank, expected);
+        assert!(!state.order_done);
+        assert!(!checkpoint(&store, &fixture.path).completed);
+    }
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn first_acquisition_resumes_after_append_then_truncation() {
+    let fixture = Fixture::new();
+    let opts = fixture.options(false);
+    let store = fixture.store("interrupted");
+    cancel(&store, opts.clone(), 7);
+    let first = checkpoint(&store, &fixture.path);
+    assert!(first.records > 0 && first.events > 0, "{first:?}");
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"user","sessionId":SESSION,
+        "uuid":"appended","timestamp":SAME_TIME,
+        "message":{"role":"user","content":"appended"}})
+    )
+    .unwrap();
+    drop(file);
+    cancel(&store, opts.clone(), 3);
+    let appended = checkpoint(&store, &fixture.path);
+    assert!(appended.records > first.records, "{appended:?}");
+
+    // Cut through the unacquired suffix. Bytes recorded before the cut
+    // are still genuine historical events, but the old fold described a
+    // length that no longer exists and must not certify this generation.
+    let truncated = fs::read(&fixture.path)
+        .unwrap()
+        .split_inclusive(|byte| *byte == b'\n')
+        .take(6_000)
+        .map(<[u8]>::len)
+        .sum::<usize>();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture.path)
+        .unwrap()
+        .set_len(truncated as u64)
+        .unwrap();
+    cancel(&store, opts.clone(), 2);
+    let restarted = checkpoint(&store, &fixture.path);
+    assert!(
+        restarted.metadata > 0 && restarted.metadata < appended.metadata,
+        "{restarted:?}"
+    );
+    assert_eq!(restarted.records, 0);
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn first_acquisition_restarts_after_a_process_exits_mid_transaction() {
+    const CHILD_HOME: &str = "AI_HIST_TEST_CLAUDE_PROGRESS_CRASH_HOME";
+    const EXITED_DURING_WRITE: i32 = 47;
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        let home = PathBuf::from(home);
+        let path = home.join(format!(".claude/projects/p/{SESSION}.jsonl"));
+        let store = open_store(&home, "crash");
+        let _stop = StopAtCommit::install(|| std::process::exit(EXITED_DURING_WRITE), 7);
+        store.sync(options(&path, true)).unwrap();
+        panic!("child reached full capture without crashing");
+    }
+
+    let fixture = Fixture::new();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name =
+        format!("{module}::first_acquisition_restarts_after_a_process_exits_mid_transaction");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD_HOME, fixture.home.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(EXITED_DURING_WRITE));
+    let store = fixture.store("crash");
+    let before = checkpoint(&store, &fixture.path);
+    assert!(before.records > 0 && before.events > 0, "{before:?}");
+    assert!(!before.completed);
+    let conn = Connection::open(store.db_path()).unwrap();
+    let pending: i64 = conn
+        .query_row("SELECT count(*) FROM claude_pending_order", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        pending, before.events,
+        "the open SQL chunk must roll back with its order"
+    );
+    drop(conn);
+
+    let opts = fixture.options(true);
+    cancel(&store, opts.clone(), 2);
+    let after_crash = checkpoint(&store, &fixture.path);
+    assert!(after_crash.records > before.records, "{after_crash:?}");
+    assert!(after_crash.events > before.events, "{after_crash:?}");
+    assert!(!after_crash.completed);
+
+    // Rotate to a new inode without losing the committed historical prefix.
+    // The replacement retains all already acquired lines, with additional
+    // records after them. No cursor for the old inode may certify the new one.
+    let old_inode = Version::read(&fixture.path).unwrap().identity;
+    let replacement = fixture.path.with_extension("replacement");
+    fs::copy(&fixture.path, &replacement).unwrap();
+    fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    fs::rename(&replacement, &fixture.path).unwrap();
+    #[cfg(unix)]
+    assert_ne!(Version::read(&fixture.path).unwrap().identity, old_inode);
+    #[cfg(not(unix))]
+    let _ = old_inode;
+
+    cancel(&store, opts.clone(), 2);
+    let restarted = checkpoint(&store, &fixture.path);
+    assert!(
+        restarted.metadata > 0 && restarted.metadata < before.metadata,
+        "{restarted:?}"
+    );
+    assert_eq!(restarted.records, 0);
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn first_acquisition_recovers_an_interrupted_older_sweep() {
+    let fixture = Fixture::new();
+    let opts = fixture.options(false);
+    let store = fixture.store("legacy-interrupted");
+    let after_metadata = std::rc::Rc::new(Cell::new(false));
+    {
+        let scanned = after_metadata.clone();
+        let _stop = StopAtCommit::install(move || scanned.set(true), 1);
+        let checks = Cell::new(0);
+        let result = with_legacy(|| {
+            with_capture_stop(
+                move || {
+                    if !after_metadata.get() {
+                        return false;
+                    }
+                    checks.set(checks.get() + 1);
+                    checks.get() > 2_100
+                },
+                || Ok(store.sync(opts.clone())),
+            )
+        });
+        assert!(result.unwrap_err().is::<CaptureCancelled>());
+    }
+    let older = checkpoint(&store, &fixture.path);
+    assert!(
+        older.metadata > 0 && older.events > 0 && older.records == 0,
+        "{older:?}"
+    );
+    cancel(&store, opts.clone(), 7);
+    let current = checkpoint(&store, &fixture.path);
+    assert!(current.records > 0, "{current:?}");
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn first_acquisition_preserves_inherited_session_order() {
+    let fixture = Fixture::new();
+    write_transcript(&fixture.path, LINES, "mixed");
+    let opts = fixture.options(true);
+    let store = fixture.store("mixed");
+    cancel(&store, opts.clone(), 7);
+    let state = checkpoint(&store, &fixture.path);
+    assert!(state.records > 0 && state.events > 0, "{state:?}");
+    store.sync(opts.clone()).unwrap();
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}

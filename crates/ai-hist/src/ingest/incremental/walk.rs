@@ -30,9 +30,19 @@ pub(super) struct ClaudeIncrementalWalk<'a> {
 }
 
 impl ClaudeIncrementalWalk<'_> {
-    pub(super) fn read_lines(&mut self) -> Result<()> {
+    pub(super) fn read_lines(&mut self, bounded: bool) -> Result<()> {
         let mut line = String::new();
+        let start = self.reader.start_offset();
+        let mut lines = 0;
         loop {
+            if bounded
+                && super::super::claude_progress::slice_limit(lines, self.reader.position() - start)
+                && self.held.as_ref().is_none_or(|held| held.offset > start)
+            {
+                self.pass.partial = true;
+                break;
+            }
+            lines += 1;
             if !self.take_line(&mut line)? {
                 break;
             }
