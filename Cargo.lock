@@ -36,6 +36,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "fs4",
+ "kqueue",
  "libc",
  "notify",
  "rmpv",

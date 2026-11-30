@@ -153,6 +153,15 @@ pub(super) struct FsWatch {
     /// Every root and the depth it asked for, shared with the event
     /// callback so it can drop what the backend over-delivered.
     depth: Arc<Mutex<Vec<WatchRoot>>>,
+    /// macOS: kqueue directory watches that report a new file in well under
+    /// a millisecond, where FSEvents takes 14-19 ms; see `kqueue_dirs`.
+    /// `None` when kqueue could not be brought up -- FSEvents alone still
+    /// covers everything.
+    #[cfg(target_os = "macos")]
+    dirs: Option<super::kqueue_dirs::KqueueDirs>,
+    /// The ledger, for tests to see which source reported what.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) reported: Arc<super::kqueue_dirs::Reported>,
 }
 
 impl FsWatch {
@@ -264,6 +273,12 @@ impl FsWatch {
             changed += 1;
         }
         let attached = self.retry_pending();
+        // The backstop is also when directories created outside any watched
+        // one, and roots attached just now, get a kqueue watch.
+        #[cfg(target_os = "macos")]
+        if let Some(dirs) = &self.dirs {
+            dirs.refresh();
+        }
         changed + attached
     }
 
@@ -305,7 +320,7 @@ impl FsWatch {
 /// that does not exist is not an error — it becomes `pending`.
 pub(super) fn attach(
     roots: &[WatchRoot],
-    on_change: impl Fn(ChangeScope) + Send + 'static,
+    on_change: impl Fn(ChangeScope) + Send + Sync + 'static,
     on_registration_lost: impl Fn() + Send + 'static,
     on_error: impl Fn(anyhow::Error) + Send + 'static,
 ) -> Result<FsWatch> {
@@ -324,6 +339,16 @@ pub(super) fn attach(
     let depth_for_events = depth.clone();
     let stale: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
     let stale_for_events = stale.clone();
+    // Shared with the macOS kqueue thread, which reports new files through it.
+    let on_change: Arc<dyn Fn(ChangeScope) + Send + Sync> = Arc::new(on_change);
+    #[cfg(target_os = "macos")]
+    let on_new_file = on_change.clone();
+    // The files kqueue reported, so this callback can drop its own later
+    // report of the same write; see `kqueue_dirs::Reported`.
+    #[cfg(target_os = "macos")]
+    let reported = Arc::new(super::kqueue_dirs::Reported::default());
+    #[cfg(target_os = "macos")]
+    let reported_for_events = reported.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let event = match event {
             Ok(event) => event,
@@ -371,6 +396,13 @@ pub(super) fn attach(
             // long enough to miss a whole session.
             on_registration_lost();
         }
+        #[cfg(target_os = "macos")]
+        if matched
+            .as_ref()
+            .is_some_and(|scope| reported_for_events.repeats(&event, scope))
+        {
+            return;
+        }
         if let Some(scope) = matched {
             on_change(scope);
         }
@@ -387,6 +419,10 @@ pub(super) fn attach(
             pending.push(root);
         }
     }
+    // Started once the roots are resolved and published to `depth`, so it
+    // plans against the spellings the FSEvents callback matches.
+    #[cfg(target_os = "macos")]
+    let dirs = super::kqueue_dirs::KqueueDirs::spawn(depth.clone(), reported.clone(), on_new_file).ok();
     Ok(FsWatch {
         watcher,
         watched,
@@ -394,6 +430,10 @@ pub(super) fn attach(
         recovering: HashSet::new(),
         stale,
         depth,
+        #[cfg(target_os = "macos")]
+        dirs,
+        #[cfg(all(test, target_os = "macos"))]
+        reported,
     })
 }
 
@@ -457,12 +497,21 @@ fn root_identity(path: &Path) -> Option<RootIdentity> {
 /// The count is the only way to state the property that matters here from
 /// outside: a live root must not be registered again on every backstop
 /// tick.
+/// Per registered path, so tests attaching their own roots in parallel do
+/// not count each other's.
 #[cfg(test)]
-pub(super) fn registrations() -> usize {
-    REGISTRATIONS.load(std::sync::atomic::Ordering::Relaxed)
+pub(super) fn registrations(path: &Path) -> usize {
+    REGISTRATIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .copied()
+        .unwrap_or(0)
 }
 
-static REGISTRATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static REGISTRATIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 fn remember_root(depth: &Mutex<Vec<WatchRoot>>, root: &WatchRoot) {
     let mut known = depth.lock().unwrap_or_else(PoisonError::into_inner);
@@ -496,8 +545,13 @@ fn register_resolved(watcher: &mut notify::RecommendedWatcher, root: &WatchRoot)
         WatchDepth::Directory | WatchDepth::File => RecursiveMode::NonRecursive,
     };
     let registered = watcher.watch(target, mode).is_ok();
+    #[cfg(test)]
     if registered {
-        REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *REGISTRATIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(target.to_path_buf())
+            .or_default() += 1;
     }
     registered
 }
