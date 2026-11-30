@@ -21,6 +21,8 @@ pub(super) struct Progress {
     #[serde(default)]
     prefix: Prefix,
     restarting: bool,
+    #[serde(default)]
+    resetting_order: bool,
     scan_done: bool,
     decoded: bool,
     undecodable: bool,
@@ -30,6 +32,10 @@ pub(super) struct Progress {
     identities: Option<Identities>,
     records_done: bool,
     complete_order: bool,
+    /// Whether the first record transaction inherited canonical events.
+    /// Older cursors fall back to their restart flag.
+    #[serde(default)]
+    order_constrained: Option<bool>,
     order: Option<order::Position>,
     #[serde(default)]
     order_repair: Option<order::Repair>,
@@ -102,7 +108,7 @@ fn restart(
     let mut progress = Progress::new(version, true);
     progress.prompt_generation = prompt_generation;
     let tx = crate::store::immediate_transaction(conn)?;
-    clear_order(&tx, &path.to_string_lossy())?;
+    progress.resetting_order = !order::clear_batch(&tx, &path.to_string_lossy())?;
     publish(&tx, key, &mut cursor, &progress, path)?;
     check_capture_cancelled()?;
     tx.commit()?;
@@ -162,6 +168,10 @@ pub(super) fn acquire(
     loop {
         check_capture_cancelled()?;
         if walk.refresh_version()? {
+            continue;
+        }
+        if walk.progress.resetting_order {
+            walk.reset_order()?;
             continue;
         }
         if !walk.progress.scan_done {
@@ -367,6 +377,15 @@ impl<'a> Acquisition<'a> {
         Ok(())
     }
 
+    fn reset_order(&mut self) -> Result<()> {
+        let tx = crate::store::immediate_transaction(self.conn)?;
+        self.progress.resetting_order = !order::clear_batch(&tx, &self.path.to_string_lossy())?;
+        self.publish(&tx)?;
+        check_capture_cancelled()?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn fold(&self) -> Result<&ClaudeMetaFold> {
         Ok(&self
             .cursor
@@ -417,6 +436,8 @@ impl<'a> Acquisition<'a> {
         let write = SweepWrite::begin(self.conn)?;
         let locator = self.path.to_string_lossy();
         if self.progress.identities.is_none() {
+            self.progress.order_constrained =
+                Some(self.progress.restarting && identities.conflicts(self.conn, false)?);
             discover::upsert_shallow_session(
                 self.conn,
                 &discover::ShallowSession {
@@ -462,20 +483,16 @@ impl<'a> Acquisition<'a> {
 
     fn settle_order(&mut self) -> Result<()> {
         let tx = crate::store::immediate_transaction(self.conn)?;
-        let bounded = order::settle(&tx, &self.path.to_string_lossy(), &mut self.progress)?;
+        order::settle(&tx, &self.path.to_string_lossy(), &mut self.progress)?;
         self.progress.order_started = true;
         self.progress.revision = head(&tx)?;
         self.publish(&tx)?;
-        if bounded {
-            check_capture_cancelled()?;
-        }
+        #[cfg(test)]
+        run_order_hook(&BEFORE_ORDER_COMMIT);
+        check_capture_cancelled()?;
         tx.commit()?;
         #[cfg(test)]
-        AFTER_ORDER_COMMIT.with(|hook| {
-            if let Some(action) = hook.borrow_mut().take() {
-                action();
-            }
-        });
+        run_order_hook(&AFTER_ORDER_COMMIT);
         Ok(())
     }
 
@@ -512,9 +529,11 @@ impl<'a> Acquisition<'a> {
 }
 
 #[cfg(test)]
+use tests::{run_order_hook, AFTER_ORDER_COMMIT, BEFORE_ORDER_COMMIT};
+
+#[cfg(test)]
 thread_local! {
     static USE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static AFTER_ORDER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

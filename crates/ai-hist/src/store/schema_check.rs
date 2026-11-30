@@ -179,6 +179,7 @@ pub(super) fn writable_schema_is_current(conn: &Connection) -> Result<bool> {
             &[
                 "claude_pending_order",
                 "claude_pending_prompts",
+                "claude_pending_flat_prompts",
                 "store_settings",
                 "retention_consumers",
                 "retention_sweep",

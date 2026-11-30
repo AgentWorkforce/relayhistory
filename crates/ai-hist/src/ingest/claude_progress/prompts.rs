@@ -7,6 +7,48 @@ pub(in crate::ingest) enum Note {
     Retained(i64, String),
 }
 
+/// The flat log owns an independent observation even if the anonymous key
+/// was already inserted by a provisional project transcript.
+pub(in crate::ingest) fn remember_flat_collision(
+    conn: &Connection,
+    entry: &HistoryEntry,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO claude_pending_flat_prompts(locator,history_id,session_id,project,prompt_hash)
+         SELECT p.locator,h.id,?3,?4,?5 FROM history h
+         JOIN claude_pending_prompts p ON p.history_id=h.id
+         WHERE h.source='claude' AND h.event_uid IS NULL AND h.timestamp_ms=?1 AND h.prompt=?2
+         ON CONFLICT DO NOTHING",
+    )?
+    .execute(params![
+        entry.timestamp_ms,
+        entry.prompt,
+        entry.session_id,
+        entry.project,
+        entry.prompt_hash,
+    ])?;
+    Ok(())
+}
+
+pub(in crate::ingest) fn restore_flat_observation(
+    conn: &Connection,
+    session: &str,
+    timestamp: i64,
+    prompt: &str,
+) -> Result<bool> {
+    let restored = conn
+        .prepare_cached(
+            "UPDATE history SET (session_id,project,prompt_hash)=(
+             SELECT f.session_id,f.project,f.prompt_hash FROM claude_pending_flat_prompts f
+             WHERE f.history_id=history.id ORDER BY f.locator LIMIT 1)
+         WHERE source='claude' AND event_uid IS NULL AND session_id=?1
+           AND timestamp_ms=?2 AND prompt=?3
+           AND EXISTS(SELECT 1 FROM claude_pending_flat_prompts f WHERE f.history_id=history.id)",
+        )?
+        .execute(params![session, timestamp, prompt])?;
+    Ok(restored != 0)
+}
+
 pub(in crate::ingest) fn record(
     conn: &Connection,
     locator: &str,

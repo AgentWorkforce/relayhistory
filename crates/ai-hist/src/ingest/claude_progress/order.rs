@@ -33,22 +33,17 @@ impl Repair {
 /// left a bucket out of order, clear its provisional ranks before assigning
 /// the dense native sequence. Known ranks are unique at every commit. Prior
 /// evidence still goes through the existing planner's atomic anchor checks.
-pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<bool> {
+pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<()> {
     if !progress.complete_order || progress.order_verified {
-        let removed = conn.execute(
-            "DELETE FROM claude_pending_order WHERE position IN
-             (SELECT position FROM claude_pending_order WHERE locator=?1 LIMIT ?2)",
-            params![locator, JSONL_CHUNK_LINES],
-        )?;
-        if removed < JSONL_CHUNK_LINES {
+        if clear_batch(conn, locator)? {
             progress.order_done = prompts::settle(conn, locator, progress.prompt_generation)?;
         }
-        return Ok(true);
+        return Ok(());
     }
-    if progress.restarting {
+    if progress.order_constrained.unwrap_or(progress.restarting) {
         settle_constrained(conn, locator)?;
         progress.order_verified = true;
-        return Ok(false);
+        return Ok(());
     }
     if let Some(mut repair) = progress.order_repair.take() {
         if repair_batch(conn, locator, &mut repair)? {
@@ -64,7 +59,16 @@ pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) 
     } else {
         verify_batch(conn, locator, progress)?;
     }
-    Ok(true)
+    Ok(())
+}
+
+pub(super) fn clear_batch(conn: &Connection, locator: &str) -> Result<bool> {
+    let removed = conn.execute(
+        "DELETE FROM claude_pending_order WHERE position IN
+         (SELECT position FROM claude_pending_order WHERE locator=?1 LIMIT ?2)",
+        params![locator, JSONL_CHUNK_LINES],
+    )?;
+    Ok(removed < JSONL_CHUNK_LINES)
 }
 
 fn verify_batch(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<()> {
@@ -196,5 +200,5 @@ fn settle_constrained(conn: &Connection, locator: &str) -> Result<()> {
     for (session, ordered) in groups {
         crate::providers::file_history::reconcile_event_order(conn, "claude", &session, &ordered)?;
     }
-    clear_order(conn, locator)
+    Ok(())
 }

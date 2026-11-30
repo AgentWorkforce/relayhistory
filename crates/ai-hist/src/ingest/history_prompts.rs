@@ -29,6 +29,9 @@ pub(super) fn retire_claude_history_row(
     if !owned {
         return Ok(());
     }
+    if claude_progress::prompts::restore_flat_observation(conn, session_id, ts_ms, raw)? {
+        return Ok(());
+    }
     let handed_over = conn.execute(
         "UPDATE history SET session_id = ( \
              SELECT e.session_id FROM session_events e \

@@ -1,7 +1,21 @@
 use super::*;
 use crate::{Error, ProviderRoots, SessionStore, Source, StopToken, StoreOptions, SyncOptions};
-use std::cell::Cell;
-use std::io::{BufWriter, Write};
+use std::cell::{Cell, RefCell};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+
+type OrderHook = RefCell<Option<Box<dyn FnOnce()>>>;
+thread_local! {
+    pub(super) static BEFORE_ORDER_COMMIT: OrderHook = const { RefCell::new(None) };
+    pub(super) static AFTER_ORDER_COMMIT: OrderHook = const { RefCell::new(None) };
+}
+
+pub(super) fn run_order_hook(hook: &'static std::thread::LocalKey<OrderHook>) {
+    hook.with(|hook| {
+        if let Some(action) = hook.borrow_mut().take() {
+            action();
+        }
+    });
+}
 
 const SESSION: &str = "synthetic";
 const LINES: usize = 8_200;
@@ -520,8 +534,6 @@ fn append_user(path: &Path, uid: &str, text: &str) {
 
 #[test]
 fn first_acquisition_detects_a_middle_rewrite_followed_by_growth() {
-    use std::io::{Seek, SeekFrom};
-
     for exact in [false, true] {
         let fixture = Fixture::new();
         let opts = fixture.options(exact);
@@ -555,6 +567,55 @@ fn first_acquisition_detects_a_middle_rewrite_followed_by_growth() {
         legacy_sync(&oracle, opts);
         assert_same_evidence(&store, &oracle);
     }
+}
+
+#[test]
+fn project_rewrite_preserves_a_colliding_flat_prompt_on_retry() {
+    let fixture = Fixture::new();
+    let opts = fixture.options(false);
+    let store = fixture.store("flat-collision");
+    cancel(&store, opts.clone(), 7);
+    let original = fixture.path.metadata().unwrap().len();
+    let contents = fs::read_to_string(&fixture.path).unwrap();
+    let offset = contents.find("original 600 ").unwrap();
+    assert!(checkpoint(&store, &fixture.path).records > offset as u64);
+    let line: Value = serde_json::from_str(contents.lines().nth(600).unwrap()).unwrap();
+    let prompt = line["message"]["content"].as_str().unwrap();
+    let flat = json!({
+        "timestamp":parse_iso_ms(SAME_TIME).unwrap(), "display":prompt,
+        "sessionId":"flat-log-origin", "project":"/independent-flat-project"
+    });
+    fs::write(
+        fixture.home.path().join(".claude/history.jsonl"),
+        format!("{flat}\n"),
+    )
+    .unwrap();
+    overwrite(&fixture.path, offset, b"rewritten600 ");
+    append_user(&fixture.path, "appended", "new suffix");
+    assert!(fixture.path.metadata().unwrap().len() > original);
+
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts.clone());
+    for _ in 0..2 {
+        store.sync(opts.clone()).unwrap();
+        let conn = Connection::open(store.db_path()).unwrap();
+        let (session, project): (String, String) = conn
+            .query_row(
+                "SELECT session_id,project FROM history WHERE source='claude' AND prompt=?1",
+                [prompt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(session, "flat-log-origin");
+        assert_eq!(project, "/independent-flat-project");
+        assert_same_evidence(&store, &oracle);
+    }
+}
+
+fn overwrite(path: &Path, offset: usize, replacement: &[u8]) {
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(offset as u64)).unwrap();
+    file.write_all(replacement).unwrap();
 }
 
 #[test]
@@ -673,4 +734,95 @@ fn fresh_local_order_repair_is_bounded_and_resumable() {
     let oracle = fixture.store("oracle");
     legacy_sync(&oracle, opts);
     assert_same_evidence(&store, &oracle);
+}
+
+#[test]
+fn metadata_restart_bounds_rank_writes_and_order_journal_cleanup() {
+    let fixture = Fixture::new();
+    write_transcript(&fixture.path, 8_400, "rank-repair");
+    append_user(&fixture.path, "turn-0", "moved into the large bucket");
+    let opts = fixture.options(true);
+    let store = fixture.store("metadata-restart");
+    cancel(&store, opts.clone(), 2);
+    let initial = checkpoint(&store, &fixture.path);
+    assert!(initial.metadata > 0 && initial.records == 0 && initial.events == 0);
+    drop(store);
+
+    let previous = Version::read(&fixture.path).unwrap();
+    let contents = fs::read_to_string(&fixture.path).unwrap();
+    let old = "rank-repair 600 ";
+    let new = b"edited-rank 600 ";
+    assert_eq!(old.len(), new.len());
+    overwrite(&fixture.path, contents.find(old).unwrap(), new);
+    let edited = Version::read(&fixture.path).unwrap();
+    assert_eq!(previous.size, edited.size);
+    assert_eq!(previous.identity, edited.identity);
+    assert_ne!(previous, edited);
+
+    let store = fixture.store("metadata-restart");
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE order_repair_audit(writes INTEGER NOT NULL);
+         INSERT INTO order_repair_audit VALUES (0);
+         CREATE TRIGGER audit_rank_write AFTER UPDATE OF source_order ON session_events
+         WHEN OLD.source_order IS NOT NEW.source_order
+         BEGIN UPDATE order_repair_audit SET writes=writes+1; END;",
+    )
+    .unwrap();
+    stop_at_order(&store, &opts, &AFTER_ORDER_COMMIT);
+    let saved = load_cursor(&conn, &locator_key(&fixture.path.to_string_lossy())).unwrap();
+    let saved = saved.claude.unwrap().first_acquisition.unwrap();
+    assert!(saved.restarting);
+    assert_eq!(saved.order_constrained, Some(false));
+
+    let mut previous = order_repair_counts(&conn);
+    assert!(previous.1 > 8_000);
+    stop_at_order(&store, &opts, &BEFORE_ORDER_COMMIT);
+    assert_eq!(order_repair_counts(&conn), previous);
+
+    let mut rank_units = 0;
+    let mut cleanup_units = 0;
+    for _ in 0..20 {
+        stop_at_order(&store, &opts, &AFTER_ORDER_COMMIT);
+        let current = order_repair_counts(&conn);
+        let rank_writes = current.0 - previous.0;
+        let journal_deletes = previous.1 - current.1;
+        assert!((0..=2_000).contains(&rank_writes));
+        assert!((0..=2_000).contains(&journal_deletes));
+        rank_units += usize::from(rank_writes > 0);
+        cleanup_units += usize::from(journal_deletes > 0);
+        assert!(!checkpoint(&store, &fixture.path).completed);
+        previous = current;
+        if current.1 == 0 {
+            break;
+        }
+    }
+    assert_eq!(previous.1, 0);
+    assert!(rank_units >= 10 && cleanup_units >= 5);
+    store.sync(opts.clone()).unwrap();
+    assert!(checkpoint(&store, &fixture.path).completed);
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+}
+
+fn stop_at_order(
+    store: &SessionStore,
+    opts: &SyncOptions,
+    hook: &'static std::thread::LocalKey<OrderHook>,
+) {
+    let token = StopToken::new();
+    let cancel = token.clone();
+    hook.with(|slot| *slot.borrow_mut() = Some(Box::new(move || cancel.stop())));
+    let report = store.sync(opts.clone().stop(token));
+    assert!(matches!(report, Err(Error::Cancelled(_))), "{report:?}");
+}
+
+fn order_repair_counts(conn: &Connection) -> (i64, i64) {
+    conn.query_row(
+        "SELECT writes,(SELECT count(*) FROM claude_pending_order) FROM order_repair_audit",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
 }

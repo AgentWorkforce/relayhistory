@@ -1335,6 +1335,16 @@ CREATE TABLE IF NOT EXISTS claude_pending_prompts (
     FOREIGN KEY (source, locator) REFERENCES transcript_cursors(source, locator) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_claude_pending_prompts_history ON claude_pending_prompts(history_id);
+CREATE TABLE IF NOT EXISTS claude_pending_flat_prompts (
+    locator TEXT NOT NULL,
+    history_id INTEGER NOT NULL,
+    session_id TEXT,
+    project TEXT,
+    prompt_hash TEXT,
+    PRIMARY KEY (locator, history_id),
+    FOREIGN KEY (locator, history_id) REFERENCES claude_pending_prompts(locator, history_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_claude_pending_flat_prompts_history ON claude_pending_flat_prompts(history_id);
 -- Per-inference usage rows read from Grok's process-wide, append-only
 -- `logs/unified.jsonl`. The log is read once, from a byte cursor in
 -- `transcript_cursors`, so these rows are the durable copy: a Grok session
