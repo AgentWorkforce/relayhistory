@@ -850,23 +850,7 @@ fn order_repair_counts(conn: &Connection) -> (i64, i64) {
 
 #[test]
 fn identity_fallback_drains_its_journal_across_cancellation_and_reopen() {
-    let fixture = Fixture::new();
-    let payload = "x".repeat(920);
-    {
-        let mut writer = BufWriter::new(fs::File::create(&fixture.path).unwrap());
-        for n in 0..LINES {
-            writeln!(
-                writer,
-                "{}",
-                json!({
-                    "type":"user", "sessionId":SESSION, "uuid":format!("turn-{n}"),
-                    "timestamp":SAME_TIME,
-                    "message":{"role":"user","content":format!("original {n} {payload}")}
-                })
-            )
-            .unwrap();
-        }
-    }
+    let fixture = identity_fallback_fixture();
     let opts = fixture.options(true);
     let store = fixture.store("abandon");
     cancel(&store, opts.clone(), 8);
@@ -874,26 +858,9 @@ fn identity_fallback_drains_its_journal_across_cancellation_and_reopen() {
     assert_eq!(initial.events, 4_000);
     assert!(!initial.completed);
     let conn = Connection::open(store.db_path()).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE abandonment_audit(deleted INTEGER NOT NULL);
-         INSERT INTO abandonment_audit VALUES(0);
-         CREATE TRIGGER audit_order_delete AFTER DELETE ON claude_pending_order
-         BEGIN UPDATE abandonment_audit SET deleted=deleted+1; END;",
-    )
-    .unwrap();
+    audit_abandonment(&conn);
     assert_eq!(abandonment_counts(&conn), (0, 4_000, 4_000));
-    writeln!(
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&fixture.path)
-            .unwrap(),
-        "{}",
-        json!({
-            "type":"user", "sessionId":"inherited-late", "uuid":"inherited-turn",
-            "timestamp":SAME_TIME, "message":{"role":"user","content":"inherited prompt"}
-        }),
-    )
-    .unwrap();
+    append_inherited(&fixture);
 
     stop_at_order(&store, &opts, &BEFORE_ABANDON_COMMIT);
     assert_eq!(abandonment_counts(&conn), (0, 4_000, 4_000));
@@ -933,6 +900,131 @@ fn identity_fallback_drains_its_journal_across_cancellation_and_reopen() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn missing_transcript_retirement_resumes_and_preserves_flat_prompt_ownership() {
+    let fixture = identity_fallback_fixture();
+    let exact = fixture.options(true);
+    let store = fixture.store("retire");
+    cancel(&store, exact.clone(), 8);
+    let conn = Connection::open(store.db_path()).unwrap();
+    audit_abandonment(&conn);
+    append_inherited(&fixture);
+    stop_at_order(&store, &exact, &AFTER_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (2_000, 2_000, 4_000));
+    let locator = fixture.path.to_str().unwrap();
+    assert!(transcript_cursor::forget_locator(&conn, "claude", locator).is_err());
+    assert!(locator_removals(&conn).is_empty());
+    drop((conn, store));
+
+    let moved = fixture.home.path().join("parked.jsonl");
+    fs::rename(&fixture.path, &moved).unwrap();
+    let contents = fs::read_to_string(&moved).unwrap();
+    let line: Value = serde_json::from_str(contents.lines().nth(600).unwrap()).unwrap();
+    let prompt = line["message"]["content"].as_str().unwrap();
+    let flat = json!({
+        "timestamp":parse_iso_ms(SAME_TIME).unwrap(), "display":prompt,
+        "sessionId":"flat-log-origin", "project":"/independent-flat-project"
+    });
+    fs::write(
+        fixture.home.path().join(".claude/history.jsonl"),
+        format!("{flat}\n"),
+    )
+    .unwrap();
+    let ordinary = fixture.options(false);
+    let store = fixture.store("retire");
+    let conn = Connection::open(store.db_path()).unwrap();
+
+    stop_at_order(&store, &ordinary, &BEFORE_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (2_000, 2_000, 4_000));
+    assert!(locator_removals(&conn).is_empty());
+    stop_at_order(&store, &ordinary, &AFTER_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (4_000, 0, 4_000));
+    stop_at_order(&store, &ordinary, &AFTER_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (4_000, 0, 2_000));
+    assert!(locator_removals(&conn).is_empty());
+    assert!(transcript_cursor::locator_cursor_exists(&conn, "claude", &fixture.path).unwrap());
+    drop((conn, store));
+
+    let store = fixture.store("retire");
+    let conn = Connection::open(store.db_path()).unwrap();
+    let oracle = fixture.store("retire-oracle");
+    legacy_sync(&oracle, ordinary.clone());
+    let expected_prompt = prompt_observation(&oracle, prompt);
+    assert_eq!(expected_prompt.0, "flat-log-origin");
+    assert_eq!(expected_prompt.1, "/independent-flat-project");
+    store.sync(ordinary.clone()).unwrap();
+    assert_eq!(abandonment_counts(&conn), (4_000, 0, 0));
+    assert_eq!(locator_removals(&conn), [(0, 0, 0)]);
+    assert_eq!(prompt_observation(&store, prompt), expected_prompt);
+    let retained = evidence(&store);
+    store.sync(ordinary).unwrap();
+    assert_eq!(locator_removals(&conn), [(0, 0, 0)]);
+    assert_eq!(prompt_observation(&store, prompt), expected_prompt);
+    assert_eq!(evidence(&store), retained);
+}
+
+fn identity_fallback_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let payload = "x".repeat(920);
+    let mut writer = BufWriter::new(fs::File::create(&fixture.path).unwrap());
+    for n in 0..LINES {
+        writeln!(
+            writer,
+            "{}",
+            json!({
+                "type":"user", "sessionId":SESSION, "uuid":format!("turn-{n}"),
+                "timestamp":SAME_TIME,
+                "message":{"role":"user","content":format!("original {n} {payload}")}
+            })
+        )
+        .unwrap();
+    }
+    fixture
+}
+
+fn append_inherited(fixture: &Fixture) {
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.path)
+            .unwrap(),
+        "{}",
+        json!({
+            "type":"user", "sessionId":"inherited-late", "uuid":"inherited-turn",
+            "timestamp":SAME_TIME, "message":{"role":"user","content":"inherited prompt"}
+        }),
+    )
+    .unwrap();
+}
+
+fn audit_abandonment(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE abandonment_audit(deleted INTEGER NOT NULL);
+         INSERT INTO abandonment_audit VALUES(0);
+         CREATE TRIGGER audit_order_delete AFTER DELETE ON claude_pending_order
+         BEGIN UPDATE abandonment_audit SET deleted=deleted+1; END;
+         CREATE TABLE locator_retirement(ranks INTEGER, prompts INTEGER, flat INTEGER);
+         CREATE TRIGGER audit_locator_delete BEFORE DELETE ON transcript_cursors
+         WHEN OLD.source='claude'
+         BEGIN
+             INSERT INTO locator_retirement VALUES(
+                 (SELECT count(*) FROM claude_pending_order WHERE locator=OLD.locator),
+                 (SELECT count(*) FROM claude_pending_prompts WHERE locator=OLD.locator),
+                 (SELECT count(*) FROM claude_pending_flat_prompts WHERE locator=OLD.locator));
+         END;",
+    )
+    .unwrap();
+}
+
+fn locator_removals(conn: &Connection) -> Vec<(i64, i64, i64)> {
+    conn.prepare("SELECT ranks,prompts,flat FROM locator_retirement")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
 fn abandonment_counts(conn: &Connection) -> (i64, i64, i64) {

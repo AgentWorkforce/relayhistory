@@ -98,7 +98,7 @@ impl ClaudeSyncCtx<'_> {
             } else {
                 self.walked_every_known_root = false;
             }
-            transcript_cursor::forget_locator(self.conn, "claude", &missing)?;
+            claude_progress::retire_locator(self.conn, &missing)?;
         }
         Ok(())
     }
@@ -130,7 +130,7 @@ impl ClaudeSyncCtx<'_> {
             Err(error) => return Err(error),
         }
         if force_reread {
-            transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
+            claude_progress::retire_locator(self.conn, &path.to_string_lossy())?;
         }
         self.scanned += 1;
         self.scan_and_ingest(path, known_before, misread_as_sidecar)
@@ -228,7 +228,7 @@ impl ClaudeSyncCtx<'_> {
         let mut scan = scan_cursor.claude.clone().unwrap_or_default().scan;
         let scanned = match scan_claude_session_file_resumed(path, &mut scan) {
             Ok(scanned) if scanned.read_nothing_decodable() => {
-                transcript_cursor::forget_locator_cursor(self.conn, "claude", path)?;
+                claude_progress::retire_locator(self.conn, &locator)?;
                 self.note_read_error(path, known_before, anyhow::anyhow!("no record decoded"));
                 return Ok(());
             }

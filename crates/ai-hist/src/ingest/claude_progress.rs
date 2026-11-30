@@ -6,6 +6,7 @@ use super::transcript_cursor::{
 use super::*;
 
 mod abandon;
+pub(super) use abandon::retire_locator;
 mod generation;
 mod identities;
 use identities::{has_events, Identities};
@@ -164,10 +165,13 @@ pub(super) fn acquire(
     loop {
         check_capture_cancelled()?;
         if let Some(reason) = walk.progress.abandonment {
-            if walk.abandon_batch()? {
-                return walk.abandoned(reason);
-            }
-            continue;
+            abandon::drain(
+                conn,
+                &path.to_string_lossy(),
+                &mut walk.cursor,
+                &walk.progress,
+            )?;
+            return walk.abandoned(reason);
         }
         if walk.refresh_version()? {
             continue;

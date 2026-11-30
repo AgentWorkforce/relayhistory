@@ -611,11 +611,12 @@ with the evidence it describes. Prefix validation distinguishes growth from
 an in-place rewrite, including a rewrite that leaves the file size unchanged.
 Fresh local order repairs settle in batches after both walks reach EOF. If
 identity changes require a fallback to the regular reader, resumable cleanup
-drains the provisional journals before removing the locator cursor. A restart before
-any events commit remains eligible for bounded order repair. Anonymous prompt
-deduplication preserves matching flat-log observations when a provisional
-project transcript replaces its prompt. Exact acquisition keeps the catalog
-shallow until the completion checkpoint commits. Order reconciliation against
+drains the provisional journals before removing the locator cursor. Retirement
+of a missing transcript uses the same cleanup without opening the file.
+A restart before any events commit remains eligible for bounded order repair.
+Anonymous prompt deduplication preserves matching flat-log observations when a
+provisional project transcript replaces its prompt. Exact acquisition keeps the
+catalog shallow until the completion checkpoint commits. Order reconciliation against
 retained evidence can still require the existing atomic planner. Sidecar and
 provider database inputs retain their existing acquisition boundaries. This does not broaden
 selected-only consent or replace the full destination-repair audit. See
