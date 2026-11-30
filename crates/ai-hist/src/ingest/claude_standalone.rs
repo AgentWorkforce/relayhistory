@@ -334,6 +334,9 @@ fn reopen_claude_responses_without_requests(conn: &Connection) -> Result<()> {
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for session_id in &sessions {
+        // This migration runs inside the schema transaction. A cursor with
+        // provisional journals is finished or retired in batches under the
+        // Claude writer fence.
         conn.execute(
             "DELETE FROM transcript_cursors WHERE source = 'claude' AND locator IN ( \
                SELECT raw_path FROM sessions \
@@ -341,7 +344,9 @@ fn reopen_claude_responses_without_requests(conn: &Connection) -> Result<()> {
                UNION \
                SELECT evidence_locator FROM session_relationships \
                 WHERE source = 'claude' AND evidence_locator IS NOT NULL \
-                  AND COALESCE(child_session_id, parent_session_id) = ?1)",
+                  AND COALESCE(child_session_id, parent_session_id) = ?1)
+               AND NOT EXISTS(SELECT 1 FROM claude_pending_order p WHERE p.locator=transcript_cursors.locator)
+               AND NOT EXISTS(SELECT 1 FROM claude_pending_prompts p WHERE p.locator=transcript_cursors.locator)",
             [session_id],
         )?;
         for table in [

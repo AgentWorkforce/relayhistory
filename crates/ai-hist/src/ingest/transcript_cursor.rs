@@ -241,6 +241,9 @@ pub(crate) struct ClaudeCursorState {
     /// The metadata walk's position and fold over the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ClaudeScanState>,
+    /// Private state of an unfinished first acquisition of a large primary file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) first_acquisition: Option<super::claude_progress::Progress>,
     /// The continuity walk's position and fold over the same file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuity: Option<ClaudeContinuityState>,
@@ -792,11 +795,7 @@ pub(crate) fn scan_position_current(cursor: &TranscriptCursorState, path: &Path)
 /// re-read a file *because its evidence is missing* rather than because the
 /// file changed has to clear the cursor first.
 pub(crate) fn forget_locator_cursor(conn: &Connection, source: &str, path: &Path) -> Result<()> {
-    conn.execute(
-        "DELETE FROM transcript_cursors WHERE source = ? AND locator = ?",
-        params![source, path.to_string_lossy()],
-    )?;
-    Ok(())
+    forget_locator(conn, source, &path.to_string_lossy())
 }
 
 /// Every locator this source has a cursor for, as recorded.
@@ -819,10 +818,25 @@ pub(crate) fn known_locators(conn: &Connection, source: &str) -> Result<Vec<Stri
 /// [`forget_locator_cursor`] takes a path this run holds; this takes a locator
 /// read back out of the table, which may name a file this run cannot see.
 pub(crate) fn forget_locator(conn: &Connection, source: &str, locator: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM transcript_cursors WHERE source = ? AND locator = ?",
-        params![source, locator],
-    )?;
+    if source == "claude" {
+        // Capture must restore independent flat observations before a cursor
+        // can cascade its provisional prompt and order journals.
+        let deleted = conn.execute(
+            "DELETE FROM transcript_cursors WHERE source='claude' AND locator=?1
+             AND NOT EXISTS(SELECT 1 FROM claude_pending_order WHERE locator=?1)
+             AND NOT EXISTS(SELECT 1 FROM claude_pending_prompts WHERE locator=?1)",
+            [locator],
+        )?;
+        anyhow::ensure!(
+            deleted != 0 || !locator_cursor_exists(conn, source, Path::new(locator))?,
+            "Claude transcript locator still has provisional journals: {locator}"
+        );
+    } else {
+        conn.execute(
+            "DELETE FROM transcript_cursors WHERE source = ? AND locator = ?",
+            params![source, locator],
+        )?;
+    }
     Ok(())
 }
 
@@ -955,6 +969,10 @@ pub(crate) struct IncrementalPass {
     /// The file was rewritten while this pass was reading it, so the pass
     /// recorded no cursor and the next one reads the same region again.
     pub superseded: bool,
+    /// More records remain after an internal acquisition slice.
+    pub partial: bool,
+    /// This pass ended at the fully observed newline-terminated boundary.
+    pub complete_order: bool,
 }
 
 #[cfg(test)]
