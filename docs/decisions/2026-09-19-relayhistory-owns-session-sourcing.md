@@ -607,15 +607,17 @@ watch roots with a resumable `Reconciliation` round. Primary Claude/Codex JSONL
 uses durable byte cursors without global stamp-map work. During first acquisition
 of a large Claude primary transcript, ordinary and exact-path sync commit
 validated metadata and records in resumable batches. The record checkpoint commits
-with the evidence it describes. Growth during first acquisition resumes only after
-validating the whole folded prefix. Fresh local order repairs and journal cleanup
-settle in batches once the whole transcript has been observed. A restart before
+with the evidence it describes. Prefix validation distinguishes growth from
+an in-place rewrite, including a rewrite that leaves the file size unchanged.
+Fresh local order repairs settle in batches after both walks reach EOF. If
+identity changes require a fallback to the regular reader, resumable cleanup
+drains the provisional journals before removing the locator cursor. A restart before
 any events commit remains eligible for bounded order repair. Anonymous prompt
 deduplication preserves matching flat-log observations when a provisional
 project transcript replaces its prompt. Exact acquisition keeps the catalog
-shallow until the completion checkpoint commits. Existing shared evidence can require
-atomic order reconciliation. Sidecar and provider database inputs retain their
-existing acquisition boundaries. This does not broaden
+shallow until the completion checkpoint commits. Order reconciliation against
+retained evidence can still require the existing atomic planner. Sidecar and
+provider database inputs retain their existing acquisition boundaries. This does not broaden
 selected-only consent or replace the full destination-repair audit. See
 [sourcing SDK scheduling](../sourcing-sdk.md#incremental-embedder-scheduling)
 for the per-input limitations and continuity recovery cadence.

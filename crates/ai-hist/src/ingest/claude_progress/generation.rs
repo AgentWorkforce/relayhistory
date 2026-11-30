@@ -38,6 +38,10 @@ impl Version {
             && self.size > previous.size
             && self.mtime_ns >= previous.mtime_ns
     }
+
+    pub(super) fn can_validate_prefix_of(&self, previous: &Self) -> bool {
+        self.identity == previous.identity && self.size >= previous.size
+    }
 }
 
 impl Progress {
@@ -47,6 +51,7 @@ impl Progress {
             prefix: Prefix::default(),
             restarting,
             resetting_order: false,
+            abandonment: None,
             scan_done: false,
             decoded: false,
             undecodable: false,

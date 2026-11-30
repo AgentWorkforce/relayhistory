@@ -36,7 +36,7 @@ impl Repair {
 pub(super) fn settle(conn: &Connection, locator: &str, progress: &mut Progress) -> Result<()> {
     if !progress.complete_order || progress.order_verified {
         if clear_batch(conn, locator)? {
-            progress.order_done = prompts::settle(conn, locator, progress.prompt_generation)?;
+            progress.order_done = prompts::settle(conn, locator, Some(progress.prompt_generation))?;
         }
         return Ok(());
     }

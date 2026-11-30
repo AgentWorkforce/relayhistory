@@ -5,6 +5,7 @@ use super::transcript_cursor::{
 };
 use super::*;
 
+mod abandon;
 mod generation;
 mod identities;
 use identities::{has_events, Identities};
@@ -16,13 +17,15 @@ pub(super) mod scan;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Progress {
     version: Version,
-    /// Authenticate every byte used by the metadata fold before trusting
-    /// growth. Earlier cursor documents used sampled windows alone.
+    /// Authenticate every byte used by the metadata fold before reusing it.
+    /// Earlier cursor documents used sampled windows alone.
     #[serde(default)]
     prefix: Prefix,
     restarting: bool,
     #[serde(default)]
     resetting_order: bool,
+    #[serde(default)]
+    abandonment: Option<abandon::Reason>,
     scan_done: bool,
     decoded: bool,
     undecodable: bool,
@@ -88,14 +91,6 @@ fn locator_key(locator: &str) -> CursorKey<'_> {
     }
 }
 
-fn clear_order(conn: &Connection, locator: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM claude_pending_order WHERE locator=?1",
-        [locator],
-    )?;
-    Ok(())
-}
-
 fn restart(
     conn: &Connection,
     path: &Path,
@@ -114,14 +109,6 @@ fn restart(
     tx.commit()?;
     measured.rotated = true;
     Ok((cursor, progress))
-}
-
-fn discard(conn: &Connection, path: &Path) -> Result<()> {
-    let tx = crate::store::immediate_transaction(conn)?;
-    clear_order(&tx, &path.to_string_lossy())?;
-    transcript_cursor::forget_locator_cursor(&tx, "claude", path)?;
-    tx.commit()?;
-    Ok(())
 }
 
 fn head(conn: &Connection) -> Result<i64> {
@@ -144,6 +131,15 @@ fn publish(
         .prefix
         .current_version(&progress.version)
         .verify(path)?;
+    save_position(conn, key, cursor, progress)
+}
+
+fn save_position(
+    conn: &Connection,
+    key: &CursorKey<'_>,
+    cursor: &mut TranscriptCursorState,
+    progress: &Progress,
+) -> Result<()> {
     cursor
         .claude
         .get_or_insert_with(Default::default)
@@ -167,6 +163,12 @@ pub(super) fn acquire(
     };
     loop {
         check_capture_cancelled()?;
+        if let Some(reason) = walk.progress.abandonment {
+            if walk.abandon_batch()? {
+                return walk.abandoned(reason);
+            }
+            continue;
+        }
         if walk.refresh_version()? {
             continue;
         }
@@ -178,9 +180,13 @@ pub(super) fn acquire(
             walk.scan()?;
             continue;
         }
+        if !walk.progress.decoded && walk.progress.undecodable {
+            walk.progress.abandonment = Some(abandon::Reason::Undecodable);
+            continue;
+        }
         let Some((meta, identities)) = walk.eligible_meta(expected_session)? else {
-            discard(conn, path)?;
-            return Ok(None);
+            walk.progress.abandonment = Some(abandon::Reason::Fallback);
+            continue;
         };
         if walk.progress.order_done {
             return walk.finish(meta).map(Some);
@@ -275,7 +281,9 @@ impl<'a> Acquisition<'a> {
             measured,
             eligible_identities: None,
         };
-        walk.recheck_destination(version)?;
+        if walk.progress.abandonment.is_none() {
+            walk.recheck_destination(version)?;
+        }
         Ok(Some(walk))
     }
 
@@ -296,7 +304,9 @@ impl<'a> Acquisition<'a> {
             return Ok(false);
         }
         self.eligible_identities = None;
-        if !self.can_validate_append(&version) {
+        if !version.can_validate_prefix_of(&self.progress.version)
+            || self.progress.prefix.end() != self.scan_offset()
+        {
             self.restart(version)?;
             return Ok(true);
         }
@@ -310,18 +320,16 @@ impl<'a> Acquisition<'a> {
                 self.restart(version)?;
             }
             generation::Validation::Pending => self.commit_position()?,
-            generation::Validation::Complete => {
+            generation::Validation::Complete
+                if !self.progress.order_started
+                    && version.can_append_to(&self.progress.version) =>
+            {
                 self.progress.accept_append(version);
                 self.commit_position()?;
             }
+            generation::Validation::Complete => self.restart(version)?,
         }
         Ok(true)
-    }
-
-    fn can_validate_append(&self, version: &Version) -> bool {
-        !self.progress.order_started
-            && version.can_append_to(&self.progress.version)
-            && self.progress.prefix.end() == self.scan_offset()
     }
 
     fn scan_offset(&self) -> u64 {
@@ -400,10 +408,6 @@ impl<'a> Acquisition<'a> {
         &mut self,
         expected: Option<&str>,
     ) -> Result<Option<(ClaudeSessionMeta, Identities)>> {
-        if !self.progress.decoded && self.progress.undecodable {
-            discard(self.conn, self.path)?;
-            return Err(scan::file_error(anyhow::anyhow!("no record decoded")));
-        }
         let fold = self.fold()?;
         let Some(meta) = fold.finish(self.path) else {
             return Ok(None);

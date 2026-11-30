@@ -7,6 +7,8 @@ type OrderHook = RefCell<Option<Box<dyn FnOnce()>>>;
 thread_local! {
     pub(super) static BEFORE_ORDER_COMMIT: OrderHook = const { RefCell::new(None) };
     pub(super) static AFTER_ORDER_COMMIT: OrderHook = const { RefCell::new(None) };
+    pub(super) static BEFORE_ABANDON_COMMIT: OrderHook = const { RefCell::new(None) };
+    pub(super) static AFTER_ABANDON_COMMIT: OrderHook = const { RefCell::new(None) };
 }
 
 pub(super) fn run_order_hook(hook: &'static std::thread::LocalKey<OrderHook>) {
@@ -571,11 +573,20 @@ fn first_acquisition_detects_a_middle_rewrite_followed_by_growth() {
 
 #[test]
 fn project_rewrite_preserves_a_colliding_flat_prompt_on_retry() {
+    flat_prompt_survives_project_rewrite(true);
+}
+
+#[test]
+fn same_size_project_rewrite_preserves_a_colliding_flat_prompt_on_retry() {
+    flat_prompt_survives_project_rewrite(false);
+}
+
+fn flat_prompt_survives_project_rewrite(grow: bool) {
     let fixture = Fixture::new();
     let opts = fixture.options(false);
     let store = fixture.store("flat-collision");
     cancel(&store, opts.clone(), 7);
-    let original = fixture.path.metadata().unwrap().len();
+    let original = Version::read(&fixture.path).unwrap();
     let contents = fs::read_to_string(&fixture.path).unwrap();
     let offset = contents.find("original 600 ").unwrap();
     assert!(checkpoint(&store, &fixture.path).records > offset as u64);
@@ -591,25 +602,35 @@ fn project_rewrite_preserves_a_colliding_flat_prompt_on_retry() {
     )
     .unwrap();
     overwrite(&fixture.path, offset, b"rewritten600 ");
-    append_user(&fixture.path, "appended", "new suffix");
-    assert!(fixture.path.metadata().unwrap().len() > original);
+    if grow {
+        append_user(&fixture.path, "appended", "new suffix");
+    }
+    let rewritten = Version::read(&fixture.path).unwrap();
+    assert_eq!(original.identity, rewritten.identity);
+    assert_eq!(rewritten.size > original.size, grow);
+    assert_ne!(original, rewritten);
 
     let oracle = fixture.store("oracle");
     legacy_sync(&oracle, opts.clone());
+    let expected = prompt_observation(&oracle, prompt);
+    assert_eq!(expected.0, "flat-log-origin");
+    assert_eq!(expected.1, "/independent-flat-project");
     for _ in 0..2 {
         store.sync(opts.clone()).unwrap();
-        let conn = Connection::open(store.db_path()).unwrap();
-        let (session, project): (String, String) = conn
-            .query_row(
-                "SELECT session_id,project FROM history WHERE source='claude' AND prompt=?1",
-                [prompt],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(session, "flat-log-origin");
-        assert_eq!(project, "/independent-flat-project");
+        assert_eq!(prompt_observation(&store, prompt), expected);
         assert_same_evidence(&store, &oracle);
     }
+}
+
+fn prompt_observation(store: &SessionStore, prompt: &str) -> (String, String, String) {
+    Connection::open(store.db_path())
+        .unwrap()
+        .query_row(
+            "SELECT session_id,project,prompt_hash FROM history WHERE source='claude' AND prompt=?1",
+            [prompt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
 }
 
 fn overwrite(path: &Path, offset: usize, replacement: &[u8]) {
@@ -823,6 +844,103 @@ fn order_repair_counts(conn: &Connection) -> (i64, i64) {
         "SELECT writes,(SELECT count(*) FROM claude_pending_order) FROM order_repair_audit",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn identity_fallback_drains_its_journal_across_cancellation_and_reopen() {
+    let fixture = Fixture::new();
+    let payload = "x".repeat(920);
+    {
+        let mut writer = BufWriter::new(fs::File::create(&fixture.path).unwrap());
+        for n in 0..LINES {
+            writeln!(
+                writer,
+                "{}",
+                json!({
+                    "type":"user", "sessionId":SESSION, "uuid":format!("turn-{n}"),
+                    "timestamp":SAME_TIME,
+                    "message":{"role":"user","content":format!("original {n} {payload}")}
+                })
+            )
+            .unwrap();
+        }
+    }
+    let opts = fixture.options(true);
+    let store = fixture.store("abandon");
+    cancel(&store, opts.clone(), 8);
+    let initial = checkpoint(&store, &fixture.path);
+    assert_eq!(initial.events, 4_000);
+    assert!(!initial.completed);
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE abandonment_audit(deleted INTEGER NOT NULL);
+         INSERT INTO abandonment_audit VALUES(0);
+         CREATE TRIGGER audit_order_delete AFTER DELETE ON claude_pending_order
+         BEGIN UPDATE abandonment_audit SET deleted=deleted+1; END;",
+    )
+    .unwrap();
+    assert_eq!(abandonment_counts(&conn), (0, 4_000, 4_000));
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.path)
+            .unwrap(),
+        "{}",
+        json!({
+            "type":"user", "sessionId":"inherited-late", "uuid":"inherited-turn",
+            "timestamp":SAME_TIME, "message":{"role":"user","content":"inherited prompt"}
+        }),
+    )
+    .unwrap();
+
+    stop_at_order(&store, &opts, &BEFORE_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (0, 4_000, 4_000));
+    stop_at_order(&store, &opts, &AFTER_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (2_000, 2_000, 4_000));
+    let key = locator_key(fixture.path.to_str().unwrap());
+    let saved = load_cursor(&conn, &key).unwrap().claude.unwrap();
+    assert_eq!(
+        saved.first_acquisition.unwrap().abandonment,
+        Some(abandon::Reason::Fallback)
+    );
+    drop((conn, store));
+
+    let store = fixture.store("abandon");
+    let conn = Connection::open(store.db_path()).unwrap();
+    stop_at_order(&store, &opts, &AFTER_ABANDON_COMMIT);
+    assert_eq!(abandonment_counts(&conn), (4_000, 0, 4_000));
+    assert!(load_cursor(&conn, &key).unwrap().claude.is_some());
+    let held = checkpoint(&store, &fixture.path);
+    assert_eq!(held.events, initial.events);
+    assert_eq!(held.records, initial.records);
+    assert!(!held.completed);
+
+    store.sync(opts.clone()).unwrap();
+    assert_eq!(abandonment_counts(&conn), (4_000, 0, 0));
+    assert!(load_cursor(&conn, &key).unwrap().claude.is_none());
+    assert!(checkpoint(&store, &fixture.path).completed);
+    let oracle = fixture.store("oracle");
+    legacy_sync(&oracle, opts);
+    assert_same_evidence(&store, &oracle);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM session_events WHERE source='claude' AND session_id='inherited-late'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
+}
+
+fn abandonment_counts(conn: &Connection) -> (i64, i64, i64) {
+    conn.query_row(
+        "SELECT deleted,(SELECT count(*) FROM claude_pending_order),
+                       (SELECT count(*) FROM claude_pending_prompts) FROM abandonment_audit",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .unwrap()
 }

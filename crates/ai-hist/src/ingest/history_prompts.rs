@@ -20,16 +20,16 @@ pub(super) fn retire_claude_history_row(
     ts_ms: i64,
     raw: &str,
 ) -> Result<()> {
-    let owned: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history \
-         WHERE source = 'claude' AND session_id = ?1 AND timestamp_ms = ?2 AND prompt = ?3 AND event_uid IS NULL)",
+    let owned: Option<i64> = conn.query_row(
+        "SELECT id FROM history \
+         WHERE source = 'claude' AND session_id = ?1 AND timestamp_ms = ?2 AND prompt = ?3 AND event_uid IS NULL",
         params![session_id, ts_ms, raw],
         |row| row.get(0),
-    )?;
-    if !owned {
+    ).optional()?;
+    let Some(history_id) = owned else {
         return Ok(());
-    }
-    if claude_progress::prompts::restore_flat_observation(conn, session_id, ts_ms, raw)? {
+    };
+    if claude_progress::prompts::restore_flat_observation(conn, history_id, session_id)? {
         return Ok(());
     }
     let handed_over = conn.execute(

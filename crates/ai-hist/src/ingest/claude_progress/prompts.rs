@@ -32,20 +32,18 @@ pub(in crate::ingest) fn remember_flat_collision(
 
 pub(in crate::ingest) fn restore_flat_observation(
     conn: &Connection,
+    history_id: i64,
     session: &str,
-    timestamp: i64,
-    prompt: &str,
 ) -> Result<bool> {
     let restored = conn
         .prepare_cached(
             "UPDATE history SET (session_id,project,prompt_hash)=(
              SELECT f.session_id,f.project,f.prompt_hash FROM claude_pending_flat_prompts f
              WHERE f.history_id=history.id ORDER BY f.locator LIMIT 1)
-         WHERE source='claude' AND event_uid IS NULL AND session_id=?1
-           AND timestamp_ms=?2 AND prompt=?3
+         WHERE id=?1 AND source='claude' AND event_uid IS NULL AND session_id=?2
            AND EXISTS(SELECT 1 FROM claude_pending_flat_prompts f WHERE f.history_id=history.id)",
         )?
-        .execute(params![session, timestamp, prompt])?;
+        .execute(params![history_id, session])?;
     Ok(restored != 0)
 }
 
@@ -81,10 +79,14 @@ pub(in crate::ingest) fn record(
     Ok(())
 }
 
-pub(super) fn settle(conn: &Connection, locator: &str, generation: i64) -> Result<bool> {
+/// Retire project-only prompts only after a complete generation replay. When
+/// abandoning a walk, release its claims and keep the historical evidence.
+pub(super) fn settle(conn: &Connection, locator: &str, generation: Option<i64>) -> Result<bool> {
     let mut select = conn.prepare_cached(
-        "SELECT history_id, generation, owner FROM claude_pending_prompts
-         WHERE locator=?1 ORDER BY history_id LIMIT ?2",
+        "SELECT p.history_id,p.generation,p.owner,f.history_id IS NOT NULL
+         FROM claude_pending_prompts p LEFT JOIN claude_pending_flat_prompts f
+              ON f.locator=p.locator AND f.history_id=p.history_id
+         WHERE p.locator=?1 ORDER BY p.history_id LIMIT ?2",
     )?;
     let rows = select
         .query_map(params![locator, JSONL_CHUNK_LINES], |row| {
@@ -92,6 +94,7 @@ pub(super) fn settle(conn: &Connection, locator: &str, generation: i64) -> Resul
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -101,9 +104,13 @@ pub(super) fn settle(conn: &Connection, locator: &str, generation: i64) -> Resul
         "SELECT timestamp_ms,prompt FROM history
          WHERE id=?1 AND source='claude' AND session_id=?2 AND event_uid IS NULL",
     )?;
-    for (id, seen, owner) in &rows {
+    for (id, seen, owner, flat) in &rows {
         check_capture_cancelled()?;
-        if *seen != generation {
+        if *flat {
+            // Retain the separately observed flat entry before dropping its
+            // bookkeeping, even if this generation saw the same project prompt.
+            restore_flat_observation(conn, *id, owner)?;
+        } else if generation.is_some_and(|generation| generation != *seen) {
             let prompt: Option<(i64, String)> = find
                 .query_row(params![id, owner], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional()?;
