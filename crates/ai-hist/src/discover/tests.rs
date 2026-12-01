@@ -313,6 +313,11 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
     // A directory in place of a session file fails to read even as root.
     let unreadable = desktop.join("local_import.json");
     fs::create_dir(&unreadable).unwrap();
+    // A fork lookup skips an unrelated payload after reading its leading id.
+    let other = desktop.join("local_other.json");
+    write(&other, &serde_json::json!({
+        "cliSessionId": "other", "padding": "x".repeat(64 * 1024)
+    }).to_string());
     let parent = r#"{"sessionId":"parent","entrypoint":"cli"}"#;
     let inherited = format!("{parent}\n").repeat(HEAD_SCAN_MAX_BYTES as usize / parent.len() + 1);
     let body = format!(
@@ -335,6 +340,8 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
         Some("claude-desktop")
     );
     assert_eq!(found.row("unknown").originator, None);
+
+    assert_eq!(crate::ingest::sweep_phases::lifecycle::claude_desktop::fully_read(&other), Some(false));
 
     // A terminal resume moves the opening messages out of the tail. Both
     // the existing catalog and a fresh one still identify the desktop fork.
@@ -388,6 +395,21 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
     );
     let cached = discover(&conn, home.path(), &only(&["claude"]));
     assert!(cached.row("fork").from_cache);
+}
+
+#[test]
+fn a_limited_claude_listing_does_not_read_native_metadata_for_an_unambiguous_session() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let desktop = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path());
+    let manifest = desktop.join("claude-code-sessions/account/org/local_other.json");
+    write(&manifest, r#"{"cliSessionId":"other","forkedFromSessionId":"parent"}"#);
+    claude_session(home.path(), "term", "{\"sessionId\":\"term\",\"entrypoint\":\"cli\"}\n", 1_750_000_000_000);
+    let mut options = only(&["claude"]);
+    options.limit = Some(1);
+    let found = discover(&conn, home.path(), &options);
+    assert_eq!(found.row("term").originator.as_deref(), Some("cli"));
+    assert_eq!(crate::ingest::sweep_phases::lifecycle::claude_desktop::fully_read(&manifest), None);
 }
 
 #[test]

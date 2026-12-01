@@ -230,7 +230,7 @@ fn persist_discovered_session(
     writes: &mut WindowWrites,
 ) -> Result<()> {
     let conn = env.conn();
-    session.source_stamp = Some(item.expected.clone());
+    session.source_stamp = Some(claude_shallow::stamp_for_row(item.provider, &session, &item.expected));
     session.discovery_state = "shallow".to_string();
     let row = upsert_shallow_session_in_transaction(
         conn,

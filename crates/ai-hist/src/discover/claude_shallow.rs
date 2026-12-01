@@ -194,8 +194,11 @@ fn fold_claude_shallow_title(
     session.agent_name = titles.agent_name;
 }
 
-// A change to this fork's native app record invalidates only its transcript.
-const DESKTOP_FORK_STAMP: &str = ":claude-desktop-fork";
+// Settled openings depend only on the transcript. An unresolved fork also
+// depends on the native store. A failed native read must be retried.
+const NATIVE_STORE: &str = ":claude-store:";
+const SETTLED: &str = ":claude-opening";
+const RETRY: &str = ":claude-retry";
 
 pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     super::file_candidates(
@@ -211,12 +214,21 @@ pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate
 pub(super) fn candidates(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     let mut candidates = transcripts(env)?;
     if !candidates.is_empty() {
-        let forks = crate::ingest::sweep_phases::lifecycle::claude_desktop::fork_ids(&env.home);
+        let files = super::file_candidates(
+            "claude",
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
+            crate::file_stamp_and_modified,
+        )?;
+        if files.is_empty() {
+            return Ok(candidates);
+        }
+        let stamp = super::source_fingerprint_with(env, &[], &files)?;
         for candidate in &mut candidates {
-            let stem = crate::ingest::claude_primary_stem(Path::new(&candidate.locator));
-            if stem.is_some_and(|id| forks.contains(&id)) {
-                candidate.stamp.push_str(DESKTOP_FORK_STAMP);
+            if crate::ingest::is_claude_sidecar_file(Path::new(&candidate.locator)) {
+                continue;
             }
+            candidate.stamp.push_str(NATIVE_STORE);
+            candidate.stamp.push_str(&stamp);
         }
     }
     Ok(candidates)
@@ -228,21 +240,75 @@ pub(super) fn read_file(
 ) -> Result<Option<ShallowSession>> {
     let path = Path::new(&candidate.locator);
     let bounded = super::read_bounded_jsonl(scan, path)?;
-    let marked = candidate.stamp.ends_with(DESKTOP_FORK_STAMP);
-    let owner = path.file_stem().and_then(|stem| stem.to_str()).filter(|_| marked);
-    let mut row = read_claude_shallow(candidate, path, &bounded, owner)?;
-    if let Some(row) = &mut row {
-        if marked && row.originator.is_none() {
-            row.originator = Some("claude-desktop".into());
+    let identity = claude_session_id_from_bounded(&bounded, path, None);
+    let mixed = identity.as_ref().is_ok_and(|(_, mixed)| *mixed);
+    let mut row = identity.and_then(|id| read_claude_shallow(candidate, path, &bounded, id));
+    let Some(stem) = crate::ingest::claude_primary_stem(path) else {
+        return row;
+    };
+
+    // Most transcripts settle their owner and client without opening any
+    // native files. Only an ambiguous primary transcript needs that index.
+    let needs_native = match &row {
+        Ok(Some(row)) => row.session_id != stem || (mixed && row.originator.is_none()),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    let mut stamp_kind = SETTLED;
+    if needs_native {
+        let (is_fork, unread) =
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::is_fork(scan.home, &stem);
+        if is_fork {
+            row = read_claude_shallow(candidate, path, &bounded, (Some(stem), true));
+            if let Ok(Some(row)) = &mut row {
+                row.originator.get_or_insert_with(|| "claude-desktop".into());
+            }
+        } else if unread > 0 {
+            stamp_kind = RETRY;
+        } else {
+            // Keep the native store stamp. New evidence rechecks this row.
+            return row;
         }
     }
-    Ok(row)
+    if let Ok(Some(row)) = &mut row {
+        let base = transcript_stamp(&candidate.stamp);
+        row.source_stamp = Some(super::stored_stamp(&format!("{base}{stamp_kind}")));
+    }
+    row
 }
 
-// Losing access to a native fork record does not change an unchanged
-// transcript's opening client or its previously verified owner.
+fn transcript_stamp(stamp: &str) -> &str {
+    stamp.split_once(NATIVE_STORE).map_or(stamp, |(raw, _)| raw)
+}
+
+pub(super) fn local_provider(provider: &dyn super::ShallowSessionProvider) -> bool {
+    provider.source() == "claude"
+        && provider.connector_id() == "claude"
+        && provider.location() == super::SessionLocation::Local
+        && provider.connector_instance() == "default"
+}
+
+// The source stamp of a settled row can be reused by discovery and hooks
+// as long as the transcript itself is unchanged.
 pub(super) fn same_transcript(stored: &str, expected: &str) -> bool {
-    stored.strip_suffix(DESKTOP_FORK_STAMP) == Some(expected)
+    stored.strip_suffix(SETTLED) == Some(transcript_stamp(expected))
+}
+
+pub(super) fn stamp_for_row(
+    provider: &dyn super::ShallowSessionProvider,
+    row: &ShallowSession,
+    expected: &str,
+) -> String {
+    if local_provider(provider) {
+        if let Some(stamp) = &row.source_stamp {
+            if same_transcript(stamp, expected)
+                || stamp.strip_suffix(RETRY) == Some(transcript_stamp(expected))
+            {
+                return stamp.clone();
+            }
+        }
+    }
+    expected.to_owned()
 }
 
 pub(crate) fn claude_shallow_session_from_bytes(
@@ -250,15 +316,15 @@ pub(crate) fn claude_shallow_session_from_bytes(
     bytes: &[u8],
 ) -> Result<Option<ShallowSession>> {
     let bounded = super::bounded_jsonl_from_bytes(bytes);
-    let mut row = read_claude_shallow(
-        candidate,
-        Path::new(&candidate.locator),
-        &bounded,
-        candidate.session_id.as_deref(),
-    )?;
+    let path = Path::new(&candidate.locator);
+    let identity = claude_session_id_from_bounded(&bounded, path, candidate.session_id.as_deref())?;
+    let mut row = read_claude_shallow(candidate, path, &bounded, identity)?;
     if let Some(row) = &mut row {
         if row.originator.is_none() {
             row.originator = first_owned_client(records(bytes), &row.session_id);
+        }
+        if row.originator.is_some() && candidate.session_id.is_some() {
+            row.source_stamp = Some(super::stored_stamp(&format!("{}{SETTLED}", candidate.stamp)));
         }
     }
     Ok(row)
@@ -274,7 +340,7 @@ fn read_claude_shallow(
     candidate: &Candidate,
     path: &Path,
     bounded: &BoundedJsonl,
-    verified_owner: Option<&str>,
+    identity: (Option<String>, bool),
 ) -> Result<Option<ShallowSession>> {
     let mut session = ShallowSession {
         source: "claude".into(),
@@ -282,7 +348,7 @@ fn read_claude_shallow(
         ..Default::default()
     };
     let mut models = Vec::new();
-    let (session_id, inherits) = claude_session_id_from_bounded(bounded, path, verified_owner)?;
+    let (session_id, inherits) = identity;
     let owner = session_id.as_deref().filter(|_| inherits);
     // A subagent sidecar transcript is its own file whose records carry the
     // *parent's* sessionId (see `ingest_claude_transcript`). Enumerating it

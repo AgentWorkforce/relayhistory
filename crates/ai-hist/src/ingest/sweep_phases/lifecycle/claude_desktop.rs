@@ -13,11 +13,12 @@
 //!
 //! A session started from the terminal has no file and so no facts.
 
-use super::{files_stamp, read_if_present, Plan, Reading};
+use super::{files_stamp, Plan, Reading};
 use crate::session_lifecycle::{non_empty_id, SessionLifecycle};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -61,14 +62,24 @@ fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Native CLI session IDs of forks the Claude desktop app created.
-pub(crate) fn fork_ids(home: &Path) -> HashSet<String> {
-    let (sessions, _) = read_sessions(&sessions_dir(home), &stamped_session_files(home));
-    sessions
-        .into_iter()
-        .filter(|session| session.is_fork)
-        .filter_map(|session| session.cli_session_id)
-        .collect()
+/// Whether the native record for this CLI session identifies a desktop fork.
+/// Other sessions generally name their CLI id in the opening metadata.
+pub(crate) fn is_fork(home: &Path, id: &str) -> (bool, usize) {
+    let (sessions, unread) =
+        read_sessions(&sessions_dir(home), &stamped_session_files(home), Some(id));
+    (
+        sessions
+            .iter()
+            .any(|s| s.is_fork && s.cli_session_id.as_deref() == Some(id)),
+        unread,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn fully_read(path: &Path) -> Option<bool> {
+    parsed()
+        .get(path)
+        .map(|(_, entry)| matches!(entry, SessionFile::Full(_)))
 }
 
 fn sessions_dir(home: &Path) -> PathBuf {
@@ -130,16 +141,15 @@ impl AppSession {
     }
 }
 
-/// Each session file as last read, by path, with the stamp it was read at.
-/// `None` is a file that is not JSON.
-///
-/// The app rewrites one session's file while that session runs, and the
-/// facts of all of them are applied together, because a session's parent is
-/// resolved through another's file. Without this every such write would read
-/// and parse every file the app has ever kept; with it a watching process
-/// reads the one that moved. A process that has just started reads them all
-/// once.
-type Parsed = HashMap<PathBuf, (String, Option<AppSession>)>;
+/// A lookup for one fork can rule out another CLI session from its header.
+/// A lifecycle sweep needs the full record. Both reuse entries by path and
+/// file stamp, so a change to one session only invalidates that entry.
+enum SessionFile {
+    OtherCli(String),
+    Full(Option<AppSession>),
+}
+
+type Parsed = HashMap<PathBuf, (String, SessionFile)>;
 
 fn parsed() -> MutexGuard<'static, Parsed> {
     static PARSED: OnceLock<Mutex<Parsed>> = OnceLock::new();
@@ -153,25 +163,33 @@ fn parsed() -> MutexGuard<'static, Parsed> {
 /// file that is not JSON has none either, and will not until it is rewritten
 /// and its stamp moves. One that is there and cannot be read is counted
 /// unread, so the facts of the others land and this one is tried again.
-fn read_sessions(root: &Path, files: &[(PathBuf, String)]) -> (Vec<AppSession>, usize) {
+fn read_sessions(
+    root: &Path,
+    files: &[(PathBuf, String)],
+    wanted: Option<&str>,
+) -> (Vec<AppSession>, usize) {
     let mut unread = 0;
     let mut parsed = parsed();
-    // Files the app has removed, under this store only.
     let listed: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
     parsed.retain(|path, _| !path.starts_with(root) || listed.contains(path.as_path()));
-    let mut sessions = Vec::with_capacity(files.len());
+    let mut sessions = Vec::new();
     for (path, stamp) in files {
-        if let Some((read_at, session)) = parsed.get(path) {
-            if read_at == stamp {
-                sessions.extend(session.clone());
-                continue;
+        if let Some((_, entry)) = parsed.get(path).filter(|(at, _)| at == stamp) {
+            match entry {
+                SessionFile::Full(session) => {
+                    sessions.extend(session.clone());
+                    continue;
+                }
+                SessionFile::OtherCli(id) if wanted.is_some_and(|wanted| wanted != id) => continue,
+                _ => {}
             }
         }
-        match read_if_present(path) {
-            Ok(bytes) => {
-                let session = bytes.as_deref().and_then(AppSession::parse);
-                parsed.insert(path.clone(), (stamp.clone(), session.clone()));
-                sessions.extend(session);
+        match read_session_file(path, wanted) {
+            Ok(entry) => {
+                if let SessionFile::Full(session) = &entry {
+                    sessions.extend(session.clone());
+                }
+                parsed.insert(path.clone(), (stamp.clone(), entry));
             }
             Err(_) => {
                 parsed.remove(path);
@@ -182,8 +200,48 @@ fn read_sessions(root: &Path, files: &[(PathBuf, String)]) -> (Vec<AppSession>, 
     (sessions, unread)
 }
 
+fn read_session_file(path: &Path, wanted: Option<&str>) -> io::Result<SessionFile> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SessionFile::Full(None))
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    if let Some(wanted) = wanted {
+        (&mut file).take(4096).read_to_end(&mut bytes)?;
+        if let Some(id) = cli_id_prefix(&bytes).filter(|id| id != wanted) {
+            return Ok(SessionFile::OtherCli(id));
+        }
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(SessionFile::Full(AppSession::parse(&bytes)))
+}
+
+// Read top-level JSON fields from a bounded prefix. An unfamiliar layout,
+// a partial value or a missing id falls back to the ordinary full parser.
+fn cli_id_prefix(prefix: &[u8]) -> Option<String> {
+    fn value<T: serde::de::DeserializeOwned>(bytes: &mut &[u8]) -> Option<T> {
+        let mut stream = serde_json::Deserializer::from_slice(bytes).into_iter::<T>();
+        let result = stream.next()?.ok()?;
+        *bytes = &bytes[stream.byte_offset()..];
+        Some(result)
+    }
+    let mut bytes = prefix.trim_ascii_start().strip_prefix(b"{")?;
+    loop {
+        let key: String = value(&mut bytes)?;
+        bytes = bytes.trim_ascii_start().strip_prefix(b":")?;
+        if key == "cliSessionId" {
+            return value(&mut bytes);
+        }
+        value::<serde::de::IgnoredAny>(&mut bytes)?;
+        bytes = bytes.trim_ascii_start().strip_prefix(b",")?;
+    }
+}
+
 fn read(root: &Path, files: &[(PathBuf, String)]) -> Reading {
-    let (sessions, unread) = read_sessions(root, files);
+    let (sessions, unread) = read_sessions(root, files, None);
     let cli_ids: HashMap<&str, &str> = sessions
         .iter()
         .filter_map(|session| {
