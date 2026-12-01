@@ -33,7 +33,8 @@ impl SessionScopeArgs {
     name = "ai-hist",
     bin_name = "ai-hist",
     version,
-    about = "Sync, search, tag, and relay AI coding agent history"
+    about = "Sync, search, tag, and relay AI coding agent history",
+    after_help = "Local indexing stores transcripts in SQLite, including Antigravity messages and native step payloads. Agent Relay Desktop manages uploads in Settings → General → Upload policy. Shared sessions are visible to your workspace. Sessions you put on Agent Relay are always shared, even in Only sessions I choose mode. Hide session stops sharing and keeps any Cloud copy. Turning off Upload session prompts for Cloud deletion where policy allows."
 )]
 pub(crate) struct Cli {
     /// Explicit remote source connector (repeatable). Defaults to provider CLIs only.
@@ -227,7 +228,7 @@ pub(crate) enum Command {
         #[arg(long)]
         opencode_db: Option<PathBuf>,
     },
-    /// Sync agent history using the requested configured connectors.
+    /// Ingest agent history into local SQLite using the requested configured connectors.
     Sync {
         #[command(flatten)]
         scope: SessionScopeArgs,
