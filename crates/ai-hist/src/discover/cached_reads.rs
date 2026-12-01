@@ -1,6 +1,26 @@
 //! Reuse captured bytes where they are owned; parallelize uncached file reads.
 use super::*;
 
+/// A connector identity mismatch is a candidate diagnostic, like a file read error.
+pub(super) fn validate_identity(
+    provider: &dyn ShallowSessionProvider,
+    candidate: &Candidate,
+    session: Option<ShallowSession>,
+) -> Result<Option<ShallowSession>> {
+    if let Some(row) = &session {
+        anyhow::ensure!(
+            row.source == provider.source()
+                && !row.session_id.is_empty()
+                && candidate
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &row.session_id),
+            "source connector returned an empty or mismatched session identity"
+        );
+    }
+    Ok(session)
+}
+
 fn filesystem_jobs(entries: &mut [WindowEntry<'_>], scan: &ScanEnv<'_>) -> Result<Vec<usize>> {
     let mut jobs = Vec::new();
     for (index, entry) in entries.iter_mut().enumerate() {

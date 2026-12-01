@@ -717,6 +717,108 @@ fn a_hook_proves_a_hidden_claude_fork_even_without_an_entrypoint() {
 }
 
 #[test]
+fn a_missing_hook_recovery_file_does_not_roll_back_its_discovery_window() {
+    struct RemoveAfterRead(PathBuf);
+    impl ShallowSessionProvider for RemoveAfterRead {
+        fn source(&self) -> &'static str {
+            "claude"
+        }
+
+        fn enumerate(
+            &self,
+            env: &DiscoveryEnv<'_>,
+            limit: Option<usize>,
+        ) -> Result<Vec<Candidate>> {
+            ClaudeProvider.enumerate(env, limit)
+        }
+
+        fn read_shallow(
+            &self,
+            scan: &ScanEnv<'_>,
+            catalog: Option<&Connection>,
+            candidate: &Candidate,
+        ) -> Result<Option<ShallowSession>> {
+            let read = ClaudeProvider.read_shallow(scan, catalog, candidate)?;
+            if Path::new(&candidate.locator) == self.0 {
+                assert!(
+                    catalog.is_none(),
+                    "the initial read must run on a filesystem worker"
+                );
+                assert_eq!(read.as_ref().unwrap().session_id, "parent");
+                fs::rename(&self.0, self.0.with_extension("moved"))?;
+            }
+            Ok(read)
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let options = only(&["claude"]);
+    let mtime = 1_750_000_000_000;
+    let parent = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let fork = claude_session(
+        home.path(),
+        "fork",
+        &format!("{parent}{{\"sessionId\":\"fork\"}}\n{parent}"),
+        mtime,
+    );
+    let hook = crate::ingest_transcript_at_with_home(
+        &db,
+        home.path(),
+        "claude",
+        &fork,
+        Some("fork"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(hook.session_id.as_deref(), Some("fork"));
+
+    // Change the stamp to trigger bounded discovery of the already-proven fork.
+    set_mtime(&fork, mtime + 2_000);
+    for (name, offset) in [("first", 3_000), ("last", 1_000)] {
+        claude_session(
+            home.path(),
+            name,
+            &format!("{{\"sessionId\":\"{name}\"}}\n"),
+            mtime + offset,
+        );
+    }
+    let env = env_at(&conn, home.path());
+    let mut emitted = Vec::new();
+    let summary = discover_sessions_with_worker_limit(
+        &env,
+        &options,
+        &[&RemoveAfterRead(fork.clone())],
+        |row| emitted.push(row.session_id.clone()),
+        2,
+        IdentityRefresh::Streamed,
+    )
+    .unwrap();
+    assert_eq!(emitted, ["first", "last"]);
+    assert_eq!(summary.discovered, 2);
+    assert_eq!(summary.diagnostics.len(), 1);
+    let diagnostic = &summary.diagnostics[0];
+    assert_eq!(diagnostic.locator.as_deref(), fork.to_str());
+    assert_eq!(diagnostic.source, "claude");
+    assert!(diagnostic.error.contains("opening"), "{}", diagnostic.error);
+    for name in ["first", "last"] {
+        assert!(fetch_catalog_row(&conn, "claude", name).unwrap().is_some());
+    }
+    assert!(fetch_catalog_row(&conn, "claude", "parent")
+        .unwrap()
+        .is_none());
+
+    fs::rename(fork.with_extension("moved"), &fork).unwrap();
+    let retried = discover(&conn, home.path(), &options);
+    assert_eq!(
+        retried.ids(),
+        ["claude:first", "claude:fork", "claude:last"]
+    );
+    assert!(retried.summary.diagnostics.is_empty());
+}
+
+#[test]
 fn a_hook_snapshot_cannot_confirm_a_replacement_at_the_same_stat() {
     let home = tempfile::tempdir().unwrap();
     let conn = catalog();

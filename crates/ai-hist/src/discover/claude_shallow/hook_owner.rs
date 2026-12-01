@@ -36,12 +36,15 @@ pub(super) fn snapshot_stamp(basis: &str, metadata: &Metadata, bytes: &[u8]) -> 
 // A native-store change or an append can require a new shallow read even if
 // the previously captured fork record is still in this file. Apply its owner
 // to the bounded metadata only while the original snapshot prefix matches.
+// File and parse errors belong to the candidate read. Catalog errors propagate
+// to the caller so that a failed database operation still rolls back the window.
 pub(in crate::discover) fn recover_hook_owner(
     env: &DiscoveryEnv<'_>,
     provider: &dyn ShallowSessionProvider,
     candidate: &Candidate,
-    row: &mut ShallowSession,
+    read: &mut Result<Option<ShallowSession>>,
 ) -> Result<()> {
+    let Ok(Some(row)) = read else { return Ok(()) };
     if !super::local_provider(provider) || candidate.session_id.is_some() {
         return Ok(());
     }
@@ -70,8 +73,15 @@ pub(in crate::discover) fn recover_hook_owner(
     };
     let scan = env.scan();
     let recovered = if provisional.is_some() {
-        let bounded = read_bounded_jsonl(&scan, path)?;
-        read_claude_shallow(candidate, path, &bounded, (Some(owner), true))?
+        match read_bounded_jsonl(&scan, path)
+            .and_then(|bounded| read_claude_shallow(candidate, path, &bounded, (Some(owner), true)))
+        {
+            Ok(owned) => owned,
+            Err(error) => {
+                *read = Err(error);
+                return Ok(());
+            }
+        }
     } else {
         None
     };

@@ -166,10 +166,12 @@ fn apply_read_entry(
     writes: &mut WindowWrites,
 ) -> Result<()> {
     let conn = env.conn();
-    let read = item
+    let mut read = item
         .result
         .take()
-        .unwrap_or_else(|| item.provider.read_shallow(scan, Some(conn), item.candidate));
+        .unwrap_or_else(|| item.provider.read_shallow(scan, Some(conn), item.candidate))
+        .and_then(|row| cached_reads::validate_identity(item.provider, item.candidate, row));
+    claude_shallow::recover_hook_owner(env, item.provider, item.candidate, &mut read)?;
     let session = match read {
         Ok(Some(session)) => session,
         Ok(None) => {
@@ -187,22 +189,6 @@ fn apply_read_entry(
             return Ok(());
         }
     };
-    if session.source != item.provider.source()
-        || session.session_id.is_empty()
-        || item
-            .candidate
-            .session_id
-            .as_ref()
-            .is_some_and(|id| id != &session.session_id)
-    {
-        push_candidate_diagnostic(
-            summary,
-            item.provider,
-            item.candidate,
-            "source connector returned an empty or mismatched session identity".to_string(),
-        );
-        return Ok(());
-    }
     persist_discovered_session(env, &item, session, emitted_sessions, writes)
 }
 
@@ -230,7 +216,6 @@ fn persist_discovered_session(
     writes: &mut WindowWrites,
 ) -> Result<()> {
     let conn = env.conn();
-    claude_shallow::recover_hook_owner(env, item.provider, item.candidate, &mut session)?;
     session.source_stamp = Some(claude_shallow::stamp_for_row(env, item.provider, &session, &item.expected)?);
     session.discovery_state = "shallow".to_string();
     let row = upsert_shallow_session_in_transaction(
