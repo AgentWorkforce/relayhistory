@@ -83,20 +83,23 @@ its own capture and can send eligible evidence to the configured team history
 destination. Uploads contain normalized session records, including prompt and
 response text, session metadata, and session markers with the step content
 described above. Desktop scrubs upload bodies and may shorten oversized
-records. Antigravity follows the same session-sharing rules as other sources.
+records. Shared sessions are visible to members of your workspace. Antigravity
+follows the same session-sharing rules as other sources.
 
-In Agent Relay Desktop, open **Settings → Session sharing** to check the
+In Agent Relay Desktop, open **Settings → General → Upload policy** to check the
 effective mode:
 
-- **Only sessions I choose** keeps unselected sessions local. Check **Upload
-  session** on an individual session to see or change whether it is shared.
+- **Only sessions I choose** limits automatic uploads to sessions you have
+  selected. Sessions you put on Agent Relay are always shared with your
+  workspace, even in this mode.
 - **Automatically upload new sessions** shares new sessions and uses a baseline
-  to keep existing sessions local unless individually enabled.
+  to keep existing sessions out of automatic uploads unless individually enabled.
 - **Automatically upload all sessions, past and future** shares existing and
   future sessions automatically, subject to per-session exclusions.
 
 Choose **Only sessions I choose** to stop automatic sharing of unselected
-sessions. Previously selected sessions can remain eligible. For an
+local sessions. Previously selected sessions can remain eligible, and sessions
+you put on Agent Relay remain shared. For an
 individual session, use its menu in **My sessions**:
 
 - **Hide session** stops sharing and retains any existing Cloud copy.

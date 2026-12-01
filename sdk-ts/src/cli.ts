@@ -411,8 +411,9 @@ Every command that reads local history indexes it on first use; pass
 
 Local indexing stores transcript content, including Antigravity prompt and
 response text and native step payloads, in SQLite. Agent Relay Desktop manages
-team uploads in Settings → Session sharing. Choose Only sessions I choose to
-keep unselected sessions local. Hide session stops sharing and keeps any Cloud
+uploads in Settings → General → Upload policy. Shared sessions are visible
+to your workspace. Sessions you put on Agent Relay are always shared, even in
+Only sessions I choose mode. Hide session stops sharing and keeps any Cloud
 copy. Turning off Upload session prompts for Cloud deletion where policy allows.
 `;
 
