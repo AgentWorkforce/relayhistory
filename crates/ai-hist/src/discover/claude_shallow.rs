@@ -199,6 +199,7 @@ fn fold_claude_shallow_title(
 const NATIVE_STORE: &str = ":claude-store:";
 const SETTLED: &str = ":claude-opening";
 const RETRY: &str = ":claude-retry";
+const VERIFIED_FORK: &str = ":claude-native-opening";
 
 pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     super::file_candidates(
@@ -259,6 +260,7 @@ pub(super) fn read_file(
         let (is_fork, unread) =
             crate::ingest::sweep_phases::lifecycle::claude_desktop::is_fork(scan.home, &stem);
         if is_fork {
+            stamp_kind = VERIFIED_FORK;
             row = read_claude_shallow(candidate, path, &bounded, (Some(stem), true));
             if let Ok(Some(row)) = &mut row {
                 row.originator.get_or_insert_with(|| "claude-desktop".into());
@@ -291,24 +293,73 @@ pub(super) fn local_provider(provider: &dyn super::ShallowSessionProvider) -> bo
 // The source stamp of a settled row can be reused by discovery and hooks
 // as long as the transcript itself is unchanged.
 pub(super) fn same_transcript(stored: &str, expected: &str) -> bool {
-    stored.strip_suffix(SETTLED) == Some(transcript_stamp(expected))
+    stored.strip_suffix(SETTLED).or_else(|| stored.strip_suffix(VERIFIED_FORK))
+        == Some(transcript_stamp(expected))
 }
 
 pub(super) fn stamp_for_row(
+    conn: &rusqlite::Connection,
     provider: &dyn super::ShallowSessionProvider,
     row: &ShallowSession,
     expected: &str,
-) -> String {
+) -> Result<String> {
     if local_provider(provider) {
         if let Some(stamp) = &row.source_stamp {
-            if same_transcript(stamp, expected)
-                || stamp.strip_suffix(RETRY) == Some(transcript_stamp(expected))
-            {
-                return stamp.clone();
+            let base = transcript_stamp(expected);
+            if stamp.strip_suffix(VERIFIED_FORK) == Some(base) {
+                retire_inherited_locator(conn, provider, row, base)?;
+                return Ok(stamp.clone());
+            }
+            if same_transcript(stamp, expected) || stamp.strip_suffix(RETRY) == Some(base) {
+                return Ok(stamp.clone());
             }
         }
     }
-    expected.to_owned()
+    Ok(expected.to_owned())
+}
+
+// Before native evidence arrived, the only visible id may have been the
+// parent's. Retire that binding in this window's transaction while retaining
+// the parent's historical session and observations from any other source.
+fn retire_inherited_locator(
+    conn: &rusqlite::Connection,
+    provider: &dyn super::ShallowSessionProvider,
+    row: &ShallowSession,
+    base: &str,
+) -> Result<()> {
+    let Some(path) = row.raw_path.as_deref() else {
+        return Ok(());
+    };
+    let mut query = conn.prepare_cached(
+        "SELECT session_id, source_stamp FROM session_observations
+         WHERE source='claude' AND location='local' AND connector_id='claude'
+           AND connector_instance='default' AND access_state='available'
+           AND raw_locator=?1 AND session_id<>?2 AND source_stamp IS NOT NULL",
+    )?;
+    let rows = query.query_map(rusqlite::params![path, row.session_id], |record| {
+        Ok((record.get::<_, String>(0)?, record.get::<_, String>(1)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, previous) in rows {
+        // Scanner versions describe how the bytes were read. A previous
+        // scanner can have bound the exact same file to its inherited id.
+        let previous = transcript_stamp(&previous);
+        let previous = previous.strip_suffix(RETRY)
+            .or_else(|| previous.strip_suffix(SETTLED))
+            .or_else(|| previous.strip_suffix(VERIFIED_FORK))
+            .unwrap_or(previous);
+        let Some((_, old_file)) = previous.split_once(':') else { continue };
+        if !base.split_once(':').is_some_and(|(_, file)| file == old_file) {
+            continue;
+        }
+        let key = super::observation_key(provider, "claude", &id);
+        crate::observations::set_access(conn, &key, "unavailable")?;
+        conn.execute(
+            "UPDATE sessions SET raw_path=NULL WHERE source='claude' AND session_id=?1 AND raw_path=?2",
+            rusqlite::params![id, path],
+        )?;
+        super::observed_stamps::note_observation(conn, provider, "claude", &id, path);
+    }
+    Ok(())
 }
 
 pub(crate) fn claude_shallow_session_from_bytes(

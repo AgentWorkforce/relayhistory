@@ -430,6 +430,31 @@ fn a_small_unmarked_claude_fork_uses_its_first_owned_client_past_the_line_cap() 
 }
 
 #[test]
+fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let parent = "{\"sessionId\":\"a-parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let child = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop"}"#;
+    let body = format!("{parent}{child}\n{parent}");
+    claude_session(home.path(), "z-fork", &body, 1_750_000_000_000);
+    let options = only(&["claude"]);
+    assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:a-parent"]);
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_child.json");
+    write(&manifest, r#"{"cliSessionId":"z-fork","forkedFromSessionId":"local_parent"}"#);
+    assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:z-fork"]);
+    fs::remove_file(manifest).unwrap();
+    let cached = discover(&conn, home.path(), &options);
+    assert_eq!(cached.ids(), ["claude:z-fork"]);
+    assert_eq!(cached.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+    assert!(cached.row("z-fork").from_cache);
+    let retained = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
+    assert_eq!(retained.raw_path, None);
+    assert_eq!(retained.originator.as_deref(), Some("cli"));
+}
+
+#[test]
 fn a_hook_captured_claude_fork_keeps_its_own_path_when_discovery_sees_only_its_parent() {
     let home = tempfile::tempdir().unwrap();
     let db = home.path().join("history.db");

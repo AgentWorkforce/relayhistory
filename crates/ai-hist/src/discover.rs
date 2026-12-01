@@ -4502,7 +4502,7 @@ fn discover_sessions_with_worker_limit(
                 continue;
             }
             let mut session = session;
-            session.source_stamp = Some(claude_shallow::stamp_for_row(provider, &session, &expected));
+            session.source_stamp = Some(claude_shallow::stamp_for_row(conn, provider, &session, &expected)?);
             session.discovery_state = "shallow".to_string();
             // The upsert's RETURNING clause hands back the merged catalog row,
             // so what a caller sees is exactly what the catalog now holds
