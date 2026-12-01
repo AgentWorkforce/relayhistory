@@ -108,12 +108,14 @@ pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 8;
 /// invalidates every stored stamp, so a scanner that learns to extract a new
 /// field re-reads sources whose bytes never changed. `parser_version` keeps its
 /// existing meaning (full-ingest parser generation) and is untouched.
-pub const SHALLOW_SCANNER_VERSION: u32 = 18;
+pub const SHALLOW_SCANNER_VERSION: u32 = 19;
 
 // Version 17 reads Grok Bot names from account rosters. Cached transcripts
 // whose bytes are unchanged must still be revisited after upgrading.
 // Version 18 reads the Claude `entrypoint` as the originator, which unchanged
 // transcripts only gain by being read again.
+// Version 19 recovers the entrypoint of Claude forks with large inherited
+// histories, including forks whose files have not changed since version 18.
 
 /// Version 2 shipped the classification that hid standalone guardians (see
 /// [`crate::codex_is_subagent`]). Their rollouts never change on disk, so the
@@ -1402,16 +1404,19 @@ impl BoundedJsonl {
         self.tail.is_empty() && records(&self.head).nth(HEAD_SCAN_MAX_LINES).is_none()
     }
 
-    /// Records from the end of the file, newest first. For a file inside the
-    /// head budget this walks the head region backwards, so every record —
-    /// including ones past the head line cap — is reachable.
-    fn tail_records_rev(&self) -> impl Iterator<Item = &[u8]> {
-        let region = if self.tail.is_empty() {
+    /// The head doubles as the tail when the file fits in the head budget.
+    fn tail_region(&self) -> &[u8] {
+        if self.tail.is_empty() {
             &self.head
         } else {
             &self.tail
-        };
-        records_rev(region)
+        }
+    }
+
+    /// Records from the end of the file, newest first, including records
+    /// past the head line cap.
+    fn tail_records_rev(&self) -> impl Iterator<Item = &[u8]> {
+        records_rev(self.tail_region())
     }
 }
 
