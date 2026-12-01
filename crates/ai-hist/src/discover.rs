@@ -4437,12 +4437,14 @@ fn discover_sessions_with_worker_limit(
                     result,
                 } => (candidate, provider, expected, result),
             };
-            let read = match result {
-                Some(read) => read,
-                // Catalog-backed providers (and a window with nothing worth
-                // fanning out) read here, serially, with the connection.
-                None => provider.read_shallow(&scan, Some(conn), candidate),
-            };
+            // Catalog-backed providers and single-file windows read serially.
+            let mut read = result
+                .unwrap_or_else(|| provider.read_shallow(&scan, Some(conn), candidate))
+                .and_then(|row| cached_reads::validate_identity(provider, candidate, row));
+            if let Err(error) = claude_shallow::recover_hook_owner(env, provider, candidate, &mut read) {
+                window_error = Some(error);
+                break 'apply;
+            }
             let mut session = match read {
                 Ok(Some(session)) => session,
                 Ok(None) => {
@@ -4470,26 +4472,7 @@ fn discover_sessions_with_worker_limit(
                     continue;
                 }
             };
-            if session.source != provider.source()
-                || session.session_id.is_empty()
-                || candidate
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|id| id != &session.session_id)
-            {
-                summary.diagnostics.push(DiscoveryDiagnostic {
-                    connector_id: Some(provider.connector_id().into()),
-                    connector_instance: Some(provider.connector_instance().into()),
-                    location: Some(provider.location()),
-                    source: candidate.source.to_string(),
-                    locator: Some(candidate.locator.clone()),
-                    error: "source connector returned an empty or mismatched session identity"
-                        .to_string(),
-                });
-                continue;
-            }
-            let stamp = claude_shallow::recover_hook_owner(env, provider, candidate, &mut session)
-                .and_then(|()| claude_shallow::stamp_for_row(env, provider, &session, &expected));
+            let stamp = claude_shallow::stamp_for_row(env, provider, &session, &expected);
             session.discovery_state = "shallow".to_string();
             // The upsert's RETURNING clause hands back the merged catalog row,
             // so what a caller sees is exactly what the catalog now holds
