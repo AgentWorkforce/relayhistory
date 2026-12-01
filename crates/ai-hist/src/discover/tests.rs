@@ -469,6 +469,80 @@ fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path()
 }
 
 #[test]
+fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript() {
+    // The child's first turn is outside the bounded scan, between inherited
+    // records. A second, visible child turn arrives before the native marker.
+    let inherited = "{\"sessionId\":\"a-parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let hidden = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop"}"#;
+    let first = format!("{inherited}{hidden}\n{inherited}");
+    let turn = r#"{"sessionId":"z-fork","uuid":"child-turn","type":"user","message":{"role":"user","content":"next"}}"#;
+    for (operation, intermediate) in [
+        ("append", false), ("append", true), ("replace", false), ("rewrite", false),
+        ("legacy", false),
+    ] {
+        let replacement = operation != "append";
+        let home = tempfile::tempdir().unwrap();
+        let conn = catalog();
+        let path = claude_session(home.path(), "z-fork", &first, 1_750_000_000_000);
+        let options = only(&["claude"]);
+        assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:a-parent"]);
+        assert!(discover(&conn, home.path(), &options).row("a-parent").from_cache);
+
+        if operation == "legacy" {
+            let old = format!("v19:{}", crate::file_stamp_and_modified(&path).unwrap().0);
+            conn.execute("UPDATE session_observations SET source_stamp=?1", [old]).unwrap();
+        }
+        if replacement {
+            // Replace the file or rewrite it in place. Preserve its mtime and
+            // length, so a plain stat cannot distinguish it from the original.
+            if operation != "rewrite" {
+                fs::rename(&path, path.with_extension("old")).unwrap();
+            }
+            let mut other = first.replace("cli", "sdk");
+            let last = other[..other.len() - turn.len() - 2].rfind('\n').unwrap();
+            other.truncate(last + 1);
+            other.push_str(turn);
+            other.push_str(&" ".repeat(first.len() - other.len() - 1));
+            other.push('\n');
+            write(&path, &other);
+            set_mtime(&path, 1_750_000_000_000);
+        } else {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{turn}").unwrap();
+        }
+        if intermediate {
+            assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:z-fork"]);
+        }
+
+        let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+            .join("claude-code-sessions/account/org/local_child.json");
+        write(&manifest, r#"{"cliSessionId":"z-fork","forkedFromSessionId":"local_parent"}"#);
+        let found = discover(&conn, home.path(), &options);
+        assert_eq!(found.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+        fs::remove_file(manifest).unwrap();
+        for _ in 0..2 {
+            let after = discover(&conn, home.path(), &options);
+            assert_eq!(after.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+            let available: Vec<String> = conn.prepare(
+                "SELECT session_id FROM session_observations WHERE source='claude'
+                 AND location='local' AND access_state='available' AND raw_locator=?1 ORDER BY session_id",
+            ).unwrap().query_map([path.to_str().unwrap()], |r| r.get(0))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            if replacement {
+                assert_eq!(available, ["a-parent", "z-fork"]);
+            } else {
+                assert_eq!(available, ["z-fork"]);
+                assert!(after.row("z-fork").from_cache);
+            }
+        }
+        let parent = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
+        assert_eq!(parent.originator.as_deref(), Some("cli"));
+        assert_eq!(parent.raw_path.as_deref(), replacement.then(|| path.to_str().unwrap()));
+    }
+}
+
+#[test]
 fn a_hook_captured_claude_fork_keeps_its_own_path_when_discovery_sees_only_its_parent() {
     let home = tempfile::tempdir().unwrap();
     let db = home.path().join("history.db");

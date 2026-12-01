@@ -1,5 +1,8 @@
 //! A Claude shallow read: the head and tail folds over a bounded transcript.
 
+mod locator;
+pub(super) use locator::preferred_cached_owner;
+
 use super::{
     claude_substantive_prompt, claude_timestamp, parse_record, push_unique, records, BoundedJsonl,
     Candidate, ShallowSession,
@@ -260,6 +263,7 @@ pub(super) fn read_file(
     let path = Path::new(&candidate.locator);
     let bounded = super::read_bounded_jsonl(scan, path)?;
     let identity = claude_session_id_from_bounded(&bounded, path, None);
+    let mixed_owner = identity.as_ref().is_ok_and(|(_, mixed)| *mixed);
     let mut row = identity.and_then(|id| read_claude_shallow(candidate, path, &bounded, id));
     let Some(stem) = crate::ingest::claude_primary_stem(path) else {
         return row;
@@ -272,26 +276,36 @@ pub(super) fn read_file(
         Ok(None) => false,
         Err(_) => true,
     };
-    let mut stamp_kind = SETTLED;
+    let mut stamp_kind = Some(SETTLED);
     if needs_native {
         let (is_fork, unread) =
             crate::ingest::sweep_phases::lifecycle::claude_desktop::is_fork(scan.home, &stem, scan.claude_files);
         if is_fork {
-            stamp_kind = VERIFIED_FORK;
-            row = read_claude_shallow(candidate, path, &bounded, (Some(stem), true));
+            stamp_kind = Some(VERIFIED_FORK);
+            row = read_claude_shallow(candidate, path, &bounded, (Some(stem.clone()), true));
             if let Ok(Some(row)) = &mut row {
                 row.originator.get_or_insert_with(|| "claude-desktop".into());
             }
         } else if unread > 0 {
-            stamp_kind = RETRY;
+            stamp_kind = Some(RETRY);
         } else {
             // Keep the native store stamp. New evidence rechecks this row.
-            return row;
+            stamp_kind = None;
         }
     }
     if let Ok(Some(row)) = &mut row {
         let base = transcript_stamp(&candidate.stamp);
-        row.source_stamp = Some(super::stored_stamp(&format!("{base}{stamp_kind}")));
+        let stamp = match stamp_kind {
+            Some(kind) => super::stored_stamp(&format!("{base}{kind}")),
+            None => super::stored_stamp(&candidate.stamp),
+        };
+        row.source_stamp = Some(if row.session_id != stem {
+            locator::provisional_stamp(scan, path, base, stamp)
+        } else if mixed_owner {
+            format!("{stamp}{}", locator::CONFIRMED_OWNER)
+        } else {
+            stamp
+        });
     }
     row
 }
@@ -310,6 +324,9 @@ pub(super) fn local_provider(provider: &dyn super::ShallowSessionProvider) -> bo
 // The source stamp of a settled row can be reused by discovery and hooks
 // as long as the transcript itself is unchanged.
 pub(super) fn same_transcript(stored: &str, expected: &str) -> bool {
+    if let Some((basis, _)) = locator::provisional_parts(stored) {
+        return basis == expected;
+    }
     stored.strip_suffix(SETTLED).or_else(|| stored.strip_suffix(VERIFIED_FORK))
         == Some(transcript_stamp(expected))
 }
@@ -320,63 +337,20 @@ pub(super) fn stamp_for_row(
     row: &ShallowSession,
     expected: &str,
 ) -> Result<String> {
-    if local_provider(provider) {
-        if let Some(stamp) = &row.source_stamp {
-            let base = transcript_stamp(expected);
-            if stamp.strip_suffix(VERIFIED_FORK) == Some(base) {
-                retire_inherited_locator(conn, provider, row, base)?;
-                return Ok(stamp.clone());
-            }
-            if same_transcript(stamp, expected) || stamp.strip_suffix(RETRY) == Some(base) {
-                return Ok(stamp.clone());
-            }
-        }
+    let Some(stamp) = row.source_stamp.as_deref().filter(|_| local_provider(provider)) else {
+        return Ok(expected.to_owned());
+    };
+    let confirmed = stamp.strip_suffix(locator::CONFIRMED_OWNER);
+    let stamp = confirmed.unwrap_or(stamp);
+    let basis = locator::provisional_parts(stamp).map_or(stamp, |(basis, _)| basis);
+    let base = transcript_stamp(expected);
+    if confirmed.is_some() || basis.strip_suffix(VERIFIED_FORK) == Some(base) {
+        locator::retire_inherited_locator(conn, provider, row, base)?;
+    }
+    if basis == expected || same_transcript(basis, expected) || basis.strip_suffix(RETRY) == Some(base) {
+        return Ok(stamp.to_owned());
     }
     Ok(expected.to_owned())
-}
-
-// Before native evidence arrived, the only visible id may have been the
-// parent's. Retire that binding in this window's transaction while retaining
-// the parent's historical session and observations from any other source.
-fn retire_inherited_locator(
-    conn: &rusqlite::Connection,
-    provider: &dyn super::ShallowSessionProvider,
-    row: &ShallowSession,
-    base: &str,
-) -> Result<()> {
-    let Some(path) = row.raw_path.as_deref() else {
-        return Ok(());
-    };
-    let mut query = conn.prepare_cached(
-        "SELECT session_id, source_stamp FROM session_observations
-         WHERE source='claude' AND location='local' AND connector_id='claude'
-           AND connector_instance='default' AND access_state='available'
-           AND raw_locator=?1 AND session_id<>?2 AND source_stamp IS NOT NULL",
-    )?;
-    let rows = query.query_map(rusqlite::params![path, row.session_id], |record| {
-        Ok((record.get::<_, String>(0)?, record.get::<_, String>(1)?))
-    })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, previous) in rows {
-        // Scanner versions describe how the bytes were read. A previous
-        // scanner can have bound the exact same file to its inherited id.
-        let previous = transcript_stamp(&previous);
-        let previous = previous.strip_suffix(RETRY)
-            .or_else(|| previous.strip_suffix(SETTLED))
-            .or_else(|| previous.strip_suffix(VERIFIED_FORK))
-            .unwrap_or(previous);
-        let Some((_, old_file)) = previous.split_once(':') else { continue };
-        if !base.split_once(':').is_some_and(|(_, file)| file == old_file) {
-            continue;
-        }
-        let key = super::observation_key(provider, "claude", &id);
-        crate::observations::set_access(conn, &key, "unavailable")?;
-        conn.execute(
-            "UPDATE sessions SET raw_path=NULL WHERE source='claude' AND session_id=?1 AND raw_path=?2",
-            rusqlite::params![id, path],
-        )?;
-        super::observed_stamps::note_observation(conn, provider, "claude", &id, path);
-    }
-    Ok(())
 }
 
 pub(crate) fn claude_shallow_session_from_bytes(
@@ -386,13 +360,19 @@ pub(crate) fn claude_shallow_session_from_bytes(
     let bounded = super::bounded_jsonl_from_bytes(bytes);
     let path = Path::new(&candidate.locator);
     let identity = claude_session_id_from_bounded(&bounded, path, candidate.session_id.as_deref())?;
+    let mixed_owner = identity.1;
     let mut row = read_claude_shallow(candidate, path, &bounded, identity)?;
     if let Some(row) = &mut row {
         if row.originator.is_none() {
             row.originator = first_owned_client(records(bytes), &row.session_id);
         }
         if row.originator.is_some() && candidate.session_id.is_some() {
-            row.source_stamp = Some(super::stored_stamp(&format!("{}{SETTLED}", candidate.stamp)));
+            let stamp = super::stored_stamp(&format!("{}{SETTLED}", candidate.stamp));
+            row.source_stamp = Some(if mixed_owner {
+                format!("{stamp}{}", locator::CONFIRMED_OWNER)
+            } else {
+                stamp
+            });
         }
     }
     Ok(row)
