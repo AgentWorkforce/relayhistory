@@ -192,7 +192,9 @@ fn lookup_unchanged_entry<'c>(
     else {
         return Ok(None);
     };
-    if !observed_stamps::matches(env.fresh_paths, stamp.as_deref(), expected) {
+    if !observed_stamps::matches(
+        env.fresh_paths, stamp.as_deref(), expected, provider, candidate,
+    ) {
         return Ok(None);
     }
     match identity {
