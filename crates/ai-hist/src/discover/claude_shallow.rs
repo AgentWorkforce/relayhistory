@@ -194,10 +194,37 @@ fn fold_claude_shallow_title(
     session.agent_name = titles.agent_name;
 }
 
-pub(super) fn read_claude_shallow(
+pub(super) fn read_file(
+    scan: &super::ScanEnv<'_>,
+    candidate: &Candidate,
+) -> Result<Option<ShallowSession>> {
+    let path = Path::new(&candidate.locator);
+    let bounded = super::read_bounded_jsonl(scan, path)?;
+    read_claude_shallow(candidate, path, &bounded, |owner| {
+        let forks = scan.claude_desktop_forks.get_or_init(|| {
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::fork_ids(scan.home)
+        });
+        forks.contains(owner).then(|| "claude-desktop".to_owned())
+    })
+}
+
+pub(crate) fn claude_shallow_session_from_bytes(
+    candidate: &Candidate,
+    bytes: &[u8],
+) -> Result<Option<ShallowSession>> {
+    let bounded = super::bounded_jsonl_from_bytes(bytes);
+    read_claude_shallow(candidate, Path::new(&candidate.locator), &bounded, |owner| {
+        records(bytes)
+            .filter_map(parse_record)
+            .find_map(|value| claude_entrypoint(&value, Some(owner)))
+    })
+}
+
+fn read_claude_shallow(
     candidate: &Candidate,
     path: &Path,
     bounded: &BoundedJsonl,
+    fork_originator: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Option<ShallowSession>> {
     let mut session = ShallowSession {
         source: "claude".into(),
@@ -232,12 +259,11 @@ pub(super) fn read_claude_shallow(
             break;
         }
     }
-    // Copied parent records can fill the entire head. Use the first
-    // entrypoint observed for the fork itself in the remaining sample.
-    if owner.is_some() && session.originator.is_none() {
-        session.originator = bounded.tail_records_rev().rev()
-            .filter_map(parse_record)
-            .find_map(|value| claude_entrypoint(&value, owner));
+    // A fork can resume in another client. When the opening is outside
+    // the head, only its native desktop fork record or a complete snapshot
+    // can establish which client opened it.
+    if session.originator.is_none() {
+        session.originator = owner.and_then(fork_originator);
     }
     fold_claude_shallow_tail(&mut session, bounded, owner);
     fold_claude_shallow_title(&mut session, bounded, owner);

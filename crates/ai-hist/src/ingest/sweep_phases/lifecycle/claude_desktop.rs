@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Where the desktop app keeps its data under `home` on each platform.
-pub(super) fn app_dir(home: &Path) -> PathBuf {
+pub(crate) fn app_dir(home: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Claude")
     } else if cfg!(windows) {
@@ -41,13 +41,7 @@ pub(super) fn plan(home: &Path) -> Result<Plan> {
     let Some(mut stamp) = files_stamp(std::slice::from_ref(&root)) else {
         return Ok(Plan::none());
     };
-    let files: Vec<(PathBuf, String)> = session_files(home)
-        .into_iter()
-        .map(|path| {
-            let file = files_stamp(std::slice::from_ref(&path)).unwrap_or_else(|| "-;".into());
-            (path, file)
-        })
-        .collect();
+    let files = stamped_session_files(home);
     for (_, file) in &files {
         stamp.push_str(file);
     }
@@ -55,6 +49,26 @@ pub(super) fn plan(home: &Path) -> Result<Plan> {
         stamp: Some(stamp),
         read: Box::new(move || Ok(read(&root, &files))),
     })
+}
+
+fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
+    session_files(home)
+        .into_iter()
+        .map(|path| {
+            let file = files_stamp(std::slice::from_ref(&path)).unwrap_or_else(|| "-;".into());
+            (path, file)
+        })
+        .collect()
+}
+
+/// Native CLI session IDs of forks the Claude desktop app created.
+pub(crate) fn fork_ids(home: &Path) -> HashSet<String> {
+    let (sessions, _) = read_sessions(&sessions_dir(home), &stamped_session_files(home));
+    sessions
+        .into_iter()
+        .filter(|session| session.is_fork)
+        .filter_map(|session| session.cli_session_id)
+        .collect()
 }
 
 fn sessions_dir(home: &Path) -> PathBuf {
@@ -89,6 +103,7 @@ fn json_files_below(dir: &Path, depth: usize) -> Vec<PathBuf> {
 struct AppSession {
     session_id: Option<String>,
     cli_session_id: Option<String>,
+    is_fork: bool,
     archived: Option<bool>,
     archive_set_at_ms: Option<i64>,
     spawned_from: Option<String>,
@@ -102,6 +117,7 @@ impl AppSession {
         Some(Self {
             session_id: text("sessionId"),
             cli_session_id: text("cliSessionId"),
+            is_fork: text("forkedFromSessionId").is_some(),
             archived: session.get("isArchived").and_then(Value::as_bool),
             archive_set_at_ms: session.get("archiveSetAtMs").and_then(Value::as_i64),
             spawned_from: non_empty_id(
@@ -137,7 +153,7 @@ fn parsed() -> MutexGuard<'static, Parsed> {
 /// file that is not JSON has none either, and will not until it is rewritten
 /// and its stamp moves. One that is there and cannot be read is counted
 /// unread, so the facts of the others land and this one is tried again.
-fn read(root: &Path, files: &[(PathBuf, String)]) -> Reading {
+fn read_sessions(root: &Path, files: &[(PathBuf, String)]) -> (Vec<AppSession>, usize) {
     let mut unread = 0;
     let mut parsed = parsed();
     // Files the app has removed, under this store only.
@@ -163,7 +179,11 @@ fn read(root: &Path, files: &[(PathBuf, String)]) -> Reading {
             }
         }
     }
-    drop(parsed);
+    (sessions, unread)
+}
+
+fn read(root: &Path, files: &[(PathBuf, String)]) -> Reading {
+    let (sessions, unread) = read_sessions(root, files);
     let cli_ids: HashMap<&str, &str> = sessions
         .iter()
         .filter_map(|session| {

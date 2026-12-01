@@ -57,7 +57,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
 use crate::project_identity::ProjectKeyMethod;
 use crate::{
@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod claude_shallow;
-use claude_shallow::read_claude_shallow;
+pub(crate) use claude_shallow::claude_shallow_session_from_bytes;
 mod engine;
 use engine::discover_sessions_with_worker_limit;
 pub(crate) mod sqlite_snapshot;
@@ -432,6 +432,7 @@ pub struct DiscoveryEnv<'a> {
     pub opencode_storage_dir: PathBuf,
     conn: &'a Connection,
     counters: CounterCell,
+    claude_desktop_forks: OnceLock<std::collections::HashSet<String>>,
     /// Changed paths for this sweep's discovery pass. `None` enumerates
     /// every candidate. Never set on the fingerprint environment: a partial
     /// listing must not become the cached picture of a source.
@@ -465,6 +466,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_storage_dir: roots.opencode_storage_dir,
             conn,
             counters: CounterCell::default(),
+            claude_desktop_forks: OnceLock::new(),
             path_scope: None,
             fresh_paths: false,
         }
@@ -546,6 +548,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db_pinned: self.opencode_db_pinned,
             opencode_storage_dir: &self.opencode_storage_dir,
             counters: &self.counters,
+            claude_desktop_forks: &self.claude_desktop_forks,
         }
     }
 
@@ -595,6 +598,7 @@ pub struct ScanEnv<'a> {
     /// Root of OpenCode's legacy `storage/` JSON tree.
     pub opencode_storage_dir: &'a Path,
     counters: &'a CounterCell,
+    claude_desktop_forks: &'a OnceLock<std::collections::HashSet<String>>,
     pub(crate) provider_roots: &'a crate::ProviderRoots,
 }
 
@@ -1385,7 +1389,7 @@ fn records(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Non-empty complete records, newest first.
-fn records_rev(buffer: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+fn records_rev(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
     buffer
         .rsplit(|&byte| byte == b'\n')
         .filter_map(trimmed_record)
@@ -1407,7 +1411,7 @@ impl BoundedJsonl {
     /// Records from the end of the file, newest first. For a file inside the
     /// head budget this walks the head region backwards, so every record —
     /// including ones past the head line cap — is reachable.
-    fn tail_records_rev(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+    fn tail_records_rev(&self) -> impl Iterator<Item = &[u8]> {
         let region = if self.tail.is_empty() {
             &self.head
         } else {
@@ -1642,18 +1646,8 @@ impl ShallowSessionProvider for ClaudeProvider {
         _catalog: Option<&Connection>,
         candidate: &Candidate,
     ) -> Result<Option<ShallowSession>> {
-        let path = PathBuf::from(&candidate.locator);
-        let bounded = read_bounded_jsonl(scan, &path)?;
-        read_claude_shallow(candidate, &path, &bounded)
+        claude_shallow::read_file(scan, candidate)
     }
-}
-
-pub(crate) fn claude_shallow_session_from_bytes(
-    candidate: &Candidate,
-    bytes: &[u8],
-) -> Result<Option<ShallowSession>> {
-    let path = PathBuf::from(&candidate.locator);
-    read_claude_shallow(candidate, &path, &bounded_jsonl_from_bytes(bytes))
 }
 
 // ---------------------------------------------------------------------------
