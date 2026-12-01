@@ -300,7 +300,7 @@ pub(super) fn read_file(
             None => super::stored_stamp(&candidate.stamp),
         };
         row.source_stamp = Some(if row.session_id != stem {
-            locator::witnessed_stamp(scan, path, base, stamp, locator::PROVISIONAL)
+            locator::witnessed_stamp(scan, path, base, &stamp, locator::PROVISIONAL)?
         } else if mixed_owner {
             format!("{stamp}{}", locator::CONFIRMED_OWNER)
         } else {

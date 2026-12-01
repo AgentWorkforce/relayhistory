@@ -469,6 +469,26 @@ fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path()
 }
 
 #[test]
+fn a_changed_claude_candidate_defers_its_provisional_parent_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let inherited = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n";
+    let path = claude_session(home.path(), "fork", inherited, 1_750_000_000_000);
+    let env = env_at(&conn, home.path());
+    let candidate = claude_shallow::candidates(&env).unwrap().remove(0);
+    write(&path, &inherited.repeat(2));
+    assert!(claude_shallow::read_file(&env.scan(), &candidate).is_err());
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_fork.json");
+    write(&manifest, r#"{"cliSessionId":"fork","forkedFromSessionId":"local_parent"}"#);
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(found.ids(), ["claude:fork"]);
+    assert_eq!(found.row("fork").originator.as_deref(), Some("claude-desktop"));
+    assert!(fetch_catalog_row(&conn, "claude", "parent").unwrap().is_none());
+}
+
+#[test]
 fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript() {
     // The child's first turn is outside the bounded scan, between inherited
     // records. A second, visible child turn arrives before the native marker.
