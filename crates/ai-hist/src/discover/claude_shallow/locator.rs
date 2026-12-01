@@ -1,5 +1,7 @@
 //! Evidence for retiring a provisional parent binding at a Claude fork's path.
-use crate::discover::{self as discovery, ScanEnv, ShallowSession, ShallowSessionProvider};
+use crate::discover::{
+    self as discovery, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider,
+};
 use crate::ingest::transcript_cursor::{
     committed_prefix_matches, whole_file_cursor, TranscriptFileCursor,
 };
@@ -8,19 +10,23 @@ use std::path::Path;
 
 // A read-time hint; removed before persisting the source stamp.
 pub(super) const CONFIRMED_OWNER: &str = ":claude-confirmed-owner";
-const PROVISIONAL: &str = ":claude-provisional:";
+pub(super) const PROVISIONAL: &str = ":claude-provisional:";
+const SHARED_OWNER: &str = ":claude-shared-owner:";
 
-pub(super) fn provisional_parts(stamp: &str) -> Option<(&str, &str)> {
-    stamp.split_once(PROVISIONAL)
+pub(super) fn stamp_basis(stamp: &str) -> &str {
+    stamp
+        .split_once(PROVISIONAL)
+        .or_else(|| stamp.split_once(SHARED_OWNER))
+        .map_or(stamp, |(basis, _)| basis)
 }
 
-// Only a file attributed to a different session than its filename needs an
-// append witness. Use the cursor's bounded digest and its file identity.
-pub(super) fn provisional_stamp(
+// Keep file-generation evidence only while the locator is disputed.
+pub(super) fn witnessed_stamp(
     scan: &ScanEnv<'_>,
     path: &Path,
     raw: &str,
     basis: String,
+    kind: &str,
 ) -> String {
     let Ok((cursor, bytes)) = whole_file_cursor(path) else {
         return basis;
@@ -31,35 +37,38 @@ pub(super) fn provisional_stamp(
         return basis;
     }
     match serde_json::to_string(&cursor) {
-        Ok(encoded) => format!("{basis}{PROVISIONAL}{encoded}"),
+        Ok(encoded) => format!("{basis}{kind}{encoded}"),
         Err(_) => basis,
     }
 }
 
-fn same_generation(previous: &str, path: &Path) -> bool {
-    // A pre-upgrade stat alone cannot distinguish a reused path. Keep that
-    // historical observation until the scanner can tie it to a generation.
-    let Some((_, encoded)) = provisional_parts(previous) else {
+fn same_generation(scan: &ScanEnv<'_>, previous: &str, kind: &str, path: &Path) -> bool {
+    let Some((_, encoded)) = previous.split_once(kind) else {
         return false;
     };
     let Ok(cursor) = serde_json::from_str::<TranscriptFileCursor>(encoded) else {
         return false;
     };
-    committed_prefix_matches(&cursor, path).valid
+    let check = committed_prefix_matches(&cursor, path);
+    if check.bytes_read != 0 {
+        scan.note_open();
+        scan.note_bytes(check.bytes_read);
+    }
+    check.valid
 }
 
 // Two historical sessions can legitimately retain a reused pathname. When a
 // locator lookup selects the provisional alias, prefer the filename's owner
 // only if its available observation covers this locator and the current stamp.
 pub(in crate::discover) fn preferred_cached_owner(
-    conn: &rusqlite::Connection,
+    env: &DiscoveryEnv<'_>,
     provider: &dyn ShallowSessionProvider,
     candidate: &discovery::Candidate,
     cached: Option<(String, Option<String>)>,
 ) -> Result<Option<(String, Option<String>)>> {
     use rusqlite::OptionalExtension;
 
-    let Some((selected, _)) = &cached else {
+    let Some((selected, selected_stamp)) = &cached else {
         return Ok(cached);
     };
     if candidate.session_id.is_some() || !super::local_provider(provider) {
@@ -69,10 +78,22 @@ pub(in crate::discover) fn preferred_cached_owner(
     let Some(owner) = path.file_stem().and_then(|s| s.to_str()) else {
         return Ok(cached);
     };
-    if selected == owner || crate::ingest::is_claude_sidecar_file(path) {
+    if crate::ingest::is_claude_sidecar_file(path) {
         return Ok(cached);
     }
-    let verified: Option<String> = conn
+    if selected == owner {
+        if let Some(stamp) = selected_stamp
+            .as_deref()
+            .filter(|s| s.contains(SHARED_OWNER))
+        {
+            if !same_generation(&env.scan(), stamp, SHARED_OWNER, path) {
+                return Ok(None);
+            }
+        }
+        return Ok(cached);
+    }
+    let verified: Option<String> = env
+        .conn()
         .prepare_cached(
             "SELECT o.source_stamp FROM session_observations o
          JOIN sessions s ON s.source=o.source AND s.session_id=o.session_id
@@ -82,26 +103,34 @@ pub(in crate::discover) fn preferred_cached_owner(
         )?
         .query_row(rusqlite::params![owner, candidate.locator], |r| r.get(0))
         .optional()?;
-    if let Some(stamp) =
-        verified.filter(|s| super::same_transcript(s, &discovery::stored_stamp(&candidate.stamp)))
-    {
-        return Ok(Some((owner.to_owned(), Some(stamp))));
-    }
-    Ok(cached)
+    let Some(stamp) = verified else {
+        return Ok(cached);
+    };
+    let expected = discovery::stored_stamp(&candidate.stamp);
+    Ok((super::same_transcript(&stamp, &expected)
+        && same_generation(&env.scan(), &stamp, SHARED_OWNER, path))
+    .then(|| (owner.to_owned(), Some(stamp))))
 }
 
 // Before native evidence arrived, the only visible id may have been the
 // parent's. Retire that binding in this window's transaction while retaining
 // the parent's historical session and observations from any other source.
-pub(super) fn retire_inherited_locator(
-    conn: &rusqlite::Connection,
+pub(super) fn reconcile_owner(
+    env: &DiscoveryEnv<'_>,
     provider: &dyn ShallowSessionProvider,
     row: &ShallowSession,
     base: &str,
-) -> Result<()> {
-    let Some(path) = row.raw_path.as_deref() else {
-        return Ok(());
+    stamp: &str,
+    confirmed: bool,
+) -> Result<String> {
+    let Some(locator) = row.raw_path.as_deref() else {
+        return Ok(stamp.to_owned());
     };
+    let path = Path::new(locator);
+    if path.file_stem().and_then(|stem| stem.to_str()) != Some(row.session_id.as_str()) {
+        return Ok(stamp.to_owned());
+    }
+    let conn = env.conn();
     let mut query = conn.prepare_cached(
         "SELECT session_id, source_stamp FROM session_observations
          WHERE source='claude' AND location='local' AND connector_id='claude'
@@ -109,29 +138,34 @@ pub(super) fn retire_inherited_locator(
            AND raw_locator=?1 AND session_id<>?2 AND source_stamp IS NOT NULL",
     )?;
     let rows = query
-        .query_map(rusqlite::params![path, row.session_id], |record| {
+        .query_map(rusqlite::params![locator, row.session_id], |record| {
             Ok((record.get::<_, String>(0)?, record.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !rows.is_empty()
-        && !crate::file_stamp_and_modified(Path::new(path)).is_ok_and(|(raw, _)| {
-            base.split_once(':')
-                .is_some_and(|(_, scanned)| scanned == raw)
-        })
+    let Some((_, scanned)) = base.split_once(':') else {
+        return Ok(stamp.to_owned());
+    };
+    if rows.is_empty() || !crate::file_stamp_and_modified(path).is_ok_and(|(raw, _)| raw == scanned)
     {
-        return Ok(());
+        return Ok(stamp.to_owned());
     }
+    let mut shared = false;
     for (id, previous) in rows {
-        if !same_generation(&previous, Path::new(path)) {
+        if !confirmed || !same_generation(&env.scan(), &previous, PROVISIONAL, path) {
+            shared = true;
             continue;
         }
         let key = discovery::observation_key(provider, "claude", &id);
         crate::observations::set_access(conn, &key, "unavailable")?;
         conn.execute(
             "UPDATE sessions SET raw_path=NULL WHERE source='claude' AND session_id=?1 AND raw_path=?2",
-            rusqlite::params![id, path],
+            rusqlite::params![id, locator],
         )?;
-        discovery::observed_stamps::note_observation(conn, provider, "claude", &id, path);
+        discovery::observed_stamps::note_observation(conn, provider, "claude", &id, locator);
     }
-    Ok(())
+    Ok(if shared {
+        witnessed_stamp(&env.scan(), path, scanned, stamp.to_owned(), SHARED_OWNER)
+    } else {
+        stamp.to_owned()
+    })
 }

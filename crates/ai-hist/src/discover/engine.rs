@@ -190,7 +190,8 @@ fn lookup_unchanged_entry<'c>(
     identity: IdentityRefresh,
 ) -> Result<Option<WindowEntry<'c>>> {
     let conn = env.conn();
-    let Some((id, stamp)) = observed_stamps::observed_candidate_stamp(conn, provider, candidate)?
+    let observed = observed_stamps::observed_candidate_stamp(conn, provider, candidate)?;
+    let Some((id, stamp)) = super::claude_shallow::preferred_cached_owner(env, provider, candidate, observed)?
     else {
         return Ok(None);
     };
