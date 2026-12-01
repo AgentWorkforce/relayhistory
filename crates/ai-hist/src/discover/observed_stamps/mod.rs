@@ -524,8 +524,22 @@ fn rollback_count() -> u64 {
     ROLLBACKS.with(Cell::get)
 }
 
-pub(super) fn matches(fresh: bool, stamp: Option<&str>, expected: &str) -> bool {
-    !fresh && stamp == Some(expected)
+pub(super) fn matches(
+    fresh: bool,
+    stamp: Option<&str>,
+    expected: &str,
+    provider: &dyn ShallowSessionProvider,
+    candidate: &Candidate,
+) -> bool {
+    !fresh && stamp.is_some_and(|stored| {
+        stored == expected
+            || (candidate.session_id.is_none()
+                && candidate.source == "claude"
+                && provider.connector_id() == "claude"
+                && provider.location() == super::SessionLocation::Local
+                && provider.connector_instance() == "default"
+                && super::claude_shallow::same_transcript(stored, expected))
+    })
 }
 
 #[cfg(test)]

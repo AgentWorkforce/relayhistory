@@ -213,8 +213,8 @@ pub(super) fn candidates(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>
     if !candidates.is_empty() {
         let forks = crate::ingest::sweep_phases::lifecycle::claude_desktop::fork_ids(&env.home);
         for candidate in &mut candidates {
-            let stem = Path::new(&candidate.locator).file_stem().and_then(|s| s.to_str());
-            if stem.is_some_and(|id| forks.contains(id)) {
+            let stem = crate::ingest::claude_primary_stem(Path::new(&candidate.locator));
+            if stem.is_some_and(|id| forks.contains(&id)) {
                 candidate.stamp.push_str(DESKTOP_FORK_STAMP);
             }
         }
@@ -228,11 +228,21 @@ pub(super) fn read_file(
 ) -> Result<Option<ShallowSession>> {
     let path = Path::new(&candidate.locator);
     let bounded = super::read_bounded_jsonl(scan, path)?;
-    read_claude_shallow(candidate, path, &bounded, |owner| {
-        (candidate.stamp.ends_with(DESKTOP_FORK_STAMP)
-            && path.file_stem().and_then(|s| s.to_str()) == Some(owner))
-            .then(|| "claude-desktop".to_owned())
-    })
+    let marked = candidate.stamp.ends_with(DESKTOP_FORK_STAMP);
+    let owner = path.file_stem().and_then(|stem| stem.to_str()).filter(|_| marked);
+    let mut row = read_claude_shallow(candidate, path, &bounded, owner)?;
+    if let Some(row) = &mut row {
+        if marked && row.originator.is_none() {
+            row.originator = Some("claude-desktop".into());
+        }
+    }
+    Ok(row)
+}
+
+// Losing access to a native fork record does not change an unchanged
+// transcript's opening client or its previously verified owner.
+pub(super) fn same_transcript(stored: &str, expected: &str) -> bool {
+    stored.strip_suffix(DESKTOP_FORK_STAMP) == Some(expected)
 }
 
 pub(crate) fn claude_shallow_session_from_bytes(
@@ -240,25 +250,31 @@ pub(crate) fn claude_shallow_session_from_bytes(
     bytes: &[u8],
 ) -> Result<Option<ShallowSession>> {
     let bounded = super::bounded_jsonl_from_bytes(bytes);
-    let mut row = read_claude_shallow(candidate, Path::new(&candidate.locator), &bounded, |_| None)?;
+    let mut row = read_claude_shallow(
+        candidate,
+        Path::new(&candidate.locator),
+        &bounded,
+        candidate.session_id.as_deref(),
+    )?;
     if let Some(row) = &mut row {
-        // Hook capture validated the whole file. Its owner can be absent
-        // from both bounded samples or differ from the parent visible there.
-        let owner = candidate.session_id.as_deref().unwrap_or(&row.session_id);
-        if row.session_id != owner || row.originator.is_none() {
-            row.originator = records(bytes)
-                .filter_map(parse_record)
-                .find_map(|value| claude_entrypoint(&value, Some(owner)));
+        if row.originator.is_none() {
+            row.originator = first_owned_client(records(bytes), &row.session_id);
         }
     }
     Ok(row)
+}
+
+fn first_owned_client<'a>(lines: impl Iterator<Item = &'a [u8]>, owner: &str) -> Option<String> {
+    lines
+        .filter_map(parse_record)
+        .find_map(|value| claude_entrypoint(&value, Some(owner)))
 }
 
 fn read_claude_shallow(
     candidate: &Candidate,
     path: &Path,
     bounded: &BoundedJsonl,
-    fork_originator: impl FnOnce(&str) -> Option<String>,
+    verified_owner: Option<&str>,
 ) -> Result<Option<ShallowSession>> {
     let mut session = ShallowSession {
         source: "claude".into(),
@@ -266,7 +282,7 @@ fn read_claude_shallow(
         ..Default::default()
     };
     let mut models = Vec::new();
-    let (session_id, inherits) = claude_session_id_from_bounded(bounded, path)?;
+    let (session_id, inherits) = claude_session_id_from_bounded(bounded, path, verified_owner)?;
     let owner = session_id.as_deref().filter(|_| inherits);
     // A subagent sidecar transcript is its own file whose records carry the
     // *parent's* sessionId (see `ingest_claude_transcript`). Enumerating it
@@ -293,11 +309,11 @@ fn read_claude_shallow(
             break;
         }
     }
-    // A fork can resume in another client. When the opening is outside
-    // the head, only its native desktop fork record or a complete snapshot
-    // can establish which client opened it.
-    if session.originator.is_none() {
-        session.originator = owner.and_then(fork_originator);
+    // The head bytes can contain more lines than the general metadata fold.
+    // Only this contiguous prefix can still reveal the fork's opening client.
+    if let Some(owner) = owner.filter(|_| session.originator.is_none()) {
+        session.originator =
+            first_owned_client(records(&bounded.head).skip(head.head_records_seen), owner);
     }
     fold_claude_shallow_tail(&mut session, bounded, owner);
     fold_claude_shallow_title(&mut session, bounded, owner);
@@ -349,6 +365,7 @@ fn read_claude_shallow(
 fn claude_session_id_from_bounded(
     bounded: &BoundedJsonl,
     path: &Path,
+    verified_owner: Option<&str>,
 ) -> Result<(Option<String>, bool)> {
     let session_ids = bounded
         .head_records()
@@ -362,6 +379,11 @@ fn claude_session_id_from_bounded(
                 .map(str::to_string)
         })
         .collect::<BTreeSet<_>>();
+    // A complete hook snapshot or a native fork record can prove the owner
+    // even when only inherited records appear in the two bounded regions.
+    if let Some(owner) = verified_owner {
+        return Ok((Some(owner.into()), session_ids.iter().any(|id| id != owner)));
+    }
     if session_ids.len() <= 1 {
         return Ok((session_ids.into_iter().next(), false));
     }

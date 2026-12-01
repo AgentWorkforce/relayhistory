@@ -310,10 +310,9 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
         &desktop.join("local_child.json"),
         r#"{"sessionId":"local_child","cliSessionId":"fork","forkedFromSessionId":"local_parent"}"#,
     );
-    write(
-        &desktop.join("local_import.json"),
-        r#"{"sessionId":"local_import","cliSessionId":"unknown"}"#,
-    );
+    // A directory in place of a session file fails to read even as root.
+    let unreadable = desktop.join("local_import.json");
+    fs::create_dir(&unreadable).unwrap();
     let parent = r#"{"sessionId":"parent","entrypoint":"cli"}"#;
     let inherited = format!("{parent}\n").repeat(HEAD_SCAN_MAX_BYTES as usize / parent.len() + 1);
     let body = format!(
@@ -360,8 +359,9 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
 
     // Repairing a previously missing native fork marker rechecks just
     // that session even if its transcript never changes.
+    fs::remove_dir(&unreadable).unwrap();
     write(
-        &desktop.join("local_import.json"),
+        &unreadable,
         r#"{"sessionId":"local_import","cliSessionId":"unknown","forkedFromSessionId":"local_parent"}"#,
     );
     let repaired = discover(&conn, home.path(), &only(&["claude"]));
@@ -391,21 +391,51 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
 }
 
 #[test]
-fn complete_claude_snapshot_uses_its_verified_fork_id_when_only_the_middle_names_it() {
-    let parent = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n".repeat(8_000);
-    let child = r#"{"sessionId":"middle","entrypoint":"claude-desktop"}"#;
-    let bytes = format!("{parent}{child}\n{parent}");
-    let candidate = Candidate {
-        source: "claude",
-        locator: "middle.jsonl".into(),
-        session_id: Some("middle".into()),
-        stamp: String::new(),
-        recency_hint_ms: None,
-    };
-    let row = claude_shallow_session_from_bytes(&candidate, bytes.as_bytes())
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.originator.as_deref(), Some("claude-desktop"));
+fn a_small_unmarked_claude_fork_uses_its_first_owned_client_past_the_line_cap() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let prefix = "{\"sessionId\":\"parent\",\"entrypoint\":\"sdk-ts\"}\n".repeat(HEAD_SCAN_MAX_LINES + 1);
+    for (id, opening, resume) in [("app", "claude-desktop", "cli"), ("term", "cli", "claude-desktop")] {
+        let entry = |client: &str| serde_json::json!({"sessionId": id, "entrypoint": client});
+        let body = format!("{prefix}{}\n{}\n", entry(opening), entry(resume));
+        assert!(body.len() < HEAD_SCAN_MAX_BYTES as usize);
+        claude_session(home.path(), id, &body, 1_750_000_000_000);
+    }
+
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(found.row("app").originator.as_deref(), Some("claude-desktop"));
+    assert_eq!(found.row("term").originator.as_deref(), Some("cli"));
+}
+
+#[test]
+fn a_hook_captured_claude_fork_keeps_its_own_path_when_discovery_sees_only_its_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let parent_turn = r#"{"sessionId":"parent","entrypoint":"cli","timestamp":"2026-01-01T00:00:00Z","type":"user","uuid":"p","message":{"role":"user","content":"parent turn"}}"#;
+    let child_turn = r#"{"sessionId":"middle","entrypoint":"claude-desktop","timestamp":"2026-01-02T00:00:00Z","type":"user","uuid":"c","message":{"role":"user","content":"fork turn"}}"#;
+    let parent = claude_session(home.path(), "parent", &format!("{parent_turn}\n"), 1_750_000_000_000);
+    let inherited = format!("{parent_turn}\n").repeat(2_500);
+    let body = format!("{inherited}{child_turn}\n{inherited}");
+    let child = claude_session(home.path(), "middle", &body, 1_750_000_100_000);
+    let hook = crate::ingest_transcript_at_with_home(&db, home.path(), "claude", &child, Some("middle"), false).unwrap();
+    assert_eq!(hook.status, crate::TranscriptStatus::Ingested);
+    let captured = fetch_catalog_row(&conn, "claude", "middle").unwrap().unwrap();
+    assert_eq!(captured.originator.as_deref(), Some("claude-desktop"));
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_middle.json");
+    write(&manifest, r#"{"cliSessionId":"middle","forkedFromSessionId":"local_parent"}"#);
+    for pass in 0..3 {
+        if pass == 2 {
+            fs::remove_file(&manifest).unwrap();
+        }
+        let found = discover(&conn, home.path(), &only(&["claude"]));
+        assert_eq!(found.row("parent").raw_path.as_deref(), parent.to_str());
+        assert_eq!(found.row("middle").raw_path.as_deref(), child.to_str());
+        assert_eq!(found.row("parent").originator.as_deref(), Some("cli"));
+        assert_eq!(found.row("middle").originator.as_deref(), Some("claude-desktop"));
+    }
 }
 
 #[test]
