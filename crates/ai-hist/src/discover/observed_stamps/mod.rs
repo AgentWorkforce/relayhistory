@@ -276,10 +276,11 @@ pub(super) fn observed_candidate_stamp(
     provider: &dyn ShallowSessionProvider,
     candidate: &Candidate,
 ) -> Result<Option<(String, Option<String>)>> {
-    if let Read::Hit(stamp) = known_stamp(conn, provider, candidate)? {
-        return Ok(stamp);
-    }
-    rows::point_stamp(conn, provider, candidate)
+    let cached = match known_stamp(conn, provider, candidate)? {
+        Read::Hit(stamp) => stamp,
+        Read::Ask => rows::point_stamp(conn, provider, candidate)?,
+    };
+    super::claude_shallow::preferred_cached_owner(conn, provider, candidate, cached)
 }
 
 pub(super) fn is_known_non_session(

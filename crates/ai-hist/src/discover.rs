@@ -100,7 +100,7 @@ pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 8;
 /// invalidates every stored stamp, so a scanner that learns to extract a new
 /// field re-reads sources whose bytes never changed. `parser_version` keeps its
 /// existing meaning (full-ingest parser generation) and is untouched.
-pub const SHALLOW_SCANNER_VERSION: u32 = 19;
+pub const SHALLOW_SCANNER_VERSION: u32 = 20;
 
 // Version 17 reads Grok Bot names from account rosters. Cached transcripts
 // whose bytes are unchanged must still be revisited after upgrading.
@@ -108,6 +108,7 @@ pub const SHALLOW_SCANNER_VERSION: u32 = 19;
 // transcripts only gain by being read again.
 // Version 19 recovers the entrypoint of Claude forks with large inherited
 // histories, including forks whose files have not changed since version 18.
+// Version 20 records a bounded prefix digest for provisional Claude locators.
 
 /// Version 2 shipped the classification that hid standalone guardians (see
 /// [`crate::codex_is_subagent`]). Their rollouts never change on disk, so the
