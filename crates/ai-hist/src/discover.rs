@@ -57,7 +57,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::project_identity::ProjectKeyMethod;
 use crate::{
@@ -424,7 +424,6 @@ pub struct DiscoveryEnv<'a> {
     pub opencode_storage_dir: PathBuf,
     conn: &'a Connection,
     counters: CounterCell,
-    claude_desktop_forks: OnceLock<std::collections::HashSet<String>>,
     /// Changed paths for this sweep's discovery pass. `None` enumerates
     /// every candidate. Never set on the fingerprint environment: a partial
     /// listing must not become the cached picture of a source.
@@ -458,7 +457,6 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_storage_dir: roots.opencode_storage_dir,
             conn,
             counters: CounterCell::default(),
-            claude_desktop_forks: OnceLock::new(),
             path_scope: None,
             fresh_paths: false,
         }
@@ -540,7 +538,6 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db_pinned: self.opencode_db_pinned,
             opencode_storage_dir: &self.opencode_storage_dir,
             counters: &self.counters,
-            claude_desktop_forks: &self.claude_desktop_forks,
         }
     }
 
@@ -590,7 +587,6 @@ pub struct ScanEnv<'a> {
     /// Root of OpenCode's legacy `storage/` JSON tree.
     pub opencode_storage_dir: &'a Path,
     counters: &'a CounterCell,
-    claude_desktop_forks: &'a OnceLock<std::collections::HashSet<String>>,
     pub(crate) provider_roots: &'a crate::ProviderRoots,
 }
 
@@ -1608,10 +1604,15 @@ impl ShallowSessionProvider for ClaudeProvider {
     /// session. Left out of the fold, a tick whose only change was a sidecar
     /// would sit behind an unchanged fingerprint and never run.
     fn fingerprint_inputs(&self, env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
-        let mut inputs = self.enumerate(env, None)?;
+        let mut inputs = claude_shallow::transcripts(env)?;
         inputs.extend(file_candidates(
             "claude",
             crate::collect_matching_files(&env.claude_config_dir.join("projects"), "", "json")?,
+            crate::file_stamp_and_modified,
+        )?);
+        inputs.extend(file_candidates(
+            "claude",
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
             crate::file_stamp_and_modified,
         )?);
         Ok(inputs)
@@ -1622,14 +1623,7 @@ impl ShallowSessionProvider for ClaudeProvider {
         env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
-        file_candidates(
-            "claude",
-            crate::ingest::scoped_files::claude_transcript_files_scoped(
-                &env.claude_config_dir.join("projects"),
-                env.path_scope(),
-            )?,
-            crate::file_stamp_and_modified,
-        )
+        claude_shallow::candidates(env)
     }
 
     fn read_shallow(

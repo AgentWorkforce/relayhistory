@@ -358,6 +358,16 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
         assert_eq!(after.row("fork").originator.as_deref(), Some("claude-desktop"));
     }
 
+    // Repairing a previously missing native fork marker rechecks just
+    // that session even if its transcript never changes.
+    write(
+        &desktop.join("local_import.json"),
+        r#"{"sessionId":"local_import","cliSessionId":"unknown","forkedFromSessionId":"local_parent"}"#,
+    );
+    let repaired = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(repaired.summary.counters.shallow_reads, 1);
+    assert_eq!(repaired.row("unknown").originator.as_deref(), Some("claude-desktop"));
+
     // An unchanged fork previously catalogued without an originator is repaired once.
     conn.execute(
         "UPDATE sessions SET originator = NULL WHERE source = 'claude' AND session_id = 'fork'",
@@ -378,6 +388,24 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
     );
     let cached = discover(&conn, home.path(), &only(&["claude"]));
     assert!(cached.row("fork").from_cache);
+}
+
+#[test]
+fn complete_claude_snapshot_uses_its_verified_fork_id_when_only_the_middle_names_it() {
+    let parent = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n".repeat(8_000);
+    let child = r#"{"sessionId":"middle","entrypoint":"claude-desktop"}"#;
+    let bytes = format!("{parent}{child}\n{parent}");
+    let candidate = Candidate {
+        source: "claude",
+        locator: "middle.jsonl".into(),
+        session_id: Some("middle".into()),
+        stamp: String::new(),
+        recency_hint_ms: None,
+    };
+    let row = claude_shallow_session_from_bytes(&candidate, bytes.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.originator.as_deref(), Some("claude-desktop"));
 }
 
 #[test]
