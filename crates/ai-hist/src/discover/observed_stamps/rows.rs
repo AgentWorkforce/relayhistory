@@ -11,7 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::super::{Candidate, ShallowSessionProvider};
 use super::{
-    count_fallback, count_load, data_version, Adapter, Kind, ObsSlot, SkipSlot, STACK,
+    count_fallback, count_load, data_version, Adapter, CachedStamp, Kind, LocatorMatch, ObsSlot,
+    SkipSlot, STACK,
 };
 
 #[cfg(test)]
@@ -46,10 +47,10 @@ pub(super) fn point_stamp(
     conn: &Connection,
     provider: &dyn ShallowSessionProvider,
     candidate: &Candidate,
-) -> Result<Option<(String, Option<String>)>> {
+) -> Result<CachedStamp> {
     count_fallback();
-    let id = match candidate.session_id.as_ref() {
-        Some(id) => Some(id.clone()),
+    let matched = match candidate.session_id.as_ref() {
+        Some(id) => Some(LocatorMatch::single(id.clone())),
         None => conn
             .prepare_cached(super::super::OBSERVED_SESSION_BY_LOCATOR_SQL)?
             .query_row(
@@ -60,14 +61,14 @@ pub(super) fn point_stamp(
                     provider.connector_instance(),
                     candidate.locator
                 ],
-                |row| row.get(0),
+                |row| Ok(LocatorMatch { session_id: row.get(0)?, shared: row.get(1)? }),
             )
             .optional()?,
     };
-    let Some(id) = id else {
+    let Some(matched) = matched else {
         return Ok(None);
     };
-    let key = super::super::observation_key(provider, candidate.source, &id);
+    let key = super::super::observation_key(provider, candidate.source, &matched.session_id);
     key.validate()?;
     let stamp = conn
         .prepare_cached(STAMP_SQL)?
@@ -82,7 +83,7 @@ pub(super) fn point_stamp(
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?;
-    Ok(stamp.map(|stamp| (id, stamp)))
+    Ok(stamp.map(|stamp| (matched, stamp)))
 }
 
 pub(super) fn point_skip(
@@ -153,7 +154,7 @@ fn publish_obs(
     adapter: &Adapter,
     version: i64,
     by_session: HashMap<String, Option<String>>,
-    by_locator: HashMap<String, String>,
+    by_locator: HashMap<String, LocatorMatch>,
 ) -> Result<()> {
     if data_version(conn)? != version {
         return Ok(());
@@ -210,7 +211,7 @@ fn insert_skip(id: usize, adapter: &Adapter, slot: SkipSlot) {
 
 struct ObservationRows {
     by_session: HashMap<String, Option<String>>,
-    by_locator: HashMap<String, String>,
+    by_locator: HashMap<String, LocatorMatch>,
 }
 
 fn read_observations(conn: &Connection, adapter: &Adapter) -> Result<ObservationRows> {
@@ -267,12 +268,19 @@ fn read_skips(conn: &Connection, adapter: &Adapter) -> Result<HashMap<String, St
     Ok(by_locator)
 }
 
-/// Lowest session id wins, matching `ORDER BY +session_id LIMIT 1`.
-fn remember_locator(map: &mut HashMap<String, String>, locator: String, session_id: String) {
-    match map.get(&locator) {
-        Some(existing) if existing.as_str() <= session_id.as_str() => {}
-        _ => {
-            map.insert(locator, session_id);
+/// Match the point query's lowest ID and its indication of a shared locator.
+fn remember_locator(map: &mut HashMap<String, LocatorMatch>, locator: String, session_id: String) {
+    use std::collections::hash_map::Entry;
+    match map.entry(locator) {
+        Entry::Vacant(entry) => {
+            entry.insert(LocatorMatch::single(session_id));
+        }
+        Entry::Occupied(mut entry) => {
+            let matched = entry.get_mut();
+            matched.shared = true;
+            if session_id < matched.session_id {
+                matched.session_id = session_id;
+            }
         }
     }
 }

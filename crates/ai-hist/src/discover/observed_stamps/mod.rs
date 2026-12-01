@@ -55,9 +55,9 @@ struct ObsSlot {
     /// return no stamp.
     by_session: HashMap<String, Option<String>>,
     /// Every available locator, including a session that has no catalog row.
-    /// The point lookup orders by session id and only then applies the
-    /// catalog predicate, so the lowest id has to win here too.
-    by_locator: HashMap<String, String>,
+    /// Like the point query, keep the lowest ID and whether the path is shared
+    /// before applying the catalog predicate.
+    by_locator: HashMap<String, LocatorMatch>,
     stale_sessions: HashSet<String>,
     stale_locators: HashSet<String>,
 }
@@ -102,7 +102,19 @@ enum Read<T> {
     Hit(T),
 }
 
-type CachedStamp = Option<(String, Option<String>)>;
+#[derive(Clone)]
+pub(super) struct LocatorMatch {
+    pub(super) session_id: String,
+    pub(super) shared: bool,
+}
+
+impl LocatorMatch {
+    fn single(session_id: String) -> Self {
+        Self { session_id, shared: false }
+    }
+}
+
+pub(super) type CachedStamp = Option<(LocatorMatch, Option<String>)>;
 
 fn conn_id(conn: &Connection) -> usize {
     std::ptr::from_ref(conn) as usize
@@ -255,8 +267,8 @@ fn forget_observation(slot: &mut ObsSlot, session_id: &str, locator: &str) {
     slot.by_session.remove(session_id);
     slot.stale_sessions.insert(session_id.to_string());
     let mut dropped = vec![locator.to_string()];
-    for (loc, id) in &slot.by_locator {
-        if id == session_id {
+    for (loc, matched) in &slot.by_locator {
+        if matched.session_id == session_id {
             dropped.push(loc.clone());
         }
     }
@@ -275,7 +287,7 @@ pub(super) fn observed_candidate_stamp(
     conn: &Connection,
     provider: &dyn ShallowSessionProvider,
     candidate: &Candidate,
-) -> Result<Option<(String, Option<String>)>> {
+) -> Result<CachedStamp> {
     if let Read::Hit(stamp) = known_stamp(conn, provider, candidate)? {
         return Ok(stamp);
     }
@@ -359,7 +371,7 @@ impl Memo {
         adapter: &Adapter,
         candidate: &Candidate,
         version: i64,
-    ) -> Cache<Option<(String, Option<String>)>> {
+    ) -> Cache<CachedStamp> {
         let Some(slot) = self.observations.get(adapter) else {
             return Cache::Pending;
         };
@@ -383,24 +395,26 @@ impl Memo {
     }
 }
 
-fn obs_hit(slot: &ObsSlot, candidate: &Candidate) -> Cache<Option<(String, Option<String>)>> {
+fn obs_hit(slot: &ObsSlot, candidate: &Candidate) -> Cache<CachedStamp> {
     if let Some(id) = candidate.session_id.as_ref() {
         if slot.stale_sessions.contains(id) {
             return Cache::Stale;
         }
-        return Cache::Hit(slot.by_session.get(id).map(|stamp| (id.clone(), stamp.clone())));
+        return Cache::Hit(slot.by_session.get(id)
+            .map(|stamp| (LocatorMatch::single(id.clone()), stamp.clone())));
     }
     if slot.stale_locators.contains(&candidate.locator) {
         return Cache::Stale;
     }
-    let Some(id) = slot.by_locator.get(&candidate.locator) else {
+    let Some(matched) = slot.by_locator.get(&candidate.locator) else {
         return Cache::Hit(None);
     };
-    if slot.stale_sessions.contains(id) {
+    if slot.stale_sessions.contains(&matched.session_id) {
         return Cache::Stale;
     }
     // No catalog row: the stamp query's EXISTS fails, so this is not a stamp.
-    Cache::Hit(slot.by_session.get(id).map(|stamp| (id.clone(), stamp.clone())))
+    Cache::Hit(slot.by_session.get(&matched.session_id)
+        .map(|stamp| (matched.clone(), stamp.clone())))
 }
 
 fn known_stamp(
@@ -444,7 +458,7 @@ fn current_obs(
     adapter: &Adapter,
     candidate: &Candidate,
     version: i64,
-) -> Cache<Option<(String, Option<String>)>> {
+) -> Cache<CachedStamp> {
     STACK.with(|stack| {
         let stack = stack.borrow();
         match stack.iter().rev().find(|memo| memo.conn == id) {
@@ -524,8 +538,19 @@ fn rollback_count() -> u64 {
     ROLLBACKS.with(Cell::get)
 }
 
-pub(super) fn matches(fresh: bool, stamp: Option<&str>, expected: &str) -> bool {
-    !fresh && stamp == Some(expected)
+pub(super) fn matches(
+    fresh: bool,
+    stamp: Option<&str>,
+    expected: &str,
+    provider: &dyn ShallowSessionProvider,
+    candidate: &Candidate,
+) -> bool {
+    !fresh && stamp.is_some_and(|stored| {
+        stored == expected
+            || (candidate.session_id.is_none()
+                && super::claude_shallow::local_provider(provider)
+                && super::claude_shallow::same_transcript(stored, expected))
+    })
 }
 
 #[cfg(test)]
@@ -616,6 +641,7 @@ mod tests {
         locator: &str,
     ) -> Option<(String, Option<String>)> {
         super::observed_candidate_stamp(conn, &Claude, &candidate(id, locator)).unwrap()
+            .map(|(matched, stamp)| (matched.session_id, stamp))
     }
 
     fn stamp_text(found: &Option<(String, Option<String>)>) -> Option<String> {
