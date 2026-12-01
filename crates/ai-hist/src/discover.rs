@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod claude_shallow;
-pub(crate) use claude_shallow::claude_shallow_session_from_bytes;
+pub(crate) use claude_shallow::{claude_shallow_session_from_bytes, hook_needs_catalog_write};
 mod engine;
 use engine::discover_sessions_with_worker_limit;
 pub(crate) mod sqlite_snapshot;

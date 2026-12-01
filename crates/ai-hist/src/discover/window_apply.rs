@@ -230,6 +230,7 @@ fn persist_discovered_session(
     writes: &mut WindowWrites,
 ) -> Result<()> {
     let conn = env.conn();
+    claude_shallow::recover_hook_owner(env, item.provider, item.candidate, &mut session)?;
     session.source_stamp = Some(claude_shallow::stamp_for_row(env, item.provider, &session, &item.expected)?);
     session.discovery_state = "shallow".to_string();
     let row = upsert_shallow_session_in_transaction(

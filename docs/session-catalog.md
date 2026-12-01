@@ -510,9 +510,12 @@ mark captured is missing for every consumer, not just for `ai-hist`.
 | **grok-bot** | ✓ (decoded replica key) | – (hosted bot) | – | ✓ (bounded head) | ✓ (bounded tail) | – (full capture only) | – | – | – | – | – | – |
 
 When a Claude fork initially exposes only its parent's records, discovery can
-temporarily associate the fork's file with the parent. Before removing that
-association or choosing a cached owner for a shared path, it checks file
-identity where available and hashes windows at the start and end of the
+temporarily associate the fork's file with the parent. A complete hook snapshot
+can identify the fork even when its records omit the opening client. Discovery
+preserves that identity while later native evidence can still fill in the client.
+Before removing the parent’s file association or choosing a cached owner for a
+shared path, it checks file identity where available and hashes windows at the
+start and end of the
 previously observed bytes. This recognizes ordinary appends and replacements.
 A same-inode rewrite confined to the unsampled middle can pass the check if
 it preserves size and modification time. The parent’s catalog history survives
