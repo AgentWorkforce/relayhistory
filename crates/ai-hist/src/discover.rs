@@ -423,6 +423,7 @@ pub struct DiscoveryEnv<'a> {
     /// is no `opencode.db`.
     pub opencode_storage_dir: PathBuf,
     conn: &'a Connection,
+    claude_files: std::cell::RefCell<Option<claude_shallow::NativeFiles>>,
     counters: CounterCell,
     /// Changed paths for this sweep's discovery pass. `None` enumerates
     /// every candidate. Never set on the fingerprint environment: a partial
@@ -456,6 +457,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db_pinned: roots.opencode_db_pinned,
             opencode_storage_dir: roots.opencode_storage_dir,
             conn,
+            claude_files: Default::default(),
             counters: CounterCell::default(),
             path_scope: None,
             fresh_paths: false,
@@ -537,6 +539,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db: &self.opencode_db,
             opencode_db_pinned: self.opencode_db_pinned,
             opencode_storage_dir: &self.opencode_storage_dir,
+            claude_files: None,
             counters: &self.counters,
         }
     }
@@ -586,6 +589,7 @@ pub struct ScanEnv<'a> {
     pub opencode_db_pinned: bool,
     /// Root of OpenCode's legacy `storage/` JSON tree.
     pub opencode_storage_dir: &'a Path,
+    claude_files: Option<&'a [(PathBuf, String)]>,
     counters: &'a CounterCell,
     pub(crate) provider_roots: &'a crate::ProviderRoots,
 }
@@ -1604,18 +1608,7 @@ impl ShallowSessionProvider for ClaudeProvider {
     /// session. Left out of the fold, a tick whose only change was a sidecar
     /// would sit behind an unchanged fingerprint and never run.
     fn fingerprint_inputs(&self, env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
-        let mut inputs = claude_shallow::transcripts(env)?;
-        inputs.extend(file_candidates(
-            "claude",
-            crate::collect_matching_files(&env.claude_config_dir.join("projects"), "", "json")?,
-            crate::file_stamp_and_modified,
-        )?);
-        inputs.extend(file_candidates(
-            "claude",
-            crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
-            crate::file_stamp_and_modified,
-        )?);
-        Ok(inputs)
+        claude_shallow::fingerprint_inputs(env)
     }
 
     fn enumerate(
@@ -4293,7 +4286,9 @@ fn discover_sessions_with_worker_limit(
     // One session can be reached through more than one file in a single run
     // (a transcript plus its subagent sidecars). Emit it once.
     let mut emitted_sessions: BTreeSet<(String, String)> = BTreeSet::new();
-    let scan = env.scan();
+    let claude_files = env.claude_files.borrow().clone();
+    let mut scan = env.scan();
+    scan.claude_files = claude_files.as_deref();
     let mut position = 0usize;
 
     while position < candidates.len() {
@@ -4502,13 +4497,15 @@ fn discover_sessions_with_worker_limit(
                 continue;
             }
             let mut session = session;
-            session.source_stamp = Some(claude_shallow::stamp_for_row(conn, provider, &session, &expected)?);
+            let stamp = claude_shallow::stamp_for_row(conn, provider, &session, &expected);
             session.discovery_state = "shallow".to_string();
             // The upsert's RETURNING clause hands back the merged catalog row,
             // so what a caller sees is exactly what the catalog now holds
             // (including a preserved `full` state).
-            let row = match upsert_shallow_session_in_transaction(conn, &session, provider.location(), Some(&env.provider_roots))
-            {
+            let row = match stamp.and_then(|stamp| {
+                session.source_stamp = Some(stamp);
+                upsert_shallow_session_in_transaction(conn, &session, provider.location(), Some(&env.provider_roots))
+            }) {
                 Ok(row) => row,
                 Err(error) => {
                     window_error = Some(error);
