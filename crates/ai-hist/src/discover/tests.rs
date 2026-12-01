@@ -446,9 +446,10 @@ fn a_small_unmarked_claude_fork_uses_its_first_owned_client_past_the_line_cap() 
 #[test]
 fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path() {
     let home = tempfile::tempdir().unwrap();
-    let conn = catalog();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
     let parent = "{\"sessionId\":\"a-parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
-    let child = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop"}"#;
+    let child = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop","uuid":"child-turn","type":"user","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":"Fork message"}}"#;
     let body = format!("{parent}{child}\n{parent}");
     claude_session(home.path(), "z-fork", &body, 1_750_000_000_000);
     let options = only(&["claude"]);
@@ -466,6 +467,14 @@ fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path()
     let retained = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
     assert_eq!(retained.raw_path, None);
     assert_eq!(retained.originator.as_deref(), Some("cli"));
+    let hydrate = |id: &str| crate::ingest::hydrate_session_at_with_home(&db,
+        &crate::ingest::HydrateSessionOptions {
+            source: "claude".into(), session_id: id.into(),
+            scope: SessionScope::Local, include_related: false,
+        }, home.path());
+    let error = hydrate("a-parent").unwrap_err().to_string();
+    assert!(error.starts_with("SESSION_SOURCE_UNAVAILABLE"), "{error}");
+    assert!(hydrate("z-fork").unwrap().evidence.events > 0);
 }
 
 #[test]
@@ -559,6 +568,10 @@ fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript(
         let parent = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
         assert_eq!(parent.originator.as_deref(), Some("cli"));
         assert_eq!(parent.raw_path.as_deref(), replacement.then(|| path.to_str().unwrap()));
+        let local_path = |id| fetch_catalog_row_at_location(&conn, "claude", id, SessionLocation::Local)
+            .unwrap().unwrap().raw_path;
+        assert_eq!(local_path("a-parent"), parent.raw_path);
+        assert_eq!(local_path("z-fork").as_deref(), path.to_str());
         if replacement {
             // Both the filename owner and a historical alias are already
             // available. Another same-stat replacement must be read again.
