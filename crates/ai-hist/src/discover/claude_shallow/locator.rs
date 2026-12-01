@@ -154,8 +154,22 @@ pub(super) fn reconcile_owner(
             shared = true;
             continue;
         }
-        let key = discovery::observation_key(provider, "claude", &id);
-        crate::observations::set_access(conn, &key, "unavailable")?;
+        // Hydration reads the local presence, which can project an unavailable
+        // observation when it is the only one. Clear the disproven locator
+        // at its source so projection cannot offer the child's file again.
+        crate::observations::upsert_preserving_previews(
+            conn,
+            &crate::observations::SessionObservation {
+                key: discovery::observation_key(provider, "claude", &id),
+                raw_locator: None,
+                source_stamp: None,
+                discovery_state: "shallow".into(),
+                access_state: "unavailable".into(),
+                updated_ms: crate::now_ms(),
+                first_prompt: None,
+                last_assistant_text: None,
+            },
+        )?;
         conn.execute(
             "UPDATE sessions SET raw_path=NULL WHERE source='claude' AND session_id=?1 AND raw_path=?2",
             rusqlite::params![id, locator],
