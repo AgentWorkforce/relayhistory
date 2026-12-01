@@ -4310,8 +4310,7 @@ fn discover_sessions_with_worker_limit(
             }
             let provider = providers[*provider_index];
             let expected = stored_stamp(&candidate.stamp);
-            let observed = observed_stamps::observed_candidate_stamp(conn, provider, candidate)?;
-            let unchanged = match claude_shallow::preferred_cached_owner(env, provider, candidate, observed)? {
+            let unchanged = match claude_shallow::preferred_cached_owner(env, provider, candidate)? {
                 Some((id, stamp)) if observed_stamps::matches(env.fresh_paths, stamp.as_deref(), &expected, provider, candidate) => {
                     match identity {
                         // Nothing is streamed, so the row itself is not needed.

@@ -64,10 +64,11 @@ pub(in crate::discover) fn preferred_cached_owner(
     env: &DiscoveryEnv<'_>,
     provider: &dyn ShallowSessionProvider,
     candidate: &discovery::Candidate,
-    cached: Option<(String, Option<String>)>,
 ) -> Result<Option<(String, Option<String>)>> {
     use rusqlite::OptionalExtension;
 
+    let cached =
+        discovery::observed_stamps::observed_candidate_stamp(env.conn(), provider, candidate)?;
     let Some((selected, selected_stamp)) = &cached else {
         return Ok(cached);
     };
