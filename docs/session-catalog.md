@@ -509,6 +509,15 @@ mark captured is missing for every consumer, not just for `ai-hist`.
 | **copilot** | ✓ (`session.start` `sessionId`) | ✓ (header `context.cwd`) | ✓ (header `context.branch`) | ✓ (header `timestamp`) | ✓ (16 KiB tail) | ✓ (first typed `user.message` in the 64 KiB head) | ✓ (`selectedModel`) | – | ✓ (`copilotVersion`) | – | – | – |
 | **grok-bot** | ✓ (decoded replica key) | – (hosted bot) | – | ✓ (bounded head) | ✓ (bounded tail) | – (full capture only) | – | – | – | – | – | – |
 
+When a Claude fork initially exposes only its parent's records, discovery can
+temporarily associate the fork's file with the parent. Before removing that
+association or choosing a cached owner for a shared path, it checks file
+identity where available and hashes windows at the start and end of the
+previously observed bytes. This recognizes ordinary appends and replacements.
+A same-inode rewrite confined to the unsampled middle can pass the check if
+it preserves size and modification time. The parent’s catalog history survives
+removal of the file association.
+
 Grok Bot reads `sand-client-persistence/` under the Electron user-data directory
 (`~/Library/Application Support/Grok Bot/` on macOS). Set
 `GROK_BOT_USER_DATA` to override that directory. The app keeps a bounded

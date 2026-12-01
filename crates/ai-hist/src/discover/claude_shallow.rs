@@ -300,7 +300,7 @@ pub(super) fn read_file(
             None => super::stored_stamp(&candidate.stamp),
         };
         row.source_stamp = Some(if row.session_id != stem {
-            locator::provisional_stamp(scan, path, base, stamp)
+            locator::witnessed_stamp(scan, path, base, stamp, locator::PROVISIONAL)
         } else if mixed_owner {
             format!("{stamp}{}", locator::CONFIRMED_OWNER)
         } else {
@@ -324,15 +324,13 @@ pub(super) fn local_provider(provider: &dyn super::ShallowSessionProvider) -> bo
 // The source stamp of a settled row can be reused by discovery and hooks
 // as long as the transcript itself is unchanged.
 pub(super) fn same_transcript(stored: &str, expected: &str) -> bool {
-    if let Some((basis, _)) = locator::provisional_parts(stored) {
-        return basis == expected;
-    }
-    stored.strip_suffix(SETTLED).or_else(|| stored.strip_suffix(VERIFIED_FORK))
+    let basis = locator::stamp_basis(stored);
+    basis == expected || basis.strip_suffix(SETTLED).or_else(|| basis.strip_suffix(VERIFIED_FORK))
         == Some(transcript_stamp(expected))
 }
 
 pub(super) fn stamp_for_row(
-    conn: &rusqlite::Connection,
+    env: &super::DiscoveryEnv<'_>,
     provider: &dyn super::ShallowSessionProvider,
     row: &ShallowSession,
     expected: &str,
@@ -342,13 +340,11 @@ pub(super) fn stamp_for_row(
     };
     let confirmed = stamp.strip_suffix(locator::CONFIRMED_OWNER);
     let stamp = confirmed.unwrap_or(stamp);
-    let basis = locator::provisional_parts(stamp).map_or(stamp, |(basis, _)| basis);
+    let basis = locator::stamp_basis(stamp);
     let base = transcript_stamp(expected);
-    if confirmed.is_some() || basis.strip_suffix(VERIFIED_FORK) == Some(base) {
-        locator::retire_inherited_locator(conn, provider, row, base)?;
-    }
-    if basis == expected || same_transcript(basis, expected) || basis.strip_suffix(RETRY) == Some(base) {
-        return Ok(stamp.to_owned());
+    if same_transcript(basis, expected) || basis.strip_suffix(RETRY) == Some(base) {
+        let owner_proven = confirmed.is_some() || basis.strip_suffix(VERIFIED_FORK) == Some(base);
+        return locator::reconcile_owner(env, provider, row, base, stamp, owner_proven);
     }
     Ok(expected.to_owned())
 }

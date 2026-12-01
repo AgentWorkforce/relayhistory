@@ -539,6 +539,18 @@ fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript(
         let parent = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
         assert_eq!(parent.originator.as_deref(), Some("cli"));
         assert_eq!(parent.raw_path.as_deref(), replacement.then(|| path.to_str().unwrap()));
+        if replacement {
+            // Both the filename owner and a historical alias are already
+            // available. Another same-stat replacement must be read again.
+            let line = r#"{"sessionId":"third","entrypoint":"cli","type":"user"}"#;
+            let next = format!("{line}{}", "\n".repeat(first.len() - line.len()));
+            fs::rename(&path, path.with_extension("previous")).unwrap();
+            write(&path, &next);
+            set_mtime(&path, 1_750_000_000_000);
+            for _ in 0..2 {
+                assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:third"]);
+            }
+        }
     }
 }
 
