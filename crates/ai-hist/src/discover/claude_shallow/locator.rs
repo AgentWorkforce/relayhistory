@@ -25,21 +25,19 @@ pub(super) fn witnessed_stamp(
     scan: &ScanEnv<'_>,
     path: &Path,
     raw: &str,
-    basis: String,
+    basis: &str,
     kind: &str,
-) -> String {
-    let Ok((cursor, bytes)) = whole_file_cursor(path) else {
-        return basis;
-    };
+) -> Result<String> {
+    let (cursor, bytes) = whole_file_cursor(path)?;
     scan.note_open();
     scan.note_bytes(bytes);
-    if format!("{}:{}", cursor.mtime_ns, cursor.size) != raw {
-        return basis;
-    }
-    match serde_json::to_string(&cursor) {
-        Ok(encoded) => format!("{basis}{kind}{encoded}"),
-        Err(_) => basis,
-    }
+    anyhow::ensure!(
+        format!("{}:{}", cursor.mtime_ns, cursor.size) == raw
+            && crate::file_stamp_and_modified(path)?.0 == raw,
+        "Claude transcript changed during discovery"
+    );
+    let encoded = serde_json::to_string(&cursor)?;
+    Ok(format!("{basis}{kind}{encoded}"))
 }
 
 fn same_generation(scan: &ScanEnv<'_>, previous: &str, kind: &str, path: &Path) -> bool {
@@ -165,7 +163,8 @@ pub(super) fn reconcile_owner(
         discovery::observed_stamps::note_observation(conn, provider, "claude", &id, locator);
     }
     Ok(if shared {
-        witnessed_stamp(&env.scan(), path, scanned, stamp.to_owned(), SHARED_OWNER)
+        witnessed_stamp(&env.scan(), path, scanned, stamp, SHARED_OWNER)
+            .unwrap_or_else(|_| format!("{base}{}", super::RETRY))
     } else {
         stamp.to_owned()
     })
