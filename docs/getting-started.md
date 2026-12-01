@@ -118,8 +118,11 @@ session, use its menu in **My sessions**:
 - **Don't upload** keeps a session local while it is waiting in an
   organization's upload window, where that action is offered.
 
-Workspace policy can enforce the sharing mode and restrict pause and deletion
-controls. Desktop withholds uploads and deletion while it cannot read the
+Pausing Agent Relay Desktop suspends uploads and agent messaging. Signing
+out stops uploads. Existing Cloud copies remain in either case.
+
+Workspace policy can enforce the sharing mode and restrict pause, exclusion,
+and deletion controls. Desktop withholds uploads and deletion while it cannot read the
 applicable operator policy.
 
 [delivery]: https://github.com/AgentWorkforce/relay-desktop/blob/b566aa8d04ce448a99a51c060bbd5441058224a2/docs/agent-relay-probe.md#L178-L191
