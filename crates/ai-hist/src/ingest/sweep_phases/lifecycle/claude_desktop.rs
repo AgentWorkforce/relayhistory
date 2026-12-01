@@ -76,7 +76,7 @@ fn sessions_dir(home: &Path) -> PathBuf {
 }
 
 /// Every session file the app keeps under `home`, in a stable order.
-pub(super) fn session_files(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn session_files(home: &Path) -> Vec<PathBuf> {
     let mut files = json_files_below(&sessions_dir(home), 2);
     files.sort();
     files

@@ -194,6 +194,34 @@ fn fold_claude_shallow_title(
     session.agent_name = titles.agent_name;
 }
 
+// A change to this fork's native app record invalidates only its transcript.
+const DESKTOP_FORK_STAMP: &str = ":claude-desktop-fork";
+
+pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
+    super::file_candidates(
+        "claude",
+        crate::ingest::scoped_files::claude_transcript_files_scoped(
+            &env.claude_config_dir.join("projects"),
+            env.path_scope(),
+        )?,
+        crate::file_stamp_and_modified,
+    )
+}
+
+pub(super) fn candidates(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
+    let mut candidates = transcripts(env)?;
+    if !candidates.is_empty() {
+        let forks = crate::ingest::sweep_phases::lifecycle::claude_desktop::fork_ids(&env.home);
+        for candidate in &mut candidates {
+            let stem = Path::new(&candidate.locator).file_stem().and_then(|s| s.to_str());
+            if stem.is_some_and(|id| forks.contains(id)) {
+                candidate.stamp.push_str(DESKTOP_FORK_STAMP);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 pub(super) fn read_file(
     scan: &super::ScanEnv<'_>,
     candidate: &Candidate,
@@ -201,10 +229,9 @@ pub(super) fn read_file(
     let path = Path::new(&candidate.locator);
     let bounded = super::read_bounded_jsonl(scan, path)?;
     read_claude_shallow(candidate, path, &bounded, |owner| {
-        let forks = scan.claude_desktop_forks.get_or_init(|| {
-            crate::ingest::sweep_phases::lifecycle::claude_desktop::fork_ids(scan.home)
-        });
-        forks.contains(owner).then(|| "claude-desktop".to_owned())
+        (candidate.stamp.ends_with(DESKTOP_FORK_STAMP)
+            && path.file_stem().and_then(|s| s.to_str()) == Some(owner))
+            .then(|| "claude-desktop".to_owned())
     })
 }
 
@@ -213,11 +240,18 @@ pub(crate) fn claude_shallow_session_from_bytes(
     bytes: &[u8],
 ) -> Result<Option<ShallowSession>> {
     let bounded = super::bounded_jsonl_from_bytes(bytes);
-    read_claude_shallow(candidate, Path::new(&candidate.locator), &bounded, |owner| {
-        records(bytes)
-            .filter_map(parse_record)
-            .find_map(|value| claude_entrypoint(&value, Some(owner)))
-    })
+    let mut row = read_claude_shallow(candidate, Path::new(&candidate.locator), &bounded, |_| None)?;
+    if let Some(row) = &mut row {
+        // Hook capture validated the whole file. Its owner can be absent
+        // from both bounded samples or differ from the parent visible there.
+        let owner = candidate.session_id.as_deref().unwrap_or(&row.session_id);
+        if row.session_id != owner || row.originator.is_none() {
+            row.originator = records(bytes)
+                .filter_map(parse_record)
+                .find_map(|value| claude_entrypoint(&value, Some(owner)));
+        }
+    }
+    Ok(row)
 }
 
 fn read_claude_shallow(
