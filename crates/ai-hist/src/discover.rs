@@ -3380,20 +3380,12 @@ fn observation_key(
     }
 }
 
-/// The session a candidate's locator was last observed as.
-///
-/// `ORDER BY +session_id`, not `ORDER BY session_id`: with no `sqlite_stat1`
-/// (the crate never runs `ANALYZE`) SQLite otherwise serves the ORDER BY from
-/// the primary key, which pins only `source` for this lookup, and walks every
-/// observation of the source for every candidate — O(files x sessions) on
-/// each discovery pass, and the largest remaining cost of a sweep over an
-/// unchanged store once the identity refresh stopped scanning (#42, #215).
-/// The unary `+` leaves the sort to the at-most-a-few rows
-/// `idx_observation_locator` returns.
-pub(crate) const OBSERVED_SESSION_BY_LOCATOR_SQL: &str = "SELECT session_id FROM session_observations \
+/// The lowest session ID at the locator and whether another session shares it.
+/// Aggregate only the rows matched by the locator index (#42, #215).
+pub(crate) const OBSERVED_SESSION_BY_LOCATOR_SQL: &str = "SELECT MIN(session_id), COUNT(*) > 1 FROM session_observations \
      WHERE source=? AND location=? AND connector_id=? AND connector_instance=? \
        AND raw_locator=? AND access_state='available' \
-     ORDER BY +session_id LIMIT 1";
+     HAVING COUNT(*) > 0";
 
 /// Re-resolve the project identity of a row served straight from the catalog.
 ///

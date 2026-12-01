@@ -62,48 +62,50 @@ pub(in crate::discover) fn preferred_cached_owner(
     env: &DiscoveryEnv<'_>,
     provider: &dyn ShallowSessionProvider,
     candidate: &discovery::Candidate,
-    cached: Option<(String, Option<String>)>,
+    cached: discovery::observed_stamps::CachedStamp,
 ) -> Result<Option<(String, Option<String>)>> {
     use rusqlite::OptionalExtension;
 
-    let Some((selected, selected_stamp)) = &cached else {
-        return Ok(cached);
+    let Some((matched, selected_stamp)) = cached else {
+        return Ok(None);
     };
+    let selected = (matched.session_id, selected_stamp);
     if candidate.session_id.is_some() || !super::local_provider(provider) {
-        return Ok(cached);
+        return Ok(Some(selected));
     }
     let path = Path::new(&candidate.locator);
     let Some(owner) = path.file_stem().and_then(|s| s.to_str()) else {
-        return Ok(cached);
+        return Ok(Some(selected));
     };
     if crate::ingest::is_claude_sidecar_file(path) {
-        return Ok(cached);
+        return Ok(Some(selected));
     }
-    if selected == owner {
-        if let Some(stamp) = selected_stamp
-            .as_deref()
-            .filter(|s| s.contains(SHARED_OWNER))
-        {
+    if !matched.shared {
+        if let Some(stamp) = selected.1.as_deref().filter(|s| s.contains(SHARED_OWNER)) {
             if !same_generation(&env.scan(), stamp, SHARED_OWNER, path) {
                 return Ok(None);
             }
         }
-        return Ok(cached);
+        return Ok(Some(selected));
     }
-    let verified: Option<String> = env
-        .conn()
-        .prepare_cached(
-            "SELECT o.source_stamp FROM session_observations o
-         JOIN sessions s ON s.source=o.source AND s.session_id=o.session_id
-         WHERE o.source='claude' AND o.session_id=?1 AND o.location='local'
-           AND o.connector_id='claude' AND o.connector_instance='default'
-           AND o.raw_locator=?2 AND o.access_state='available' AND o.source_stamp IS NOT NULL",
-        )?
-        .query_row(rusqlite::params![owner, candidate.locator], |r| r.get(0))
-        .optional()?;
-    let Some(stamp) = verified else {
-        return Ok(cached);
+
+    // A shared path requires the filename owner's generation even if that
+    // owner sorts first. Older catalogs may have only its size and mtime.
+    let stamp = if selected.0 == owner {
+        selected.1
+    } else {
+        env.conn()
+            .prepare_cached(
+                "SELECT o.source_stamp FROM session_observations o
+             JOIN sessions s ON s.source=o.source AND s.session_id=o.session_id
+             WHERE o.source='claude' AND o.session_id=?1 AND o.location='local'
+               AND o.connector_id='claude' AND o.connector_instance='default'
+               AND o.raw_locator=?2 AND o.access_state='available' AND o.source_stamp IS NOT NULL",
+            )?
+            .query_row(rusqlite::params![owner, candidate.locator], |r| r.get(0))
+            .optional()?
     };
+    let Some(stamp) = stamp else { return Ok(None) };
     let expected = discovery::stored_stamp(&candidate.stamp);
     Ok((super::same_transcript(&stamp, &expected)
         && same_generation(&env.scan(), &stamp, SHARED_OWNER, path))
@@ -133,23 +135,35 @@ pub(super) fn reconcile_owner(
         "SELECT session_id, source_stamp FROM session_observations
          WHERE source='claude' AND location='local' AND connector_id='claude'
            AND connector_instance='default' AND access_state='available'
-           AND raw_locator=?1 AND session_id<>?2 AND source_stamp IS NOT NULL",
+           AND raw_locator=?1 AND session_id<>?2",
     )?;
     let rows = query
         .query_map(rusqlite::params![locator, row.session_id], |record| {
-            Ok((record.get::<_, String>(0)?, record.get::<_, String>(1)?))
+            Ok((
+                record.get::<_, String>(0)?,
+                record.get::<_, Option<String>>(1)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let Some((_, scanned)) = base.split_once(':') else {
-        return Ok(stamp.to_owned());
-    };
-    if rows.is_empty() || !crate::file_stamp_and_modified(path).is_ok_and(|(raw, _)| raw == scanned)
-    {
+    if rows.is_empty() {
         return Ok(stamp.to_owned());
     }
+    let retry_stamp = || format!("{base}{}", super::RETRY);
+    let Some((_, scanned)) = base.split_once(':') else {
+        return Ok(retry_stamp());
+    };
+    // Capture the generation once, before retiring aliases. A writer can
+    // append after the candidate was enumerated or while its cursor is read.
+    let Ok(shared_stamp) = witnessed_stamp(&env.scan(), path, scanned, stamp, SHARED_OWNER) else {
+        return Ok(retry_stamp());
+    };
     let mut shared = false;
     for (id, previous) in rows {
-        if !confirmed || !same_generation(&env.scan(), &previous, PROVISIONAL, path) {
+        if !confirmed
+            || !previous
+                .as_deref()
+                .is_some_and(|previous| same_generation(&env.scan(), previous, PROVISIONAL, path))
+        {
             shared = true;
             continue;
         }
@@ -176,8 +190,7 @@ pub(super) fn reconcile_owner(
         discovery::observed_stamps::note_observation(conn, provider, "claude", &id, locator);
     }
     Ok(if shared {
-        witnessed_stamp(&env.scan(), path, scanned, stamp, SHARED_OWNER)
-            .unwrap_or_else(|_| format!("{base}{}", super::RETRY))
+        shared_stamp
     } else {
         stamp.to_owned()
     })

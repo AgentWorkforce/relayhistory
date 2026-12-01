@@ -498,6 +498,76 @@ fn a_changed_claude_candidate_defers_its_provisional_parent_binding() {
 }
 
 #[test]
+fn shared_claude_locators_require_a_generation_in_both_session_id_orders() {
+    let record = |id: &str| format!("{{\"sessionId\":\"{id}\",\"entrypoint\":\"cli\"}}\n");
+    let mtime = 1_750_000_000_000;
+    for alias in ["a-prev", "z-prev"] {
+        for limit in [None, Some(1)] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = catalog();
+            let mut options = only(&["claude"]);
+            options.limit = limit;
+            claude_session(home.path(), "sibling", &record("sibling"), mtime - 10_000);
+            let path = claude_session(home.path(), "m-fork", &record(alias), mtime - 5_000);
+            assert_eq!(discover(&conn, home.path(), &options).row(alias).raw_path.as_deref(), path.to_str());
+
+            fs::rename(&path, path.with_extension("old")).unwrap();
+            write(&path, &record("m-fork"));
+            set_mtime(&path, mtime);
+            let found = discover(&conn, home.path(), &options);
+            assert_eq!(found.row("m-fork").raw_path.as_deref(), path.to_str());
+            // Older scanners stored just this basis on a shared filename owner.
+            let stamp = found.row("m-fork").source_stamp.as_deref().unwrap();
+            let (legacy, _) = stamp.split_once(":claude-shared-owner:").unwrap();
+            conn.execute("UPDATE session_observations SET source_stamp=?1
+                          WHERE source='claude' AND session_id='m-fork'", [legacy]).unwrap();
+
+            fs::rename(&path, path.with_extension("previous")).unwrap();
+            write(&path, &record("third3"));
+            set_mtime(&path, mtime);
+            for _ in 0..2 {
+                let pass = discover(&conn, home.path(), &options);
+                assert_eq!(pass.row("third3").raw_path.as_deref(), path.to_str());
+                assert!(!pass.rows.iter().any(|row| row.session_id == "m-fork"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_shared_claude_filename_owner_gets_a_retry_stamp() {
+    use crate::ingest::transcript_cursor::set_before_prefix_read_for_test;
+    use std::io::Write;
+
+    for during_cursor_read in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let conn = catalog();
+        let parent = r#"{"sessionId":"z-parent","entrypoint":"cli"}"#;
+        let path = claude_session(home.path(), "m-fork", parent, 1_750_000_000_000);
+        discover(&conn, home.path(), &only(&["claude"]));
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        let owner = r#"{"sessionId":"m-fork","entrypoint":"claude-desktop"}"#;
+        write(&path, &format!("{owner}\n"));
+        let env = env_at(&conn, home.path());
+        let candidate = claude_shallow::candidates(&env).unwrap().remove(0);
+        let row = claude_shallow::read_file(&env.scan(), &candidate).unwrap().unwrap();
+        let expected = stored_stamp(&candidate.stamp);
+        let append = move || {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{owner}").unwrap();
+        };
+        if during_cursor_read {
+            set_before_prefix_read_for_test(Some(Box::new(append)));
+        } else {
+            append();
+        }
+        let stamp = claude_shallow::stamp_for_row(&env, &ClaudeProvider, &row, &expected).unwrap();
+        set_before_prefix_read_for_test(None);
+        assert!(!observed_stamps::matches(false, Some(&stamp), &expected, &ClaudeProvider, &candidate));
+    }
+}
+
+#[test]
 fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript() {
     // The child's first turn is outside the bounded scan, between inherited
     // records. A second, visible child turn arrives before the native marker.
