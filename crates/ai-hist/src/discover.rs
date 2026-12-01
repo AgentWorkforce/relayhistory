@@ -1385,7 +1385,7 @@ fn records(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// Non-empty complete records, newest first.
-fn records_rev(buffer: &[u8]) -> impl Iterator<Item = &[u8]> {
+fn records_rev(buffer: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
     buffer
         .rsplit(|&byte| byte == b'\n')
         .filter_map(trimmed_record)
@@ -1404,19 +1404,16 @@ impl BoundedJsonl {
         self.tail.is_empty() && records(&self.head).nth(HEAD_SCAN_MAX_LINES).is_none()
     }
 
-    /// The head doubles as the tail when the file fits in the head budget.
-    fn tail_region(&self) -> &[u8] {
-        if self.tail.is_empty() {
+    /// Records from the end of the file, newest first. For a file inside the
+    /// head budget this walks the head region backwards, so every record —
+    /// including ones past the head line cap — is reachable.
+    fn tail_records_rev(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+        let region = if self.tail.is_empty() {
             &self.head
         } else {
             &self.tail
-        }
-    }
-
-    /// Records from the end of the file, newest first, including records
-    /// past the head line cap.
-    fn tail_records_rev(&self) -> impl Iterator<Item = &[u8]> {
-        records_rev(self.tail_region())
+        };
+        records_rev(region)
     }
 }
 

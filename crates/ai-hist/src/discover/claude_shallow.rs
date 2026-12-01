@@ -235,7 +235,7 @@ pub(super) fn read_claude_shallow(
     // Copied parent records can fill the entire head. Use the first
     // entrypoint observed for the fork itself in the remaining sample.
     if owner.is_some() && session.originator.is_none() {
-        session.originator = records(bounded.tail_region())
+        session.originator = bounded.tail_records_rev().rev()
             .filter_map(parse_record)
             .find_map(|value| claude_entrypoint(&value, owner));
     }
