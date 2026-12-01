@@ -37,7 +37,9 @@ pub(super) fn discover_sessions_with_worker_limit(
     let limit = options.limit.unwrap_or(usize::MAX);
     let mut emitted = 0usize;
     let mut emitted_sessions: BTreeSet<(String, String)> = BTreeSet::new();
-    let scan = env.scan();
+    let claude_files = env.claude_files.borrow().clone();
+    let mut scan = env.scan();
+    scan.claude_files = claude_files.as_deref();
     let mut position = 0usize;
 
     while position < candidates.len() {

@@ -52,7 +52,7 @@ pub(super) fn plan(home: &Path) -> Result<Plan> {
     })
 }
 
-fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
+pub(crate) fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
     session_files(home)
         .into_iter()
         .map(|path| {
@@ -64,9 +64,16 @@ fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
 
 /// Whether the native record for this CLI session identifies a desktop fork.
 /// Other sessions generally name their CLI id in the opening metadata.
-pub(crate) fn is_fork(home: &Path, id: &str) -> (bool, usize) {
-    let (sessions, unread) =
-        read_sessions(&sessions_dir(home), &stamped_session_files(home), Some(id));
+pub(crate) fn is_fork(home: &Path, id: &str, files: Option<&[(PathBuf, String)]>) -> (bool, usize) {
+    let fallback;
+    let files = match files {
+        Some(files) => files,
+        None => {
+            fallback = stamped_session_files(home);
+            &fallback
+        }
+    };
+    let (sessions, unread) = read_sessions(&sessions_dir(home), files, Some(id));
     (
         sessions
             .iter()
@@ -233,7 +240,8 @@ fn cli_id_prefix(prefix: &[u8]) -> Option<String> {
         let key: String = value(&mut bytes)?;
         bytes = bytes.trim_ascii_start().strip_prefix(b":")?;
         if key == "cliSessionId" {
-            return value(&mut bytes);
+            let raw: String = value(&mut bytes)?;
+            return non_empty_id(Some(&raw));
         }
         value::<serde::de::IgnoredAny>(&mut bytes)?;
         bytes = bytes.trim_ascii_start().strip_prefix(b",")?;

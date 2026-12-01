@@ -196,6 +196,8 @@ fn fold_claude_shallow_title(
 
 // Settled openings depend only on the transcript. An unresolved fork also
 // depends on the native store. A failed native read must be retried.
+pub(super) type NativeFiles = std::sync::Arc<[(std::path::PathBuf, String)]>;
+
 const NATIVE_STORE: &str = ":claude-store:";
 const SETTLED: &str = ":claude-opening";
 const RETRY: &str = ":claude-retry";
@@ -212,18 +214,34 @@ pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate
     )
 }
 
+pub(super) fn fingerprint_inputs(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
+    let mut inputs = transcripts(env)?;
+    inputs.extend(super::file_candidates(
+        "claude",
+        crate::collect_matching_files(&env.claude_config_dir.join("projects"), "", "json")?,
+        crate::file_stamp_and_modified,
+    )?);
+    inputs.extend(super::file_candidates(
+        "claude",
+        crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
+        crate::file_stamp_and_modified,
+    )?);
+    Ok(inputs)
+}
+
 pub(super) fn candidates(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     let mut candidates = transcripts(env)?;
     if !candidates.is_empty() {
-        let files = super::file_candidates(
-            "claude",
-            crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
-            crate::file_stamp_and_modified,
-        )?;
+        let files: NativeFiles =
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::stamped_session_files(&env.home).into();
+        env.claude_files.replace(Some(files.clone()));
         if files.is_empty() {
             return Ok(candidates);
         }
-        let stamp = super::source_fingerprint_with(env, &[], &files)?;
+        let hash = files.iter().fold(0u64, |acc, (path, stamp)| {
+            acc.wrapping_add(super::fingerprint_hash("claude", &path.to_string_lossy(), stamp))
+        });
+        let stamp = format!("{}:{hash:016x}", files.len());
         for candidate in &mut candidates {
             if crate::ingest::is_claude_sidecar_file(Path::new(&candidate.locator)) {
                 continue;
@@ -242,7 +260,6 @@ pub(super) fn read_file(
     let path = Path::new(&candidate.locator);
     let bounded = super::read_bounded_jsonl(scan, path)?;
     let identity = claude_session_id_from_bounded(&bounded, path, None);
-    let mixed = identity.as_ref().is_ok_and(|(_, mixed)| *mixed);
     let mut row = identity.and_then(|id| read_claude_shallow(candidate, path, &bounded, id));
     let Some(stem) = crate::ingest::claude_primary_stem(path) else {
         return row;
@@ -251,14 +268,14 @@ pub(super) fn read_file(
     // Most transcripts settle their owner and client without opening any
     // native files. Only an ambiguous primary transcript needs that index.
     let needs_native = match &row {
-        Ok(Some(row)) => row.session_id != stem || (mixed && row.originator.is_none()),
+        Ok(Some(row)) => row.session_id != stem || row.originator.is_none(),
         Ok(None) => false,
         Err(_) => true,
     };
     let mut stamp_kind = SETTLED;
     if needs_native {
         let (is_fork, unread) =
-            crate::ingest::sweep_phases::lifecycle::claude_desktop::is_fork(scan.home, &stem);
+            crate::ingest::sweep_phases::lifecycle::claude_desktop::is_fork(scan.home, &stem, scan.claude_files);
         if is_fork {
             stamp_kind = VERIFIED_FORK;
             row = read_claude_shallow(candidate, path, &bounded, (Some(stem), true));

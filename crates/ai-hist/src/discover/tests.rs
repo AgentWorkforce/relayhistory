@@ -398,6 +398,20 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
 }
 
 #[test]
+fn a_native_fork_with_only_its_own_id_recovers_the_client_from_a_padded_manifest_id() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let path = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_child.json");
+    claude_session(home.path(), "child", "{\"sessionId\":\"child\"}\n", 1_750_000_000_000);
+    let options = only(&["claude"]);
+    assert_eq!(discover(&conn, home.path(), &options).row("child").originator, None);
+    write(&path, r#"{"cliSessionId":" child ","forkedFromSessionId":"parent"}"#);
+    let found = discover(&conn, home.path(), &options);
+    assert_eq!(found.row("child").originator.as_deref(), Some("claude-desktop"));
+}
+
+#[test]
 fn a_limited_claude_listing_does_not_read_native_metadata_for_an_unambiguous_session() {
     let conn = catalog();
     let home = tempfile::tempdir().unwrap();

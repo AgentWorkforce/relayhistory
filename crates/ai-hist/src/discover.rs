@@ -431,6 +431,7 @@ pub struct DiscoveryEnv<'a> {
     /// is no `opencode.db`.
     pub opencode_storage_dir: PathBuf,
     conn: &'a Connection,
+    claude_files: std::cell::RefCell<Option<claude_shallow::NativeFiles>>,
     counters: CounterCell,
     /// Changed paths for this sweep's discovery pass. `None` enumerates
     /// every candidate. Never set on the fingerprint environment: a partial
@@ -464,6 +465,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db_pinned: roots.opencode_db_pinned,
             opencode_storage_dir: roots.opencode_storage_dir,
             conn,
+            claude_files: Default::default(),
             counters: CounterCell::default(),
             path_scope: None,
             fresh_paths: false,
@@ -545,6 +547,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db: &self.opencode_db,
             opencode_db_pinned: self.opencode_db_pinned,
             opencode_storage_dir: &self.opencode_storage_dir,
+            claude_files: None,
             counters: &self.counters,
         }
     }
@@ -594,6 +597,7 @@ pub struct ScanEnv<'a> {
     pub opencode_db_pinned: bool,
     /// Root of OpenCode's legacy `storage/` JSON tree.
     pub opencode_storage_dir: &'a Path,
+    claude_files: Option<&'a [(PathBuf, String)]>,
     counters: &'a CounterCell,
     pub(crate) provider_roots: &'a crate::ProviderRoots,
 }
@@ -1612,18 +1616,7 @@ impl ShallowSessionProvider for ClaudeProvider {
     /// session. Left out of the fold, a tick whose only change was a sidecar
     /// would sit behind an unchanged fingerprint and never run.
     fn fingerprint_inputs(&self, env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
-        let mut inputs = claude_shallow::transcripts(env)?;
-        inputs.extend(file_candidates(
-            "claude",
-            crate::collect_matching_files(&env.claude_config_dir.join("projects"), "", "json")?,
-            crate::file_stamp_and_modified,
-        )?);
-        inputs.extend(file_candidates(
-            "claude",
-            crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
-            crate::file_stamp_and_modified,
-        )?);
-        Ok(inputs)
+        claude_shallow::fingerprint_inputs(env)
     }
 
     fn enumerate(
