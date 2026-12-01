@@ -543,8 +543,8 @@ fn a_changed_shared_claude_filename_owner_gets_a_retry_stamp() {
         let home = tempfile::tempdir().unwrap();
         let conn = catalog();
         let parent = r#"{"sessionId":"z-parent","entrypoint":"cli"}"#;
-        let path = claude_session(home.path(), "m-fork", parent, 1_750_000_000_000);
-        discover(&conn, home.path(), &only(&["claude"]));
+        let path = claude_session(home.path(), "m-fork", &format!("{parent}\n"), 1_750_000_000_000);
+        assert_eq!(discover(&conn, home.path(), &only(&["claude"])).ids(), ["claude:z-parent"]);
         fs::rename(&path, path.with_extension("old")).unwrap();
         let owner = r#"{"sessionId":"m-fork","entrypoint":"claude-desktop"}"#;
         write(&path, &format!("{owner}\n"));
@@ -563,7 +563,8 @@ fn a_changed_shared_claude_filename_owner_gets_a_retry_stamp() {
         }
         let stamp = claude_shallow::stamp_for_row(&env, &ClaudeProvider, &row, &expected).unwrap();
         set_before_prefix_read_for_test(None);
-        assert!(!observed_stamps::matches(false, Some(&stamp), &expected, &ClaudeProvider, &candidate));
+        assert!(!observed_stamps::matches(false, Some(&stamp), &expected, &ClaudeProvider, &candidate),
+                "during_cursor_read={during_cursor_read}, stamp={stamp}");
     }
 }
 
