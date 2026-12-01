@@ -96,14 +96,22 @@ effective mode:
   future sessions automatically, subject to per-session exclusions.
 
 Choose **Only sessions I choose** to stop automatic sharing of unselected
-sessions, and turn off **Upload session** for any session you want to stop
-sharing. Switching modes may leave selected sessions eligible and can leave
-copies already in Cloud. When Desktop asks you to confirm **Delete from
-Cloud**, confirming removes the Cloud copy and stops future delivery while
-keeping local history. If a session is waiting in an organization upload
-window, **Don't upload** keeps it local where that action is offered.
-Workspace policy can enforce the sharing mode and restrict upload and
-deletion controls.
+sessions. Previously selected sessions can remain eligible. For an
+individual session, use its menu in **My sessions**:
+
+- **Hide session** stops sharing and retains any existing Cloud copy.
+  **Unhide session** restores visibility. To share it again, explicitly
+  enable **Upload session**.
+- To remove the Cloud copy, turn off **Upload session** and confirm
+  **Delete from Cloud**. This removes the uploaded session and its subagents,
+  stops future uploads, and takes the session off Agent Relay. Local history
+  stays on this machine. Turning uploads back on creates a new copy.
+- **Don't upload** keeps a session local while it is waiting in an
+  organization's upload window, where that action is offered.
+
+Workspace policy can enforce the sharing mode and restrict pause and deletion
+controls. Desktop withholds uploads and deletion while it cannot read the
+applicable operator policy.
 
 ## SDK
 
