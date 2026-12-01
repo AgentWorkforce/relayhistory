@@ -534,10 +534,7 @@ pub(super) fn matches(
     !fresh && stamp.is_some_and(|stored| {
         stored == expected
             || (candidate.session_id.is_none()
-                && candidate.source == "claude"
-                && provider.connector_id() == "claude"
-                && provider.location() == super::SessionLocation::Local
-                && provider.connector_instance() == "default"
+                && super::claude_shallow::local_provider(provider)
                 && super::claude_shallow::same_transcript(stored, expected))
     })
 }
