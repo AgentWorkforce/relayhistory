@@ -77,16 +77,18 @@ reads conversation metadata from the sibling `conversation_summaries.db` when
 available. User and assistant text become searchable messages. Native step
 payloads are also retained as session markers and can include tool arguments
 and results, reasoning, image paths in native metadata, and the entries of
-the native JSON `media` array. The adapter preserves those entries as logged
-and leaves referenced files on disk. See the [step validation](../crates/ai-hist/src/providers/antigravity/format.rs#L33)
-and [marker serialization](../crates/ai-hist/src/providers/antigravity/normalize.rs#L348).
+the native JSON `media` array. Before storing markers locally, RelayHistory
+limits string lengths and the number of entries in arrays and objects.
+Referenced files stay on disk. See the [step validation](../crates/ai-hist/src/providers/antigravity/format.rs#L33),
+[marker serialization](../crates/ai-hist/src/providers/antigravity/normalize.rs#L348),
+and [local marker limits](../crates/ai-hist/src/ingest.rs#L7168).
 
 `ai-hist sync` ingests evidence into the local store. Agent Relay Desktop runs
 its own capture and can send eligible evidence to the configured team history
 destination. Uploads contain normalized session records, including prompt and
-response text, session metadata, and session markers with the step content
-described above. Desktop scrubs upload bodies and may shorten oversized
-records. Shared sessions are visible to members of your workspace. Antigravity
+response text, session metadata, and session markers containing bounded step
+payloads. Desktop separately scrubs upload bodies and may shorten oversized
+records before delivery. Shared sessions are visible to members of your workspace. Antigravity
 follows the same session-sharing rules as other sources. See the
 [Desktop delivery policy][delivery].
 
