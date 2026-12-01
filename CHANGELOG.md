@@ -25,6 +25,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The session catalog now reports the Claude client that opened a fork when its copied history fills the start of the transcript. Previously indexed forks are checked again on discovery.
 - Updated dependencies used for MCP requests, compressed session rollouts, and TLS verification in cloud provider sources.
 
 - Partial Claude scans preserve pending transcript retries when the source root is unavailable.

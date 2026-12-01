@@ -18,6 +18,17 @@ struct ClaudeHeadFold {
     pub(super) head_records_seen: usize,
 }
 
+fn claude_entrypoint(value: &Value, owner: Option<&str>) -> Option<String> {
+    if owner.is_some() && value.get("sessionId").and_then(Value::as_str) != owner {
+        return None;
+    }
+    value
+        .get("entrypoint")?
+        .as_str()
+        .filter(|entrypoint| !entrypoint.is_empty())
+        .map(str::to_owned)
+}
+
 /// One head record. `false` once every catalog field is settled and reading
 /// further head lines cannot change the row.
 fn fold_claude_head_line(
@@ -61,11 +72,7 @@ fn fold_claude_head_line(
     // `claude-desktop` for the Claude app, `sdk-ts` for an SDK run) on the
     // same records as `version`, so the head settles only after reading it.
     if session.originator.is_none() {
-        session.originator = value
-            .get("entrypoint")
-            .and_then(Value::as_str)
-            .filter(|entrypoint| !entrypoint.is_empty())
-            .map(str::to_string);
+        session.originator = claude_entrypoint(&value, owner);
     }
     // `<synthetic>` is the placeholder on a notice Claude Code wrote
     // itself; no model by that name ran in the session.
@@ -224,6 +231,13 @@ pub(super) fn read_claude_shallow(
         ) {
             break;
         }
+    }
+    // Copied parent records can fill the entire head. Use the first
+    // entrypoint observed for the fork itself in the remaining sample.
+    if owner.is_some() && session.originator.is_none() {
+        session.originator = records(bounded.tail_region())
+            .filter_map(parse_record)
+            .find_map(|value| claude_entrypoint(&value, owner));
     }
     fold_claude_shallow_tail(&mut session, bounded, owner);
     fold_claude_shallow_title(&mut session, bounded, owner);

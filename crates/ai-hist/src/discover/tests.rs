@@ -301,6 +301,54 @@ fn claude_discovery_reads_the_entrypoint_as_the_originator() {
 }
 
 #[test]
+fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let parent = r#"{"sessionId":"parent","entrypoint":"cli"}"#;
+    let inherited = format!("{parent}\n").repeat(HEAD_SCAN_MAX_BYTES as usize / parent.len() + 1);
+    let body = format!(
+        "{inherited}{}\n{}\n{}\n",
+        r#"{"sessionId":"fork","entrypoint":"claude-desktop"}"#,
+        r#"{"sessionId":"fork","entrypoint":"cli"}"#,
+        r#"{"sessionId":"parent","entrypoint":"sdk-ts"}"#,
+    );
+    claude_session(home.path(), "fork", &body, 1_750_000_000_000);
+    let unknown = format!(
+        "{inherited}{}\n{}\n",
+        r#"{"entrypoint":"cli"}"#,
+        r#"{"sessionId":"unknown"}"#,
+    );
+    claude_session(home.path(), "unknown", &unknown, 1_750_000_000_000);
+
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(
+        found.row("fork").originator.as_deref(),
+        Some("claude-desktop")
+    );
+    assert_eq!(found.row("unknown").originator, None);
+
+    // An unchanged fork previously catalogued without an originator is repaired once.
+    conn.execute(
+        "UPDATE sessions SET originator = NULL WHERE source = 'claude' AND session_id = 'fork'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_observations SET source_stamp = REPLACE(source_stamp, ?1, 'v18:') \
+         WHERE source = 'claude' AND session_id = 'fork'",
+        [format!("v{SHALLOW_SCANNER_VERSION}:")],
+    )
+    .unwrap();
+    let upgraded = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(upgraded.summary.counters.shallow_reads, 1);
+    assert_eq!(
+        upgraded.row("fork").originator.as_deref(),
+        Some("claude-desktop")
+    );
+    assert!(discover(&conn, home.path(), &only(&["claude"])).row("fork").from_cache);
+}
+
+#[test]
 fn claude_cold_discovery_extracts_identity_and_skips_non_human_turns() {
     let conn = catalog();
     let home = tempfile::tempdir().unwrap();
