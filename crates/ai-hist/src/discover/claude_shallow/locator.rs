@@ -1,4 +1,5 @@
 //! Evidence for retiring a provisional parent binding at a Claude fork's path.
+use super::hook_owner::HOOK_OWNER;
 use crate::discover::{
     self as discovery, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider,
 };
@@ -17,6 +18,7 @@ pub(super) fn stamp_basis(stamp: &str) -> &str {
     stamp
         .split_once(PROVISIONAL)
         .or_else(|| stamp.split_once(SHARED_OWNER))
+        .or_else(|| stamp.split_once(HOOK_OWNER))
         .map_or(stamp, |(basis, _)| basis)
 }
 
@@ -40,7 +42,7 @@ pub(super) fn witnessed_stamp(
     Ok(format!("{basis}{kind}{encoded}"))
 }
 
-fn same_generation(scan: &ScanEnv<'_>, previous: &str, kind: &str, path: &Path) -> bool {
+pub(super) fn same_generation(scan: &ScanEnv<'_>, previous: &str, kind: &str, path: &Path) -> bool {
     let Some((_, encoded)) = previous.split_once(kind) else {
         return false;
     };
@@ -55,6 +57,34 @@ fn same_generation(scan: &ScanEnv<'_>, previous: &str, kind: &str, path: &Path) 
     check.valid
 }
 
+fn owner_generation(scan: &ScanEnv<'_>, stamp: &str, path: &Path) -> bool {
+    let kind = if stamp.contains(HOOK_OWNER) {
+        HOOK_OWNER
+    } else {
+        SHARED_OWNER
+    };
+    same_generation(scan, stamp, kind, path)
+}
+
+pub(super) fn owner_stamp(
+    conn: &rusqlite::Connection,
+    owner: &str,
+    locator: &str,
+) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+
+    Ok(conn
+        .prepare_cached(
+            "SELECT o.source_stamp FROM session_observations o
+         JOIN sessions s ON s.source=o.source AND s.session_id=o.session_id
+         WHERE o.source='claude' AND o.session_id=?1 AND o.location='local'
+           AND o.connector_id='claude' AND o.connector_instance='default'
+           AND o.raw_locator=?2 AND o.access_state='available' AND o.source_stamp IS NOT NULL",
+        )?
+        .query_row(rusqlite::params![owner, locator], |r| r.get(0))
+        .optional()?)
+}
+
 // Two historical sessions can legitimately retain a reused pathname. When a
 // locator lookup selects the provisional alias, prefer the filename's owner
 // only if its available observation covers this locator and the current stamp.
@@ -63,8 +93,6 @@ pub(in crate::discover) fn preferred_cached_owner(
     provider: &dyn ShallowSessionProvider,
     candidate: &discovery::Candidate,
 ) -> Result<Option<(String, Option<String>)>> {
-    use rusqlite::OptionalExtension;
-
     let cached =
         discovery::observed_stamps::observed_candidate_stamp(env.conn(), provider, candidate)?;
     let Some((matched, selected_stamp)) = cached else {
@@ -82,8 +110,12 @@ pub(in crate::discover) fn preferred_cached_owner(
         return Ok(Some(selected));
     }
     if !matched.shared {
-        if let Some(stamp) = selected.1.as_deref().filter(|s| s.contains(SHARED_OWNER)) {
-            if !same_generation(&env.scan(), stamp, SHARED_OWNER, path) {
+        if let Some(stamp) = selected
+            .1
+            .as_deref()
+            .filter(|s| s.contains(SHARED_OWNER) || s.contains(HOOK_OWNER))
+        {
+            if !owner_generation(&env.scan(), stamp, path) {
                 return Ok(None);
             }
         }
@@ -95,22 +127,14 @@ pub(in crate::discover) fn preferred_cached_owner(
     let stamp = if selected.0 == owner {
         selected.1
     } else {
-        env.conn()
-            .prepare_cached(
-                "SELECT o.source_stamp FROM session_observations o
-             JOIN sessions s ON s.source=o.source AND s.session_id=o.session_id
-             WHERE o.source='claude' AND o.session_id=?1 AND o.location='local'
-               AND o.connector_id='claude' AND o.connector_instance='default'
-               AND o.raw_locator=?2 AND o.access_state='available' AND o.source_stamp IS NOT NULL",
-            )?
-            .query_row(rusqlite::params![owner, candidate.locator], |r| r.get(0))
-            .optional()?
+        owner_stamp(env.conn(), owner, &candidate.locator)?
     };
     let Some(stamp) = stamp else { return Ok(None) };
     let expected = discovery::stored_stamp(&candidate.stamp);
-    Ok((super::same_transcript(&stamp, &expected)
-        && same_generation(&env.scan(), &stamp, SHARED_OWNER, path))
-    .then(|| (owner.to_owned(), Some(stamp))))
+    Ok(
+        (super::same_transcript(&stamp, &expected) && owner_generation(&env.scan(), &stamp, path))
+            .then(|| (owner.to_owned(), Some(stamp))),
+    )
 }
 
 // Before native evidence arrived, the only visible id may have been the
@@ -155,8 +179,24 @@ pub(super) fn reconcile_owner(
     };
     // Capture the generation once, before retiring aliases. A writer can
     // append after the candidate was enumerated or while its cursor is read.
-    let Ok(shared_stamp) = witnessed_stamp(&env.scan(), path, scanned, stamp, SHARED_OWNER) else {
-        return Ok(retry_stamp());
+    let shared_stamp = if stamp.contains(HOOK_OWNER) {
+        // Only the validated hook handle can vouch for these bytes. A new
+        // cursor taken from the pathname could describe a replacement.
+        if !owner_generation(&env.scan(), stamp, path)
+            || crate::file_stamp_and_modified(path)
+                .ok()
+                .map(|s| s.0)
+                .as_deref()
+                != Some(scanned)
+        {
+            return Ok(retry_stamp());
+        }
+        stamp.to_owned()
+    } else {
+        let Ok(shared) = witnessed_stamp(&env.scan(), path, scanned, stamp, SHARED_OWNER) else {
+            return Ok(retry_stamp());
+        };
+        shared
     };
     let mut shared = false;
     for (id, previous) in rows {

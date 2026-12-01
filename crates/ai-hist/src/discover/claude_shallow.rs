@@ -1,6 +1,8 @@
 //! A Claude shallow read: the head and tail folds over a bounded transcript.
 
+mod hook_owner;
 mod locator;
+pub(super) use hook_owner::recover_hook_owner;
 pub(super) use locator::preferred_cached_owner;
 
 use super::{
@@ -343,15 +345,24 @@ pub(super) fn stamp_for_row(
     let basis = locator::stamp_basis(stamp);
     let base = transcript_stamp(expected);
     if same_transcript(basis, expected) || basis.strip_suffix(RETRY) == Some(base) {
-        let owner_proven = confirmed.is_some() || basis.strip_suffix(VERIFIED_FORK) == Some(base);
+        let owner_proven = confirmed.is_some()
+            || stamp.contains(hook_owner::HOOK_OWNER)
+            || basis.strip_suffix(VERIFIED_FORK) == Some(base);
         return locator::reconcile_owner(env, provider, row, base, stamp, owner_proven);
     }
     Ok(expected.to_owned())
 }
 
+pub(crate) fn hook_needs_catalog_write(row: &ShallowSession) -> bool {
+    row.source_stamp.as_deref().is_some_and(|stamp| {
+        stamp.contains(hook_owner::HOOK_OWNER) || stamp.ends_with(RETRY)
+    })
+}
+
 pub(crate) fn claude_shallow_session_from_bytes(
     candidate: &Candidate,
     bytes: &[u8],
+    metadata: Option<&std::fs::Metadata>,
 ) -> Result<Option<ShallowSession>> {
     let bounded = super::bounded_jsonl_from_bytes(bytes);
     let path = Path::new(&candidate.locator);
@@ -362,13 +373,13 @@ pub(crate) fn claude_shallow_session_from_bytes(
         if row.originator.is_none() {
             row.originator = first_owned_client(records(bytes), &row.session_id);
         }
-        if row.originator.is_some() && candidate.session_id.is_some() {
-            let stamp = super::stored_stamp(&format!("{}{SETTLED}", candidate.stamp));
-            row.source_stamp = Some(if mixed_owner {
-                format!("{stamp}{}", locator::CONFIRMED_OWNER)
-            } else {
-                stamp
-            });
+        if candidate.session_id.is_some() {
+            let kind = if row.originator.is_some() { SETTLED } else { "" };
+            let basis = super::stored_stamp(&format!("{}{kind}", candidate.stamp));
+            row.source_stamp = match metadata.filter(|_| mixed_owner) {
+                Some(metadata) => Some(hook_owner::snapshot_stamp(&basis, metadata, bytes)?),
+                None => row.originator.as_ref().map(|_| basis),
+            };
         }
     }
     Ok(row)

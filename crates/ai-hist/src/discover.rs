@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod claude_shallow;
-pub(crate) use claude_shallow::claude_shallow_session_from_bytes;
+pub(crate) use claude_shallow::{claude_shallow_session_from_bytes, hook_needs_catalog_write};
 mod synchronous;
 pub(crate) use synchronous::RelaxedSynchronous;
 mod observed_stamps;
@@ -4443,7 +4443,7 @@ fn discover_sessions_with_worker_limit(
                 // fanning out) read here, serially, with the connection.
                 None => provider.read_shallow(&scan, Some(conn), candidate),
             };
-            let session = match read {
+            let mut session = match read {
                 Ok(Some(session)) => session,
                 Ok(None) => {
                     if let Err(error) = observed_stamps::record_non_session(
@@ -4488,8 +4488,8 @@ fn discover_sessions_with_worker_limit(
                 });
                 continue;
             }
-            let mut session = session;
-            let stamp = claude_shallow::stamp_for_row(env, provider, &session, &expected);
+            let stamp = claude_shallow::recover_hook_owner(env, provider, candidate, &mut session)
+                .and_then(|()| claude_shallow::stamp_for_row(env, provider, &session, &expected));
             session.discovery_state = "shallow".to_string();
             // The upsert's RETURNING clause hands back the merged catalog row,
             // so what a caller sees is exactly what the catalog now holds
