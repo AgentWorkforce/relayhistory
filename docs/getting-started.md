@@ -111,8 +111,10 @@ session, use its menu in **My sessions**:
   **Unhide session** restores visibility. To share it again, explicitly
   enable **Upload session**. See the [Desktop hide behavior][hide].
 - To remove the Cloud copy, turn off **Upload session** and confirm
-  **Delete from Cloud**. This removes the uploaded session and its subagents,
-  stops future uploads, and takes the session off Agent Relay. Local history
+  **Delete from Cloud** when workspace policy allows it. Desktop sends a
+  deletion request and displays an error if it fails. A successful deletion
+  removes the uploaded session and its subagents, stops future uploads, and
+  takes the session off Agent Relay. Local history
   stays on this machine. Turning uploads back on creates a new copy. See the
   [Desktop deletion confirmation][delete].
 - **Don't upload** keeps a session local while it is waiting in an
