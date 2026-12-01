@@ -153,7 +153,7 @@ macro_rules! sync_note {
 pub(crate) mod path_capture;
 #[cfg(test)]
 pub(crate) mod state_work;
-mod sweep_phases;
+pub(crate) mod sweep_phases;
 pub(crate) use path_capture::{reconcile_pending, sync_facade_tick};
 // After `sync_note!`, which it uses.
 mod codex_history;

@@ -304,6 +304,16 @@ fn claude_discovery_reads_the_entrypoint_as_the_originator() {
 fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
     let conn = catalog();
     let home = tempfile::tempdir().unwrap();
+    let desktop = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org");
+    write(
+        &desktop.join("local_child.json"),
+        r#"{"sessionId":"local_child","cliSessionId":"fork","forkedFromSessionId":"local_parent"}"#,
+    );
+    write(
+        &desktop.join("local_import.json"),
+        r#"{"sessionId":"local_import","cliSessionId":"unknown"}"#,
+    );
     let parent = r#"{"sessionId":"parent","entrypoint":"cli"}"#;
     let inherited = format!("{parent}\n").repeat(HEAD_SCAN_MAX_BYTES as usize / parent.len() + 1);
     let body = format!(
@@ -327,6 +337,27 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
     );
     assert_eq!(found.row("unknown").originator, None);
 
+    // A terminal resume moves the opening messages out of the tail. Both
+    // the existing catalog and a fresh one still identify the desktop fork.
+    let terminal = r#"{"sessionId":"fork","entrypoint":"cli"}"#;
+    let resumed = format!("{body}{}", format!("{terminal}\n").repeat(2_000));
+    claude_session(home.path(), "fork", &resumed, 1_750_000_100_000);
+    let snapshot = Candidate {
+        source: "claude",
+        locator: "fork.jsonl".into(),
+        session_id: None,
+        stamp: String::new(),
+        recency_hint_ms: None,
+    };
+    let captured = claude_shallow_session_from_bytes(&snapshot, resumed.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.originator.as_deref(), Some("claude-desktop"));
+    for db in [&conn, &catalog()] {
+        let after = discover(db, home.path(), &only(&["claude"]));
+        assert_eq!(after.row("fork").originator.as_deref(), Some("claude-desktop"));
+    }
+
     // An unchanged fork previously catalogued without an originator is repaired once.
     conn.execute(
         "UPDATE sessions SET originator = NULL WHERE source = 'claude' AND session_id = 'fork'",
@@ -345,7 +376,8 @@ fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
         upgraded.row("fork").originator.as_deref(),
         Some("claude-desktop")
     );
-    assert!(discover(&conn, home.path(), &only(&["claude"])).row("fork").from_cache);
+    let cached = discover(&conn, home.path(), &only(&["claude"]));
+    assert!(cached.row("fork").from_cache);
 }
 
 #[test]
