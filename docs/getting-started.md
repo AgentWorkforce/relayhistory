@@ -67,6 +67,44 @@ scope requested by the caller, while row `locations` are the presences actually
 observed. Thus a current `--all` discovery summary says `all` even though its
 connector-location work is local-only.
 
+## Transcript capture and team uploads
+
+RelayHistory indexes coding sessions into local SQLite. For Antigravity, it
+reads native JSONL logs under `~/.gemini/antigravity/brain`,
+`~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-ide/brain`.
+It prefers the full transcript when both full and compact logs exist, and
+reads conversation metadata from the sibling `conversation_summaries.db` when
+available. User and assistant text become searchable messages. Native step
+payloads are also retained as session markers and can include tool arguments
+and results, reasoning, and media data recorded in the log.
+
+`ai-hist sync` ingests evidence into the local store. Agent Relay Desktop runs
+its own capture and can send eligible evidence to the configured team history
+destination. Uploads contain normalized session records, including prompt and
+response text, session metadata, and session markers with the step content
+described above. Desktop scrubs upload bodies and may shorten oversized
+records. Antigravity follows the same session-sharing rules as other sources.
+
+In Agent Relay Desktop, open **Settings → Session sharing** to check the
+effective mode:
+
+- **Only sessions I choose** keeps unselected sessions local. Check **Upload
+  session** on an individual session to see or change whether it is shared.
+- **Automatically upload new sessions** shares new sessions and uses a baseline
+  to keep existing sessions local unless individually enabled.
+- **Automatically upload all sessions, past and future** shares existing and
+  future sessions automatically, subject to per-session exclusions.
+
+Choose **Only sessions I choose** to stop automatic sharing of unselected
+sessions, and turn off **Upload session** for any session you want to stop
+sharing. Switching modes may leave selected sessions eligible and can leave
+copies already in Cloud. When Desktop asks you to confirm **Delete from
+Cloud**, confirming removes the Cloud copy and stops future delivery while
+keeping local history. If a session is waiting in an organization upload
+window, **Don't upload** keeps it local where that action is offered.
+Workspace policy can enforce the sharing mode and restrict upload and
+deletion controls.
+
 ## SDK
 
 ```bash
