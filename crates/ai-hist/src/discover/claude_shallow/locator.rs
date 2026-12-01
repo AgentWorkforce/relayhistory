@@ -1,5 +1,5 @@
 //! Evidence for retiring a provisional parent binding at a Claude fork's path.
-use super::super::{self as discovery, ScanEnv, ShallowSession, ShallowSessionProvider};
+use crate::discover::{self as discovery, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::ingest::transcript_cursor::{
     committed_prefix_matches, whole_file_cursor, TranscriptFileCursor,
 };
