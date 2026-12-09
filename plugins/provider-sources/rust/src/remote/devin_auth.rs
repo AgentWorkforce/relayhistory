@@ -172,7 +172,7 @@ pub(super) fn devin_auth_explicit(
     checked_auth(
         bearer.trim().to_string(),
         org_id.trim().to_string(),
-        base_url.unwrap_or("https://api.devin.ai"),
+        parsed.as_str(),
         "INVALID_ARGUMENT",
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))

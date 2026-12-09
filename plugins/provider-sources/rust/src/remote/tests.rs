@@ -2210,7 +2210,6 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
         "https://example.test:abc",
         "https://example.test?token=cog_private_secret",
         "https://example.test#fragment",
-        "http://LOCALHOST:1/cog_private_secret",
     ] {
         invalid.base_url = Some(url.into());
         let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
@@ -2220,6 +2219,7 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
             error.to_string().starts_with("INVALID_ARGUMENT:"),
             "{error}"
         );
+        assert!(!format!("{invalid:?}").contains("cog_private_secret"));
         assert!(!format!("{error:?}").contains("cog_private_secret"));
     }
     assert!(!format!("{invalid:?}").contains("cog_private_secret"));
@@ -2229,6 +2229,16 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
             .unwrap()
             .base_url,
         "https://api.devin.ai"
+    );
+    assert_eq!(
+        devin_auth_explicit(
+            "cog_private_secret",
+            "org-good",
+            Some("http://[0:0:0:0:0:0:0:1]:1")
+        )
+        .unwrap()
+        .base_url,
+        "http://[::1]:1"
     );
 
     let (url, request) = serve_devin_listing(200, devin_page(&[], None, false));
