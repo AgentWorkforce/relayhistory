@@ -40,6 +40,7 @@ mod cursor_cloud;
 mod cursor_hydrate;
 mod devin_auth;
 mod devin_cloud;
+mod devin_send;
 
 use codex_diff::acquire_codex_remote_session;
 #[cfg(test)]

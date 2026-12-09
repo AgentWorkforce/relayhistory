@@ -67,7 +67,7 @@ pub fn provider(
         CODEX_CLOUD_CONNECTOR => Box::new(CodexCloudProvider::new(ExecCodexCli, limit)),
         DEVIN_CLOUD_CONNECTOR => Box::new(devin_provider(home, limit)),
         CURSOR_CLOUD_CONNECTOR => Box::new(cursor_provider(home, limit)),
-        _ => unreachable!("validated connector"),
+        _ => anyhow::bail!("INVALID_ARGUMENT: unknown provider source connector"),
     };
     Ok(with_instance(inner, instance))
 }

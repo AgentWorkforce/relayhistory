@@ -147,7 +147,7 @@ pub(super) fn devin_session_hex(id: &str) -> Option<&str> {
 /// `ViewOrgSessions`, sends need `ManageOrgSessions`. Every 2xx is success:
 /// a POST may answer 201 or 204, and treating an acknowledged send as a
 /// failure would invite a duplicate retry.
-fn ensure_devin_status(
+pub(super) fn ensure_devin_status(
     what: &str,
     scope: &str,
     status: u16,
@@ -602,68 +602,4 @@ impl ShallowSessionProvider for DevinCloudProvider {
     ) -> Result<Option<ShallowSession>> {
         Ok(take_fetched(&self.fetched, &candidate.locator))
     }
-}
-
-// ---------------------------------------------------------------------------
-// send — POST .../sessions/{devin_id}/messages (ManageOrgSessions)
-// ---------------------------------------------------------------------------
-
-/// Post one message into a remote Devin session:
-/// `POST /v3/organizations/{org}/sessions/{devin_id}/messages`, the route the
-/// v3 API documents for sending into an active session (a suspended session
-/// is resumed). Needs `ManageOrgSessions` — strictly broader than the read
-/// scope — so a 403 on this path names the missing scope instead of implying
-/// the connector was never configured.
-pub(super) fn send_devin_session_message_at(
-    credentials_path: &Path,
-    config_path: &Path,
-    session_id: &str,
-    message: &str,
-    transport: &dyn DevinTransport,
-) -> Result<()> {
-    // Argument validation stays ahead of the credential lookup: a malformed
-    // request reports INVALID_ARGUMENT even when no sign-in resolves, which
-    // is what the connector's callers learned to expect.
-    validate_send_args(session_id, message)?;
-    let auth = devin_auth(credentials_path, config_path)?;
-    send_devin_session_message(&auth, session_id, message, transport)
-}
-
-/// [`send_devin_session_message_at`] with the credential already resolved:
-/// a host holding its own Devin credential — a workspace credential store,
-/// say — sends as `auth` without the connector's file/env lookup.
-/// The send's argument checks, shared so the file/env path and the
-/// host-credential path refuse malformed input identically. Returns the
-/// session's hex ID.
-fn validate_send_args<'a>(session_id: &'a str, message: &str) -> Result<&'a str> {
-    let hex = devin_session_hex(session_id)
-        .context("INVALID_ARGUMENT: remote Devin session id is malformed")?;
-    anyhow::ensure!(
-        !message.trim().is_empty() && message.len() <= super::MAX_REMOTE_MESSAGE_BYTES,
-        "INVALID_ARGUMENT: message must be non-empty and within {} bytes",
-        super::MAX_REMOTE_MESSAGE_BYTES,
-    );
-    Ok(hex)
-}
-
-pub(super) fn send_devin_session_message(
-    auth: &DevinAuth,
-    session_id: &str,
-    message: &str,
-    transport: &dyn DevinTransport,
-) -> Result<()> {
-    let hex = validate_send_args(session_id, message)?;
-    let url = format!(
-        "{}/v3/organizations/{}/sessions/devin-{hex}/messages",
-        auth.base_url, auth.org_id,
-    );
-    let body = json!({ "message": message });
-    let response = transport.post(&url, &auth.bearer, &body)?;
-    ensure_devin_status(
-        "Devin session message",
-        "ManageOrgSessions",
-        response.status,
-        &response.body,
-        &auth.bearer,
-    )
 }

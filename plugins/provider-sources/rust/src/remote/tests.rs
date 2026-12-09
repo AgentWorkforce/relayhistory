@@ -8,10 +8,10 @@
 
 use super::devin_auth::{devin_auth_explicit, devin_org_id, toml_value};
 use super::devin_cloud::{
-    acquire_devin_remote_session_at, devin_session_hex, map_devin_session,
-    send_devin_session_message, send_devin_session_message_at, DevinHttpResponse, DevinTransport,
-    UreqDevinTransport,
+    acquire_devin_remote_session_at, devin_session_hex, map_devin_session, DevinHttpResponse,
+    DevinTransport, UreqDevinTransport,
 };
+use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
 use super::*;
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::discover::{
