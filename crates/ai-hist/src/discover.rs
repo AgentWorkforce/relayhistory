@@ -71,7 +71,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod claude_shallow;
-use claude_shallow::read_claude_shallow;
+pub(crate) use claude_shallow::{claude_shallow_session_from_bytes, hook_needs_catalog_write};
 mod engine;
 use engine::discover_sessions_with_worker_limit;
 pub(crate) mod sqlite_snapshot;
@@ -108,12 +108,15 @@ pub const SESSION_CATALOG_CONTRACT_VERSION: u32 = 8;
 /// invalidates every stored stamp, so a scanner that learns to extract a new
 /// field re-reads sources whose bytes never changed. `parser_version` keeps its
 /// existing meaning (full-ingest parser generation) and is untouched.
-pub const SHALLOW_SCANNER_VERSION: u32 = 18;
+pub const SHALLOW_SCANNER_VERSION: u32 = 20;
 
 // Version 17 reads Grok Bot names from account rosters. Cached transcripts
 // whose bytes are unchanged must still be revisited after upgrading.
 // Version 18 reads the Claude `entrypoint` as the originator, which unchanged
 // transcripts only gain by being read again.
+// Version 19 recovers the entrypoint of Claude forks with large inherited
+// histories, including forks whose files have not changed since version 18.
+// Version 20 records a bounded prefix digest for provisional Claude locators.
 
 /// Version 2 shipped the classification that hid standalone guardians (see
 /// [`crate::codex_is_subagent`]). Their rollouts never change on disk, so the
@@ -429,6 +432,7 @@ pub struct DiscoveryEnv<'a> {
     /// is no `opencode.db`.
     pub opencode_storage_dir: PathBuf,
     conn: &'a Connection,
+    claude_files: std::cell::RefCell<Option<claude_shallow::NativeFiles>>,
     counters: CounterCell,
     /// Changed paths for this sweep's discovery pass. `None` enumerates
     /// every candidate. Never set on the fingerprint environment: a partial
@@ -462,6 +466,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db_pinned: roots.opencode_db_pinned,
             opencode_storage_dir: roots.opencode_storage_dir,
             conn,
+            claude_files: Default::default(),
             counters: CounterCell::default(),
             path_scope: None,
             fresh_paths: false,
@@ -543,6 +548,7 @@ impl<'a> DiscoveryEnv<'a> {
             opencode_db: &self.opencode_db,
             opencode_db_pinned: self.opencode_db_pinned,
             opencode_storage_dir: &self.opencode_storage_dir,
+            claude_files: None,
             counters: &self.counters,
         }
     }
@@ -592,6 +598,7 @@ pub struct ScanEnv<'a> {
     pub opencode_db_pinned: bool,
     /// Root of OpenCode's legacy `storage/` JSON tree.
     pub opencode_storage_dir: &'a Path,
+    claude_files: Option<&'a [(PathBuf, String)]>,
     counters: &'a CounterCell,
     pub(crate) provider_roots: &'a crate::ProviderRoots,
 }
@@ -1610,13 +1617,7 @@ impl ShallowSessionProvider for ClaudeProvider {
     /// session. Left out of the fold, a tick whose only change was a sidecar
     /// would sit behind an unchanged fingerprint and never run.
     fn fingerprint_inputs(&self, env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
-        let mut inputs = self.enumerate(env, None)?;
-        inputs.extend(file_candidates(
-            "claude",
-            crate::collect_matching_files(&env.claude_config_dir.join("projects"), "", "json")?,
-            crate::file_stamp_and_modified,
-        )?);
-        Ok(inputs)
+        claude_shallow::fingerprint_inputs(env)
     }
 
     fn enumerate(
@@ -1624,14 +1625,7 @@ impl ShallowSessionProvider for ClaudeProvider {
         env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
-        file_candidates(
-            "claude",
-            crate::ingest::scoped_files::claude_transcript_files_scoped(
-                &env.claude_config_dir.join("projects"),
-                env.path_scope(),
-            )?,
-            crate::file_stamp_and_modified,
-        )
+        claude_shallow::candidates(env)
     }
 
     fn read_shallow(
@@ -1640,18 +1634,8 @@ impl ShallowSessionProvider for ClaudeProvider {
         _catalog: Option<&Connection>,
         candidate: &Candidate,
     ) -> Result<Option<ShallowSession>> {
-        let path = PathBuf::from(&candidate.locator);
-        let bounded = read_bounded_jsonl(scan, &path)?;
-        read_claude_shallow(candidate, &path, &bounded)
+        claude_shallow::read_file(scan, candidate)
     }
-}
-
-pub(crate) fn claude_shallow_session_from_bytes(
-    candidate: &Candidate,
-    bytes: &[u8],
-) -> Result<Option<ShallowSession>> {
-    let path = PathBuf::from(&candidate.locator);
-    read_claude_shallow(candidate, &path, &bounded_jsonl_from_bytes(bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -3396,20 +3380,12 @@ fn observation_key(
     }
 }
 
-/// The session a candidate's locator was last observed as.
-///
-/// `ORDER BY +session_id`, not `ORDER BY session_id`: with no `sqlite_stat1`
-/// (the crate never runs `ANALYZE`) SQLite otherwise serves the ORDER BY from
-/// the primary key, which pins only `source` for this lookup, and walks every
-/// observation of the source for every candidate — O(files x sessions) on
-/// each discovery pass, and the largest remaining cost of a sweep over an
-/// unchanged store once the identity refresh stopped scanning (#42, #215).
-/// The unary `+` leaves the sort to the at-most-a-few rows
-/// `idx_observation_locator` returns.
-pub(crate) const OBSERVED_SESSION_BY_LOCATOR_SQL: &str = "SELECT session_id FROM session_observations \
+/// The lowest session ID at the locator and whether another session shares it.
+/// Aggregate only the rows matched by the locator index (#42, #215).
+pub(crate) const OBSERVED_SESSION_BY_LOCATOR_SQL: &str = "SELECT MIN(session_id), COUNT(*) > 1 FROM session_observations \
      WHERE source=? AND location=? AND connector_id=? AND connector_instance=? \
        AND raw_locator=? AND access_state='available' \
-     ORDER BY +session_id LIMIT 1";
+     HAVING COUNT(*) > 0";
 
 /// Re-resolve the project identity of a row served straight from the catalog.
 ///

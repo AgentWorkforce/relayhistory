@@ -168,7 +168,7 @@ macro_rules! sync_note {
 pub(crate) mod path_capture;
 #[cfg(test)]
 pub(crate) mod state_work;
-mod sweep_phases;
+pub(crate) mod sweep_phases;
 mod sweep_preflight;
 pub(crate) use path_capture::{reconcile_pending, sync_facade_tick};
 // After `sync_note!`, which it uses.
@@ -3907,7 +3907,7 @@ fn same_opened_cursor(saved: Option<&Value>, opened: &Value) -> bool {
     }
 }
 
-fn metadata_mtime_ns(metadata: &fs::Metadata) -> u64 {
+pub(crate) fn metadata_mtime_ns(metadata: &fs::Metadata) -> u64 {
     metadata
         .modified()
         .ok()
@@ -8666,7 +8666,7 @@ pub(crate) struct ClaudeTranscriptSnapshot {
     pub(crate) path: PathBuf,
     pub(crate) text: String,
     pub(crate) stamp: String,
-    pub(crate) modified_ms: Option<i64>,
+    pub(crate) metadata: fs::Metadata,
     meta: Option<ClaudeSessionMeta>,
 }
 
@@ -8698,7 +8698,7 @@ impl ClaudeTranscriptSnapshot {
             path: path.to_path_buf(),
             text,
             stamp: stamp_of(&metadata),
-            modified_ms: modified_ms_of(&metadata),
+            metadata,
             meta,
         })
     }
