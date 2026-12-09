@@ -175,6 +175,7 @@ pub(super) fn devin_auth_explicit(
         base_url.unwrap_or("https://api.devin.ai"),
         "INVALID_ARGUMENT",
     )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 /// The guards every `DevinAuth` passes — from files, env or a host's own

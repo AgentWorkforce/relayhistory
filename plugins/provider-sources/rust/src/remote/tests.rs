@@ -2210,14 +2210,17 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
         "https://example.test:abc",
         "https://example.test?token=cog_private_secret",
         "https://example.test#fragment",
+        "http://LOCALHOST:1/cog_private_secret",
     ] {
         invalid.base_url = Some(url.into());
         let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
             .err()
-            .unwrap()
-            .to_string();
-        assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
-        assert!(!error.contains("cog_private_secret"));
+            .unwrap();
+        assert!(
+            error.to_string().starts_with("INVALID_ARGUMENT:"),
+            "{error}"
+        );
+        assert!(!format!("{error:?}").contains("cog_private_secret"));
     }
     assert!(!format!("{invalid:?}").contains("cog_private_secret"));
     assert_eq!(credential.base_url, None);
