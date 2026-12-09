@@ -2066,7 +2066,7 @@ fn a_session_seen_locally_and_remotely_is_one_row_with_both_presences() {
 // cloud: real loopback HTTP, synthetic stored auth, and catalog integration
 // ---------------------------------------------------------------------------
 
-fn serve_devin_listing(body: String) -> (String, std::thread::JoinHandle<String>) {
+fn serve_devin_listing(status: u16, body: String) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -2088,7 +2088,7 @@ fn serve_devin_listing(body: String) -> (String, std::thread::JoinHandle<String>
         }
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         )
@@ -2107,7 +2107,7 @@ fn explicit_devin_provider_matches_file_listing_and_uses_only_its_credential() {
         None,
         false,
     );
-    let (explicit_url, explicit_request) = serve_devin_listing(body.clone());
+    let (explicit_url, explicit_request) = serve_devin_listing(200, body.clone());
     let credential = RemoteCredential {
         bearer: "cog_explicit_secret".into(),
         org_id: "org-test".into(),
@@ -2120,7 +2120,7 @@ fn explicit_devin_provider_matches_file_listing_and_uses_only_its_credential() {
     assert_eq!(explicit.location(), SessionLocation::Remote);
     explicit.check_available(home.path()).unwrap();
 
-    let (file_url, file_request) = serve_devin_listing(body);
+    let (file_url, file_request) = serve_devin_listing(200, body);
     let (credentials, _) = write_devin_cli_files(home.path());
     std::fs::write(
         credentials,
@@ -2220,4 +2220,26 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
             .base_url,
         "https://api.devin.ai"
     );
+}
+
+#[test]
+fn explicit_devin_listing_redacts_a_bearer_echoed_by_the_server() {
+    let _cleared = without_credentials_override();
+    let (url, request) = serve_devin_listing(422, "bad cog_echo_secret".into());
+    let credential = RemoteCredential {
+        bearer: "cog_echo_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let error = provider.enumerate(&env, None).err().unwrap();
+    assert!(error.to_string().starts_with("INVALID_ARGUMENT:"));
+    assert!(!format!("{error:?}").contains("cog_echo_secret"));
+    assert!(request
+        .join()
+        .unwrap()
+        .contains("Authorization: Bearer cog_echo_secret"));
 }

@@ -147,7 +147,13 @@ pub(super) fn devin_session_hex(id: &str) -> Option<&str> {
 /// `ViewOrgSessions`, sends need `ManageOrgSessions`. Every 2xx is success:
 /// a POST may answer 201 or 204, and treating an acknowledged send as a
 /// failure would invite a duplicate retry.
-fn ensure_devin_status(what: &str, scope: &str, status: u16, body: &str) -> Result<()> {
+fn ensure_devin_status(
+    what: &str,
+    scope: &str,
+    status: u16,
+    body: &str,
+    bearer: &str,
+) -> Result<()> {
     match status {
         200..=299 => Ok(()),
         401 => anyhow::bail!(
@@ -159,13 +165,17 @@ fn ensure_devin_status(what: &str, scope: &str, status: u16, body: &str) -> Resu
         404 => anyhow::bail!("SESSION_NOT_FOUND: {what} was not found"),
         422 => anyhow::bail!(
             "INVALID_ARGUMENT: api.devin.ai rejected {what} (HTTP 422): {}",
-            excerpt_one_line(body)
+            excerpt_one_line(&body.replace(bearer, "[REDACTED]"))
         ),
         status => anyhow::bail!(
             "CONNECTOR_FAILURE: {what} failed (HTTP {status}): {}",
-            excerpt_one_line(body)
+            excerpt_one_line(&body.replace(bearer, "[REDACTED]"))
         ),
     }
+}
+
+fn redact_bearer_error(error: anyhow::Error, bearer: &str) -> anyhow::Error {
+    anyhow::anyhow!(format!("{error:#}").replace(bearer, "[REDACTED]"))
 }
 
 /// `category` values the v3 listing assigns to code-review work. Cognition's
@@ -405,6 +415,7 @@ fn acquire_devin_remote_session(
             "ViewOrgSessions",
             response.status,
             &response.body,
+            &auth.bearer,
         )?;
         source_bytes = source_bytes.saturating_add(response.body.len());
         anyhow::ensure!(
@@ -497,7 +508,8 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 auth,
                 &observation.key.session_id,
                 self.transport.as_ref(),
-            ),
+            )
+            .map_err(|error| redact_bearer_error(error, &auth.bearer)),
             None => acquire_devin_remote_session_at(
                 &self.credentials_path,
                 &self.config_path,
@@ -536,12 +548,19 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 None => DEVIN_PAGE_LIMIT,
             };
             let url = devin_page_url(&auth, "sessions", page_limit, cursor.as_deref());
-            let response = self.transport.get(&url, &auth.bearer)?;
+            let response = self.transport.get(&url, &auth.bearer).map_err(|error| {
+                if self.explicit_auth.is_some() {
+                    redact_bearer_error(error, &auth.bearer)
+                } else {
+                    error
+                }
+            })?;
             ensure_devin_status(
                 "Devin session list",
                 "ViewOrgSessions",
                 response.status,
                 &response.body,
+                &auth.bearer,
             )?;
             let page = parse_devin_page(&response.body, "session list")?;
             let before = candidates.len();
@@ -645,5 +664,6 @@ pub(super) fn send_devin_session_message(
         "ManageOrgSessions",
         response.status,
         &response.body,
+        &auth.bearer,
     )
 }
