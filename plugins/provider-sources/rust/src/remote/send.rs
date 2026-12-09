@@ -52,6 +52,16 @@ pub struct RemoteCredential {
     pub base_url: Option<String>,
 }
 
+impl std::fmt::Debug for RemoteCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCredential")
+            .field("bearer", &"[REDACTED]")
+            .field("org_id", &"[REDACTED]")
+            .field("base_url", &self.base_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// [`send_remote_message_at`] with a host-resolved credential: the send runs
 /// as `credential` rather than whatever the connector's own lookup would
 /// find. The error contract is unchanged; an unusable `credential` itself

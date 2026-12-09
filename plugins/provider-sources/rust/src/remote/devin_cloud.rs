@@ -363,9 +363,10 @@ pub(super) fn acquire_devin_remote_session_at(
     session_id: &str,
     transport: &dyn DevinTransport,
 ) -> Result<RemoteSessionEvidence> {
-    let Some(hex) = devin_session_hex(session_id) else {
-        anyhow::bail!("INVALID_ARGUMENT: remote Devin session id is malformed");
-    };
+    anyhow::ensure!(
+        devin_session_hex(session_id).is_some(),
+        "INVALID_ARGUMENT: remote Devin session id is malformed"
+    );
     let auth = match devin_auth(credentials_path, config_path) {
         Ok(auth) => auth,
         Err(_) => {
@@ -375,6 +376,17 @@ pub(super) fn acquire_devin_remote_session_at(
             })
         }
     };
+    acquire_devin_remote_session(&auth, session_id, transport)
+}
+
+fn acquire_devin_remote_session(
+    auth: &DevinAuth,
+    session_id: &str,
+    transport: &dyn DevinTransport,
+) -> Result<RemoteSessionEvidence> {
+    let Some(hex) = devin_session_hex(session_id) else {
+        anyhow::bail!("INVALID_ARGUMENT: remote Devin session id is malformed");
+    };
     let mut records = Vec::new();
     let mut seen_prompts = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -382,7 +394,7 @@ pub(super) fn acquire_devin_remote_session_at(
     let mut hasher = Sha256::new();
     for _ in 0..MAX_LIST_PAGES {
         let url = devin_page_url(
-            &auth,
+            auth,
             &format!("sessions/devin-{hex}/messages"),
             DEVIN_PAGE_LIMIT,
             cursor.as_deref(),
@@ -427,6 +439,7 @@ pub(super) fn acquire_devin_remote_session_at(
 pub struct DevinCloudProvider {
     credentials_path: PathBuf,
     config_path: PathBuf,
+    explicit_auth: Option<DevinAuth>,
     transport: Box<dyn DevinTransport>,
     limit: Option<usize>,
     fetched: FetchedRows,
@@ -442,16 +455,35 @@ impl DevinCloudProvider {
         Self {
             credentials_path,
             config_path,
+            explicit_auth: None,
             transport: Box::new(transport),
             limit,
             fetched: FetchedRows::default(),
+        }
+    }
+
+    pub(super) fn new_explicit(auth: DevinAuth, limit: Option<usize>) -> Self {
+        Self {
+            credentials_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            explicit_auth: Some(auth),
+            transport: Box::new(UreqDevinTransport),
+            limit,
+            fetched: FetchedRows::default(),
+        }
+    }
+
+    fn auth(&self) -> Result<DevinAuth> {
+        match &self.explicit_auth {
+            Some(auth) => Ok(auth.clone()),
+            None => devin_auth(&self.credentials_path, &self.config_path),
         }
     }
 }
 
 impl ShallowSessionProvider for DevinCloudProvider {
     fn check_available(&self, _home: &Path) -> Result<()> {
-        devin_auth(&self.credentials_path, &self.config_path)?;
+        self.auth()?;
         Ok(())
     }
 
@@ -460,12 +492,19 @@ impl ShallowSessionProvider for DevinCloudProvider {
         _home: &Path,
         observation: &ai_hist::observations::SessionObservation,
     ) -> Result<RemoteSessionEvidence> {
-        acquire_devin_remote_session_at(
-            &self.credentials_path,
-            &self.config_path,
-            &observation.key.session_id,
-            self.transport.as_ref(),
-        )
+        match &self.explicit_auth {
+            Some(auth) => acquire_devin_remote_session(
+                auth,
+                &observation.key.session_id,
+                self.transport.as_ref(),
+            ),
+            None => acquire_devin_remote_session_at(
+                &self.credentials_path,
+                &self.config_path,
+                &observation.key.session_id,
+                self.transport.as_ref(),
+            ),
+        }
     }
 
     fn connector_id(&self) -> &str {
@@ -484,7 +523,7 @@ impl ShallowSessionProvider for DevinCloudProvider {
         _env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
-        let auth = devin_auth(&self.credentials_path, &self.config_path)?;
+        let auth = self.auth()?;
         let mut candidates = Vec::new();
         let mut rows = BTreeMap::new();
         let mut cursor: Option<String> = None;

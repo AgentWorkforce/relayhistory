@@ -16,6 +16,7 @@ use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
 
 /// The Devin API coordinates resolved from the Devin CLI's own files and
 /// explicit environment overrides. The bearer is never logged or returned.
+#[derive(Clone)]
 pub(super) struct DevinAuth {
     pub(super) bearer: String,
     pub(super) org_id: String,
@@ -147,6 +148,11 @@ pub(super) fn devin_auth_explicit(
         !org_id.trim().is_empty(),
         "INVALID_ARGUMENT: Devin organization id is empty"
     );
+    // The shared URL guard includes the rejected URL in its diagnostic. A
+    // host-provided URL may contain sensitive material, so keep that detail
+    // out of errors from the explicit credential API.
+    require_https_or_loopback(base_url.unwrap_or("https://api.devin.ai"))
+        .map_err(|_| anyhow::anyhow!("INVALID_ARGUMENT: invalid Devin API base URL"))?;
     checked_auth(
         bearer.trim().to_string(),
         org_id.trim().to_string(),

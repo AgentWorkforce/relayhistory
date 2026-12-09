@@ -2065,3 +2065,159 @@ fn a_session_seen_locally_and_remotely_is_one_row_with_both_presences() {
 // ---------------------------------------------------------------------------
 // cloud: real loopback HTTP, synthetic stored auth, and catalog integration
 // ---------------------------------------------------------------------------
+
+fn serve_devin_listing(body: String) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    (url, handle)
+}
+
+#[test]
+fn explicit_devin_provider_matches_file_listing_and_uses_only_its_credential() {
+    let _cleared = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let body = devin_page(
+        &[devin_session(DEVIN_SESSION_ID, "Synthetic title")],
+        None,
+        false,
+    );
+    let (explicit_url, explicit_request) = serve_devin_listing(body.clone());
+    let credential = RemoteCredential {
+        bearer: "cog_explicit_secret".into(),
+        org_id: "org-test".into(),
+        base_url: Some(explicit_url),
+    };
+    let explicit = provider_with(DEVIN_CLOUD_CONNECTOR, "workspace", Some(1), &credential).unwrap();
+    assert_eq!(explicit.connector_id(), DEVIN_CLOUD_CONNECTOR);
+    assert_eq!(explicit.connector_instance(), "workspace");
+    assert_eq!(explicit.source(), "devin");
+    assert_eq!(explicit.location(), SessionLocation::Remote);
+    explicit.check_available(home.path()).unwrap();
+
+    let (file_url, file_request) = serve_devin_listing(body);
+    let (credentials, _) = write_devin_cli_files(home.path());
+    std::fs::write(
+        credentials,
+        format!("windsurf_api_key = \"cog_file_secret\"\ndevin_api_url = \"{file_url}\"\n"),
+    )
+    .unwrap();
+    let file = provider(home.path(), DEVIN_CLOUD_CONNECTOR, "workspace", Some(1)).unwrap();
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let expected = map_devin_session(&devin_session(DEVIN_SESSION_ID, "Synthetic title"))
+        .unwrap()
+        .0;
+    assert!(explicit
+        .read_shallow(&env.scan(), None, &expected)
+        .unwrap()
+        .is_none());
+    let explicit_candidates = explicit.enumerate(&env, None).unwrap();
+    let file_candidates = file.enumerate(&env, None).unwrap();
+    assert_eq!(explicit_candidates, file_candidates);
+    assert_eq!(explicit_candidates.len(), 1);
+    assert_eq!(
+        explicit_candidates[0].locator,
+        format!("devin-{DEVIN_SESSION_ID}")
+    );
+    assert!(explicit_candidates[0].stamp.starts_with("cloud:"));
+    assert_eq!(
+        explicit
+            .read_shallow(&env.scan(), None, &explicit_candidates[0])
+            .unwrap(),
+        file.read_shallow(&env.scan(), None, &file_candidates[0])
+            .unwrap()
+    );
+    let explicit_request = explicit_request.join().unwrap();
+    let file_request = file_request.join().unwrap();
+    assert!(
+        explicit_request.starts_with("GET /v3/organizations/org-test/sessions?first=1 HTTP/1.1")
+    );
+    assert!(file_request.starts_with("GET /v3/organizations/org-test/sessions?first=1 HTTP/1.1"));
+    assert!(explicit_request.contains("Authorization: Bearer cog_explicit_secret"));
+    assert!(file_request.contains("Authorization: Bearer cog_file_secret"));
+    assert!(!explicit_request.contains("cog_file_secret"));
+}
+
+#[test]
+fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_leak() {
+    let _cleared = without_credentials_override();
+    std::env::set_var("RELAYHISTORY_DEVIN_API_KEY", "cog_fallback_secret");
+    std::env::set_var("RELAYHISTORY_DEVIN_ORG_ID", "fallback-org");
+    let credential = RemoteCredential {
+        bearer: "cog_private_secret".into(),
+        org_id: "org-good".into(),
+        base_url: None,
+    };
+    for (connector, instance, limit) in [
+        ("unknown", "work", None),
+        (CLAUDE_WEB_CONNECTOR, "work", None),
+        (DEVIN_CLOUD_CONNECTOR, " ", None),
+        (DEVIN_CLOUD_CONNECTOR, "work", Some(10_001)),
+    ] {
+        let error = provider_with(connector, instance, limit, &credential)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+        assert!(!error.contains("cog_private_secret"));
+    }
+    let mut invalid = RemoteCredential {
+        bearer: String::new(),
+        org_id: "org-good".into(),
+        base_url: None,
+    };
+    let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+    invalid.bearer = "cog_private_secret".into();
+    invalid.org_id = "org/bad".into();
+    assert!(provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+        .err()
+        .unwrap()
+        .to_string()
+        .starts_with("INVALID_ARGUMENT:"));
+    invalid.org_id = "org-good".into();
+    invalid.base_url = Some("http://example.test/cog_private_secret".into());
+    let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+    assert!(!error.contains("cog_private_secret"));
+    assert!(!format!("{invalid:?}").contains("cog_private_secret"));
+    assert_eq!(credential.base_url, None);
+    assert_eq!(
+        devin_auth_explicit(&credential.bearer, &credential.org_id, None)
+            .unwrap()
+            .base_url,
+        "https://api.devin.ai"
+    );
+}

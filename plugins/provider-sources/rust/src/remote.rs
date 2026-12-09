@@ -61,7 +61,7 @@ use devin_auth::{devin_provider_at, devin_status};
 pub use devin_cloud::DevinCloudProvider;
 
 mod dispatch;
-pub use dispatch::provider;
+pub use dispatch::{provider, provider_with};
 
 mod send;
 pub use send::{send_remote_message_at, send_remote_message_with, RemoteCredential};
