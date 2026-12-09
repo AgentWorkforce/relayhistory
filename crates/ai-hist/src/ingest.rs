@@ -20,6 +20,8 @@ use std::time::Duration;
 
 mod claude_full_order;
 mod claude_owner;
+mod claude_progress;
+pub(crate) use claude_progress::scan::scan_claude_session_file_resumed;
 mod claude_record_ingest;
 use claude_record_ingest::ingest_claude_record;
 mod claude_record_rows;
@@ -6168,44 +6170,6 @@ pub(crate) fn is_claude_sidecar_file(path: &Path) -> bool {
             .is_some_and(|name| name.starts_with(CLAUDE_SIDECAR_PREFIX))
 }
 
-/// Walk only the records that have arrived since `state` was written.
-///
-/// Returns the metadata and the bytes this call read. `state` is updated in
-/// place and must be persisted by the caller; a rejected or absent cursor
-/// reads the file from the start, which is the same answer at a higher price.
-/// What one resumable metadata walk found, cost, and whether it could record
-/// where it got to.
-pub(crate) struct ClaudeScanPass {
-    pub meta: Option<ClaudeSessionMeta>,
-    /// Records read, plus the bounded windows hashed to validate the cursor.
-    pub bytes_read: u64,
-    /// The validation part of `bytes_read`.
-    pub validation_bytes: u64,
-    /// The file was rewritten under the walk, so no position was recorded.
-    /// Reported for the same reason the record walk reports it: a transcript
-    /// that moved under a reader is news, and the walk that noticed is an
-    /// implementation detail.
-    pub superseded: bool,
-    /// Records this pass decoded as UTF-8, and records it could not. A pass
-    /// that decoded none of the records it read did not read the file.
-    pub decoded: u64,
-    pub undecodable: u64,
-    /// Continuity evidence folded by the same walk, ready to record.
-    pub continuity: Option<crate::continuity::ContinuityEvidence>,
-}
-
-impl ClaudeScanPass {
-    /// Whether this pass read records and could decode none of them.
-    ///
-    /// One undecodable record is a malformed record, skipped like any other.
-    /// A file that yielded nothing else is not a transcript holding no
-    /// session — it is a file the walk could not read, and stamping it as
-    /// seen would drop it for as long as its size and mtime stood still.
-    fn read_nothing_decodable(&self) -> bool {
-        self.decoded == 0 && self.undecodable > 0
-    }
-}
-
 /// The same metadata fold, over bytes the lifecycle hook already captured.
 ///
 /// The hook hands over what it read, so there is no file to walk and no
@@ -6226,98 +6190,6 @@ fn scan_claude_session_text(path: &Path, text: &str) -> Result<Option<ClaudeSess
         path.display()
     );
     Ok(fold.finish(path))
-}
-
-pub(crate) fn scan_claude_session_file_resumed(
-    path: &Path,
-    state: &mut Option<transcript_cursor::ClaudeScanState>,
-) -> Result<ClaudeScanPass> {
-    let saved = state.clone().unwrap_or_default();
-    let mut reader =
-        transcript_cursor::TranscriptReader::open(path, saved.file.as_ref(), saved.resume_from)?;
-    let mut fold = if reader.start_offset() == 0 {
-        ClaudeMetaFold::for_path(path)
-    } else {
-        saved.fold.clone()
-    };
-    // A fold saved before ownership was recorded resumes owned by the stem;
-    // `observe` splits the owner's records off only from the next foreign one.
-    if fold.owner.is_none() {
-        fold.owner = claude_primary_stem(path);
-    }
-    let start_offset = reader.start_offset();
-    let mut resume_from = None;
-    let mut line = String::new();
-    loop {
-        check_capture_cancelled()?;
-        let line_start = reader.position();
-        let Some(kind) = reader.next_line(&mut line)? else {
-            break;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(line.trim_end()) else {
-            if kind == transcript_cursor::ReadRecord::Unterminated {
-                break;
-            }
-            continue;
-        };
-        fold.observe(&value);
-        if kind == transcript_cursor::ReadRecord::Unterminated {
-            // Counted, because it is a complete record as far as anything can
-            // tell; re-read next time in case the writer had more to say.
-            resume_from = Some(line_start);
-            break;
-        }
-    }
-    let committed = match resume_from {
-        Some(start) => start + reader.tail_bytes(),
-        None => reader.position(),
-    };
-    // The metadata walk keeps its own position in the same document, and the
-    // same rule applies to it: a fold over bytes that were rewritten during
-    // the walk is not a fold anyone should resume from.
-    let mut superseded = false;
-    match reader.commit(committed)? {
-        transcript_cursor::CommitOutcome::Published(file) => {
-            *state = Some(transcript_cursor::ClaudeScanState {
-                file: Some(file),
-                resume_from,
-                fold: fold.clone(),
-            });
-        }
-        transcript_cursor::CommitOutcome::Superseded => {
-            superseded = true;
-            // Forget the position *and* the fold. Leaving the previous state
-            // in place looked harmless — the next pass would resume from it —
-            // but the bytes that moved are behind that position, so resuming
-            // would never re-read them. Worse, the record walk goes on to
-            // publish a cursor over the new bytes, and both skip paths consult
-            // that cursor: the transcript would be skipped from then on with
-            // the stale fold standing. `None` is the honest state, and it is
-            // what makes the next pass fold the file again from zero.
-            *state = None;
-        }
-    }
-    let validation_bytes = reader.validation_bytes();
-    let bytes_read = reader
-        .position()
-        .saturating_sub(start_offset)
-        .saturating_add(reader.tail_bytes())
-        .saturating_add(validation_bytes);
-    anyhow::ensure!(
-        !fold.has_conflicting_identity(),
-        "conflicting sessionId values in Claude transcript {}",
-        path.display()
-    );
-    let continuity = fold.finish_continuity(path);
-    Ok(ClaudeScanPass {
-        meta: fold.finish(path),
-        bytes_read,
-        validation_bytes,
-        superseded,
-        decoded: reader.decoded(),
-        undecodable: reader.undecodable(),
-        continuity,
-    })
 }
 
 pub(crate) fn reconcile_claude_remote_relationships(conn: &Connection) -> Result<()> {
