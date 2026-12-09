@@ -2205,13 +2205,20 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
         .to_string()
         .starts_with("INVALID_ARGUMENT:"));
     invalid.org_id = "org-good".into();
-    invalid.base_url = Some("http://example.test/cog_private_secret".into());
-    let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
-    assert!(!error.contains("cog_private_secret"));
+    for url in [
+        "http://example.test/cog_private_secret",
+        "https://example.test:abc",
+        "https://example.test?token=cog_private_secret",
+        "https://example.test#fragment",
+    ] {
+        invalid.base_url = Some(url.into());
+        let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+        assert!(!error.contains("cog_private_secret"));
+    }
     assert!(!format!("{invalid:?}").contains("cog_private_secret"));
     assert_eq!(credential.base_url, None);
     assert_eq!(
@@ -2220,6 +2227,99 @@ fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_lea
             .base_url,
         "https://api.devin.ai"
     );
+
+    let (url, request) = serve_devin_listing(200, devin_page(&[], None, false));
+    let valid = RemoteCredential {
+        bearer: "cog_private_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &valid).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    assert!(provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .unwrap()
+        .is_empty());
+    let request = request.join().unwrap();
+    assert!(request.contains("GET /v3/organizations/org-good/sessions?first=200"));
+    assert!(request.contains("Authorization: Bearer cog_private_secret"));
+    assert!(!request.contains("cog_fallback_secret"));
+}
+
+#[test]
+fn explicit_devin_zero_limit_makes_no_request() {
+    let credential = RemoteCredential {
+        bearer: "cog_zero".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1".into()),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", Some(0), &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    assert!(provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn explicit_devin_acquire_keeps_the_host_credential() {
+    let _cleared = without_credentials_override();
+    std::env::set_var("RELAYHISTORY_DEVIN_API_KEY", "cog_fallback_secret");
+    std::env::set_var("RELAYHISTORY_DEVIN_ORG_ID", "fallback-org");
+    let home = tempfile::tempdir().unwrap();
+    write_devin_cli_files(home.path());
+    let body = devin_page(
+        &[serde_json::json!({
+            "event_id": "event-host",
+            "source": "user",
+            "message": "host credential prompt",
+            "created_at": 1790900683
+        })],
+        None,
+        false,
+    );
+    let (url, request) = serve_devin_listing(200, body);
+    let credential = RemoteCredential {
+        bearer: "cog_explicit_secret".into(),
+        org_id: "org-explicit".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let observation = ai_hist::observations::SessionObservation {
+        key: ai_hist::observations::ObservationKey {
+            source: "devin".into(),
+            session_id: DEVIN_SESSION_ID.into(),
+            location: SessionLocation::Remote,
+            connector_id: DEVIN_CLOUD_CONNECTOR.into(),
+            connector_instance: "work".into(),
+        },
+        raw_locator: Some(format!("devin-{DEVIN_SESSION_ID}")),
+        source_stamp: Some("cloud:test".into()),
+        discovery_state: "shallow".into(),
+        access_state: "available".into(),
+        updated_ms: 1,
+        first_prompt: None,
+        last_assistant_text: None,
+    };
+    let acquired = provider.acquire(home.path(), &observation).unwrap();
+    let RemoteSessionEvidence::Normalized(snapshot) = acquired else {
+        panic!("expected normalized evidence")
+    };
+    assert_eq!(snapshot.records.len(), 2);
+    assert!(snapshot.records.iter().any(|record| {
+        record.kind == EvidenceKind::History
+            && record.payload.get("prompt").and_then(Value::as_str)
+                == Some("host credential prompt")
+    }));
+    let request = request.join().unwrap();
+    assert!(request.contains(&format!(
+        "GET /v3/organizations/org-explicit/sessions/devin-{DEVIN_SESSION_ID}/messages?first=200"
+    )));
+    assert!(request.contains("Authorization: Bearer cog_explicit_secret"));
+    assert!(!request.contains("cog_fallback_secret"));
+    assert!(!request.contains("cog_test_key"));
 }
 
 #[test]

@@ -536,6 +536,13 @@ impl ShallowSessionProvider for DevinCloudProvider {
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
         let auth = self.auth()?;
+        if self.limit == Some(0) {
+            self.fetched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return Ok(Vec::new());
+        }
         let mut candidates = Vec::new();
         let mut rows = BTreeMap::new();
         let mut cursor: Option<String> = None;
