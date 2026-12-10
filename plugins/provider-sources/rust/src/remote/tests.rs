@@ -2477,6 +2477,28 @@ fn explicit_devin_listing_and_acquire_hide_base_url_on_request_failure() {
         .join()
         .unwrap()
         .contains("/cog_url_secret/v3/organizations/"));
+
+    // This acquire fails before an HTTP response exists, unlike the 500 case.
+    let dead_credential = RemoteCredential {
+        bearer: "cog_other_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1/cog_url_secret".into()),
+    };
+    let dead_provider =
+        provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &dead_credential).unwrap();
+    let error = dead_provider
+        .acquire(home.path(), &observation)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "CONNECTOR_FAILURE: Devin API request failed"
+    );
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_other_secret"), "{rendered}");
+    }
 }
 
 #[test]
