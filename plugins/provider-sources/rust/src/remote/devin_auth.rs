@@ -178,6 +178,16 @@ pub(super) fn devin_auth_explicit(
     .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+/// Flatten explicit request failures so neither the bearer nor a host-supplied
+/// base URL survives in the error chain or Debug output.
+pub(super) fn redact_explicit_error(error: anyhow::Error, auth: &DevinAuth) -> anyhow::Error {
+    let detail = format!("{error:#}").replace(&auth.base_url, "[REDACTED_URL]");
+    // HTTP status errors have already hidden the bearer in the response body.
+    let partly_redacted_url = auth.base_url.replace(&auth.bearer, "[REDACTED]");
+    let detail = detail.replace(&partly_redacted_url, "[REDACTED_URL]");
+    anyhow::anyhow!(detail.replace(&auth.bearer, "[REDACTED]"))
+}
+
 /// The guards every `DevinAuth` passes — from files, env or a host's own
 /// store alike: the base URL must be https (or loopback), and the org id must
 /// be path-safe since it is interpolated into the request path.

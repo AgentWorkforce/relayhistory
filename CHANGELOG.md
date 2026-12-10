@@ -10,6 +10,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `history_provider_sources::remote::provider_with` constructs a `devin-cloud` provider from a host-resolved `RemoteCredential`. It uses the same shallow listing and identity mapping as file auth, while validating credentials without CLI file or environment lookup.
 
+### Fixed
+
+- Explicit Devin Cloud listing and acquisition errors hide the host-supplied API base URL, including sensitive path segments echoed by a failed request.
+
 ## [0.65.0] - 2026-11-30
 
 ### Breaking Changes
