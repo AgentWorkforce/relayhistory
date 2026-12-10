@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 
 use super::claude_web::{excerpt_one_line, urlencode};
-use super::devin_auth::{devin_auth, DevinAuth};
+use super::devin_auth::{devin_auth, redact_explicit_error, DevinAuth};
 use super::{
     excerpt, string_field, take_fetched, FetchedRows, RemoteSessionEvidence, DEVIN_CLOUD_CONNECTOR,
     MAX_LIST_PAGES, MAX_REMOTE_EVIDENCE_BYTES,
@@ -172,10 +172,6 @@ pub(super) fn ensure_devin_status(
             excerpt_one_line(&body.replace(bearer, "[REDACTED]"))
         ),
     }
-}
-
-fn redact_bearer_error(error: anyhow::Error, bearer: &str) -> anyhow::Error {
-    anyhow::anyhow!(format!("{error:#}").replace(bearer, "[REDACTED]"))
 }
 
 /// `category` values the v3 listing assigns to code-review work. Cognition's
@@ -509,7 +505,7 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 &observation.key.session_id,
                 self.transport.as_ref(),
             )
-            .map_err(|error| redact_bearer_error(error, &auth.bearer)),
+            .map_err(|error| redact_explicit_error(error, auth)),
             None => acquire_devin_remote_session_at(
                 &self.credentials_path,
                 &self.config_path,
@@ -557,7 +553,7 @@ impl ShallowSessionProvider for DevinCloudProvider {
             let url = devin_page_url(&auth, "sessions", page_limit, cursor.as_deref());
             let response = self.transport.get(&url, &auth.bearer).map_err(|error| {
                 if self.explicit_auth.is_some() {
-                    redact_bearer_error(error, &auth.bearer)
+                    redact_explicit_error(error, &auth)
                 } else {
                     error
                 }
@@ -568,7 +564,14 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 response.status,
                 &response.body,
                 &auth.bearer,
-            )?;
+            )
+            .map_err(|error| {
+                if self.explicit_auth.is_some() {
+                    redact_explicit_error(error, &auth)
+                } else {
+                    error
+                }
+            })?;
             let page = parse_devin_page(&response.body, "session list")?;
             let before = candidates.len();
             for item in &page.items {

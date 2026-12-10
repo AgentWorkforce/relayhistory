@@ -6,7 +6,7 @@
 //! real transports are exercised end-to-end by `tests/session_discovery.rs`
 //! (a scripted `codex` binary and a loopback HTTP server).
 
-use super::devin_auth::{devin_auth_explicit, devin_org_id, toml_value};
+use super::devin_auth::{devin_auth_explicit, devin_org_id, redact_explicit_error, toml_value};
 use super::devin_cloud::{
     acquire_devin_remote_session_at, devin_session_hex, map_devin_session, DevinHttpResponse,
     DevinTransport, UreqDevinTransport,
@@ -2067,11 +2067,19 @@ fn a_session_seen_locally_and_remotely_is_one_row_with_both_presences() {
 // ---------------------------------------------------------------------------
 
 fn serve_devin_listing(status: u16, body: String) -> (String, std::thread::JoinHandle<String>) {
+    serve_devin_listing_with_body(status, |_| body)
+}
+
+fn serve_devin_listing_with_body(
+    status: u16,
+    body: impl FnOnce(&str) -> String,
+) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let body = body(&url);
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -2355,4 +2363,89 @@ fn explicit_devin_listing_redacts_a_bearer_echoed_by_the_server() {
         .join()
         .unwrap()
         .contains("Authorization: Bearer cog_echo_secret"));
+}
+
+#[test]
+fn explicit_devin_errors_hide_base_urls_in_chains_and_debug() {
+    let auth = devin_auth_explicit(
+        "cog_url_secret",
+        "org-good",
+        Some("https://example.test/cog_url_secret"),
+    )
+    .unwrap();
+    for raw in [
+        anyhow::anyhow!("GET {} with {}", auth.base_url, auth.bearer).context("transport"),
+        anyhow::anyhow!(
+            "server echoed {}",
+            auth.base_url.replace(&auth.bearer, "[REDACTED]")
+        )
+        .context("HTTP 500"),
+    ] {
+        let error = redact_explicit_error(raw, &auth);
+        for rendered in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+            assert!(!rendered.contains("example.test"), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn explicit_devin_listing_and_acquire_hide_base_url_on_request_failure() {
+    let base_url = "http://127.0.0.1:1/cog_url_secret";
+    let credential = RemoteCredential {
+        bearer: "cog_other_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(base_url.into()),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let error = provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .err()
+        .unwrap();
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains(base_url), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+    }
+
+    let (url, request) = serve_devin_listing_with_body(500, |url| {
+        format!("failed {url}/cog_url_secret with cog_other_secret")
+    });
+    let base_url = format!("{url}/cog_url_secret");
+    let credential = RemoteCredential {
+        base_url: Some(base_url.clone()),
+        ..credential
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let observation = ai_hist::observations::SessionObservation {
+        key: ai_hist::observations::ObservationKey {
+            source: "devin".into(),
+            session_id: DEVIN_SESSION_ID.into(),
+            location: SessionLocation::Remote,
+            connector_id: DEVIN_CLOUD_CONNECTOR.into(),
+            connector_instance: "work".into(),
+        },
+        raw_locator: Some(format!("devin-{DEVIN_SESSION_ID}")),
+        source_stamp: Some("cloud:test".into()),
+        discovery_state: "shallow".into(),
+        access_state: "available".into(),
+        updated_ms: 1,
+        first_prompt: None,
+        last_assistant_text: None,
+    };
+    let error = provider.acquire(home.path(), &observation).err().unwrap();
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains(&base_url), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_other_secret"), "{rendered}");
+    }
+    assert!(request
+        .join()
+        .unwrap()
+        .contains("/cog_url_secret/v3/organizations/"));
 }
