@@ -12,7 +12,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Explicit Devin Cloud listing and acquisition errors hide the host-supplied API base URL, including sensitive path segments echoed by a failed request.
+- Explicit Devin Cloud listing, acquisition and send errors hide the host-supplied API base URL, including sensitive path segments echoed by a failed request.
 
 ## [0.65.0] - 2026-11-30
 

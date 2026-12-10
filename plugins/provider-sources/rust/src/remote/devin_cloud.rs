@@ -103,6 +103,37 @@ pub(super) fn ensure_devin_status(
     }
 }
 
+fn read_devin_response(
+    transport: &dyn DevinTransport,
+    url: &str,
+    auth: &DevinAuth,
+    what: &str,
+    explicit: bool,
+) -> Result<DevinHttpResponse> {
+    let response = transport.get(url, &auth.bearer).map_err(|error| {
+        if explicit {
+            anyhow::anyhow!("CONNECTOR_FAILURE: Devin API request failed")
+        } else {
+            error
+        }
+    })?;
+    ensure_devin_status(
+        what,
+        "ViewOrgSessions",
+        response.status,
+        if explicit { "" } else { &response.body },
+        &auth.bearer,
+    )
+    .map_err(|error| {
+        if explicit {
+            redact_explicit_error(error, auth)
+        } else {
+            error
+        }
+    })?;
+    Ok(response)
+}
+
 /// `category` values the v3 listing assigns to code-review work. Cognition's
 /// review sessions — Devin Review and push-review automations — run inside the
 /// org as `automation`-origin sessions, so a review category only skips a row
@@ -335,20 +366,8 @@ fn acquire_devin_remote_session(
             DEVIN_PAGE_LIMIT,
             cursor.as_deref(),
         );
-        let response = transport.get(&url, &auth.bearer).map_err(|error| {
-            if explicit {
-                anyhow::anyhow!("CONNECTOR_FAILURE: Devin API request failed")
-            } else {
-                error
-            }
-        })?;
-        ensure_devin_status(
-            "Devin message history",
-            "ViewOrgSessions",
-            response.status,
-            if explicit { "" } else { &response.body },
-            &auth.bearer,
-        )?;
+        let response =
+            read_devin_response(transport, &url, auth, "Devin message history", explicit)?;
         source_bytes = source_bytes.saturating_add(response.body.len());
         anyhow::ensure!(
             source_bytes <= MAX_REMOTE_EVIDENCE_BYTES,
@@ -422,32 +441,6 @@ impl DevinCloudProvider {
             None => devin_auth(&self.credentials_path, &self.config_path),
         }
     }
-
-    fn list_response(&self, url: &str, auth: &DevinAuth) -> Result<DevinHttpResponse> {
-        let explicit = self.explicit_auth.is_some();
-        let response = self.transport.get(url, &auth.bearer).map_err(|error| {
-            if explicit {
-                anyhow::anyhow!("CONNECTOR_FAILURE: Devin API request failed")
-            } else {
-                error
-            }
-        })?;
-        ensure_devin_status(
-            "Devin session list",
-            "ViewOrgSessions",
-            response.status,
-            if explicit { "" } else { &response.body },
-            &auth.bearer,
-        )
-        .map_err(|error| {
-            if explicit {
-                redact_explicit_error(error, auth)
-            } else {
-                error
-            }
-        })?;
-        Ok(response)
-    }
 }
 
 impl ShallowSessionProvider for DevinCloudProvider {
@@ -514,7 +507,13 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 None => DEVIN_PAGE_LIMIT,
             };
             let url = devin_page_url(&auth, "sessions", page_limit, cursor.as_deref());
-            let response = self.list_response(&url, &auth)?;
+            let response = read_devin_response(
+                self.transport.as_ref(),
+                &url,
+                &auth,
+                "Devin session list",
+                self.explicit_auth.is_some(),
+            )?;
             let page = parse_devin_page(&response.body, "session list")?;
             let before = candidates.len();
             for item in &page.items {
