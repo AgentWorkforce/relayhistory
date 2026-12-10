@@ -8,10 +8,10 @@
 
 use super::devin_auth::{devin_auth_explicit, devin_org_id, toml_value};
 use super::devin_cloud::{
-    acquire_devin_remote_session_at, devin_session_hex, map_devin_session,
-    send_devin_session_message, send_devin_session_message_at, DevinHttpResponse, DevinTransport,
-    UreqDevinTransport,
+    acquire_devin_remote_session_at, devin_session_hex, map_devin_session, DevinHttpResponse,
+    DevinTransport, UreqDevinTransport,
 };
+use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
 use super::*;
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::discover::{
@@ -2065,3 +2065,294 @@ fn a_session_seen_locally_and_remotely_is_one_row_with_both_presences() {
 // ---------------------------------------------------------------------------
 // cloud: real loopback HTTP, synthetic stored auth, and catalog integration
 // ---------------------------------------------------------------------------
+
+fn serve_devin_listing(status: u16, body: String) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    (url, handle)
+}
+
+#[test]
+fn explicit_devin_provider_matches_file_listing_and_uses_only_its_credential() {
+    let _cleared = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let body = devin_page(
+        &[devin_session(DEVIN_SESSION_ID, "Synthetic title")],
+        None,
+        false,
+    );
+    let (explicit_url, explicit_request) = serve_devin_listing(200, body.clone());
+    let credential = RemoteCredential {
+        bearer: "cog_explicit_secret".into(),
+        org_id: "org-test".into(),
+        base_url: Some(explicit_url),
+    };
+    let explicit = provider_with(DEVIN_CLOUD_CONNECTOR, "workspace", Some(1), &credential).unwrap();
+    assert_eq!(explicit.connector_id(), DEVIN_CLOUD_CONNECTOR);
+    assert_eq!(explicit.connector_instance(), "workspace");
+    assert_eq!(explicit.source(), "devin");
+    assert_eq!(explicit.location(), SessionLocation::Remote);
+    explicit.check_available(home.path()).unwrap();
+
+    let (file_url, file_request) = serve_devin_listing(200, body);
+    let (credentials, _) = write_devin_cli_files(home.path());
+    std::fs::write(
+        credentials,
+        format!("windsurf_api_key = \"cog_file_secret\"\ndevin_api_url = \"{file_url}\"\n"),
+    )
+    .unwrap();
+    let file = provider(home.path(), DEVIN_CLOUD_CONNECTOR, "workspace", Some(1)).unwrap();
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let expected = map_devin_session(&devin_session(DEVIN_SESSION_ID, "Synthetic title"))
+        .unwrap()
+        .0;
+    assert!(explicit
+        .read_shallow(&env.scan(), None, &expected)
+        .unwrap()
+        .is_none());
+    let explicit_candidates = explicit.enumerate(&env, None).unwrap();
+    let file_candidates = file.enumerate(&env, None).unwrap();
+    assert_eq!(explicit_candidates, file_candidates);
+    assert_eq!(explicit_candidates.len(), 1);
+    assert_eq!(
+        explicit_candidates[0].locator,
+        format!("devin-{DEVIN_SESSION_ID}")
+    );
+    assert!(explicit_candidates[0].stamp.starts_with("cloud:"));
+    assert_eq!(
+        explicit
+            .read_shallow(&env.scan(), None, &explicit_candidates[0])
+            .unwrap(),
+        file.read_shallow(&env.scan(), None, &file_candidates[0])
+            .unwrap()
+    );
+    let explicit_request = explicit_request.join().unwrap();
+    let file_request = file_request.join().unwrap();
+    assert!(
+        explicit_request.starts_with("GET /v3/organizations/org-test/sessions?first=1 HTTP/1.1")
+    );
+    assert!(file_request.starts_with("GET /v3/organizations/org-test/sessions?first=1 HTTP/1.1"));
+    assert!(explicit_request.contains("Authorization: Bearer cog_explicit_secret"));
+    assert!(file_request.contains("Authorization: Bearer cog_file_secret"));
+    assert!(!explicit_request.contains("cog_file_secret"));
+}
+
+#[test]
+fn explicit_devin_provider_rejects_invalid_inputs_without_fallback_or_secret_leak() {
+    let _cleared = without_credentials_override();
+    std::env::set_var("RELAYHISTORY_DEVIN_API_KEY", "cog_fallback_secret");
+    std::env::set_var("RELAYHISTORY_DEVIN_ORG_ID", "fallback-org");
+    let credential = RemoteCredential {
+        bearer: "cog_private_secret".into(),
+        org_id: "org-good".into(),
+        base_url: None,
+    };
+    for (connector, instance, limit) in [
+        ("unknown", "work", None),
+        (CLAUDE_WEB_CONNECTOR, "work", None),
+        (DEVIN_CLOUD_CONNECTOR, " ", None),
+        (DEVIN_CLOUD_CONNECTOR, "work", Some(10_001)),
+    ] {
+        let error = provider_with(connector, instance, limit, &credential)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+        assert!(!error.contains("cog_private_secret"));
+    }
+    let mut invalid = RemoteCredential {
+        bearer: String::new(),
+        org_id: "org-good".into(),
+        base_url: None,
+    };
+    let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("INVALID_ARGUMENT:"), "{error}");
+    invalid.bearer = "cog_private_secret".into();
+    invalid.org_id = "org/bad".into();
+    assert!(provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+        .err()
+        .unwrap()
+        .to_string()
+        .starts_with("INVALID_ARGUMENT:"));
+    invalid.org_id = "org-good".into();
+    for url in [
+        "http://example.test/cog_private_secret",
+        "https://example.test:abc",
+        "https://example.test?token=cog_private_secret",
+        "https://example.test#fragment",
+    ] {
+        invalid.base_url = Some(url.into());
+        let error = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &invalid)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().starts_with("INVALID_ARGUMENT:"),
+            "{error}"
+        );
+        assert!(!format!("{invalid:?}").contains("cog_private_secret"));
+        assert!(!format!("{error:?}").contains("cog_private_secret"));
+    }
+    assert!(!format!("{invalid:?}").contains("cog_private_secret"));
+    assert_eq!(credential.base_url, None);
+    assert_eq!(
+        devin_auth_explicit(&credential.bearer, &credential.org_id, None)
+            .unwrap()
+            .base_url,
+        "https://api.devin.ai"
+    );
+    assert_eq!(
+        devin_auth_explicit(
+            "cog_private_secret",
+            "org-good",
+            Some("http://[0:0:0:0:0:0:0:1]:1")
+        )
+        .unwrap()
+        .base_url,
+        "http://[::1]:1"
+    );
+
+    let (url, request) = serve_devin_listing(200, devin_page(&[], None, false));
+    let valid = RemoteCredential {
+        bearer: "cog_private_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &valid).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    assert!(provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .unwrap()
+        .is_empty());
+    let request = request.join().unwrap();
+    assert!(request.contains("GET /v3/organizations/org-good/sessions?first=200"));
+    assert!(request.contains("Authorization: Bearer cog_private_secret"));
+    assert!(!request.contains("cog_fallback_secret"));
+}
+
+#[test]
+fn explicit_devin_zero_limit_makes_no_request() {
+    let credential = RemoteCredential {
+        bearer: "cog_zero".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1".into()),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", Some(0), &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    assert!(provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn explicit_devin_acquire_keeps_the_host_credential() {
+    let _cleared = without_credentials_override();
+    std::env::set_var("RELAYHISTORY_DEVIN_API_KEY", "cog_fallback_secret");
+    std::env::set_var("RELAYHISTORY_DEVIN_ORG_ID", "fallback-org");
+    let home = tempfile::tempdir().unwrap();
+    write_devin_cli_files(home.path());
+    let body = devin_page(
+        &[serde_json::json!({
+            "event_id": "event-host",
+            "source": "user",
+            "message": "host credential prompt",
+            "created_at": 1790900683
+        })],
+        None,
+        false,
+    );
+    let (url, request) = serve_devin_listing(200, body);
+    let credential = RemoteCredential {
+        bearer: "cog_explicit_secret".into(),
+        org_id: "org-explicit".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let observation = ai_hist::observations::SessionObservation {
+        key: ai_hist::observations::ObservationKey {
+            source: "devin".into(),
+            session_id: DEVIN_SESSION_ID.into(),
+            location: SessionLocation::Remote,
+            connector_id: DEVIN_CLOUD_CONNECTOR.into(),
+            connector_instance: "work".into(),
+        },
+        raw_locator: Some(format!("devin-{DEVIN_SESSION_ID}")),
+        source_stamp: Some("cloud:test".into()),
+        discovery_state: "shallow".into(),
+        access_state: "available".into(),
+        updated_ms: 1,
+        first_prompt: None,
+        last_assistant_text: None,
+    };
+    let acquired = provider.acquire(home.path(), &observation).unwrap();
+    let RemoteSessionEvidence::Normalized(snapshot) = acquired else {
+        panic!("expected normalized evidence")
+    };
+    assert_eq!(snapshot.records.len(), 2);
+    assert!(snapshot.records.iter().any(|record| {
+        record.kind == EvidenceKind::History
+            && record.payload.get("prompt").and_then(Value::as_str)
+                == Some("host credential prompt")
+    }));
+    let request = request.join().unwrap();
+    assert!(request.contains(&format!(
+        "GET /v3/organizations/org-explicit/sessions/devin-{DEVIN_SESSION_ID}/messages?first=200"
+    )));
+    assert!(request.contains("Authorization: Bearer cog_explicit_secret"));
+    assert!(!request.contains("cog_fallback_secret"));
+    assert!(!request.contains("cog_test_key"));
+}
+
+#[test]
+fn explicit_devin_listing_redacts_a_bearer_echoed_by_the_server() {
+    let _cleared = without_credentials_override();
+    let (url, request) = serve_devin_listing(422, "bad cog_echo_secret".into());
+    let credential = RemoteCredential {
+        bearer: "cog_echo_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(url),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let error = provider.enumerate(&env, None).err().unwrap();
+    assert!(error.to_string().starts_with("INVALID_ARGUMENT:"));
+    assert!(!format!("{error:?}").contains("cog_echo_secret"));
+    assert!(request
+        .join()
+        .unwrap()
+        .contains("Authorization: Bearer cog_echo_secret"));
+}
