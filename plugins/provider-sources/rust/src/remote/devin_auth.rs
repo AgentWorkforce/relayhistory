@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::claude_web::require_https_or_loopback;
-use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
+use super::devin_cloud::DevinCloudProvider;
+use super::devin_transport::UreqDevinTransport;
 
 // ---------------------------------------------------------------------------
 // configuration — Devin CLI files plus explicit environment overrides

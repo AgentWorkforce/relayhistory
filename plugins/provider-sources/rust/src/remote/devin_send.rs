@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use super::devin_auth::{devin_auth, DevinAuth};
-use super::devin_cloud::{devin_session_hex, ensure_devin_status, DevinTransport};
+use super::devin_cloud::{devin_session_hex, ensure_devin_status};
+use super::devin_transport::DevinTransport;
 
 /// Post one message into a remote Devin session. A suspended session resumes.
 pub(super) fn send_devin_session_message_at(

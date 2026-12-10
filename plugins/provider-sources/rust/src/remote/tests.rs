@@ -7,11 +7,9 @@
 //! (a scripted `codex` binary and a loopback HTTP server).
 
 use super::devin_auth::{devin_auth_explicit, devin_org_id, redact_explicit_error, toml_value};
-use super::devin_cloud::{
-    acquire_devin_remote_session_at, devin_session_hex, map_devin_session, DevinHttpResponse,
-    DevinTransport, UreqDevinTransport,
-};
+use super::devin_cloud::{acquire_devin_remote_session_at, devin_session_hex, map_devin_session};
 use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
+use super::devin_transport::{DevinHttpResponse, DevinTransport, UreqDevinTransport};
 use super::*;
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::discover::{
@@ -2411,6 +2409,37 @@ fn explicit_devin_listing_and_acquire_hide_base_url_on_request_failure() {
     for rendered in [format!("{error:#}"), format!("{error:?}")] {
         assert!(!rendered.contains(base_url), "{rendered}");
         assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+    }
+
+    for (status, body) in [
+        (422, "bad /cog_url_secret/v3/organizations/".to_string()),
+        (
+            500,
+            format!("{} http://127.0.0.1/cog_url_secret", "x".repeat(175)),
+        ),
+    ] {
+        let (url, request) = serve_devin_listing(status, body);
+        let credential = RemoteCredential {
+            bearer: "cog_other_secret".into(),
+            org_id: "org-good".into(),
+            base_url: Some(format!("{url}/cog_url_secret")),
+        };
+        let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+        let error = provider
+            .enumerate(&env_at(&conn, home.path()), None)
+            .err()
+            .unwrap();
+        let expected = if status == 422 {
+            "INVALID_ARGUMENT:"
+        } else {
+            "CONNECTOR_FAILURE:"
+        };
+        assert!(error.to_string().starts_with(expected));
+        for rendered in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+            assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        }
+        request.join().unwrap();
     }
 
     let (url, request) = serve_devin_listing_with_body(500, |url| {
