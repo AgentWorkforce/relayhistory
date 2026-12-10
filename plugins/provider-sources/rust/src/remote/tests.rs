@@ -1874,7 +1874,7 @@ fn send_remote_message_with_dispatches_on_the_connector() {
         !error.starts_with("INVALID_ARGUMENT:") && !error.starts_with("CONNECTOR_NOT_CONFIGURED:"),
         "{error}"
     );
-    assert!(error.contains("api.devin.ai request"), "{error}");
+    assert_eq!(error, "CONNECTOR_FAILURE: Devin API request failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -2477,4 +2477,46 @@ fn explicit_devin_listing_and_acquire_hide_base_url_on_request_failure() {
         .join()
         .unwrap()
         .contains("/cog_url_secret/v3/organizations/"));
+}
+
+#[test]
+fn explicit_devin_send_hides_base_url_on_request_failure() {
+    let credential = RemoteCredential {
+        bearer: "cog_send_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1/cog_url_secret".into()),
+    };
+    let error = send_remote_message_with(
+        DEVIN_CLOUD_CONNECTOR,
+        DEVIN_SESSION_ID,
+        "hello",
+        &credential,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().starts_with("CONNECTOR_FAILURE:"));
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_send_secret"), "{rendered}");
+    }
+
+    let (url, request) = serve_devin_listing(422, "bad /cog_url_secret/messages".into());
+    let credential = RemoteCredential {
+        base_url: Some(format!("{url}/cog_url_secret")),
+        ..credential
+    };
+    let error = send_remote_message_with(
+        DEVIN_CLOUD_CONNECTOR,
+        DEVIN_SESSION_ID,
+        "hello",
+        &credential,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().starts_with("INVALID_ARGUMENT:"));
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_send_secret"), "{rendered}");
+    }
+    assert!(request.join().unwrap().starts_with("POST "));
 }
