@@ -10,8 +10,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::devin_auth::{devin_auth_explicit, devin_config_path, devin_credentials_path};
-use super::devin_cloud::UreqDevinTransport;
 use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
+use super::devin_transport::UreqDevinTransport;
 use super::DEVIN_CLOUD_CONNECTOR;
 
 /// Post `message` into the remote session `session_id` belongs to, through
