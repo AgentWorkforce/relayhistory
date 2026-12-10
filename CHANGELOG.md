@@ -6,6 +6,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased - Minor]
 
+### Rust API
+
+- `history_provider_sources::remote::provider_with` constructs a `devin-cloud` provider from a host-resolved `RemoteCredential`. It validates credentials without CLI file or environment lookup and uses the same shallow listing identity mapping as file auth.
+
+### Fixed
+
+- Explicit Devin Cloud listing, acquisition and send errors hide the host-supplied API base URL, including sensitive path segments echoed by a failed request.
+
 ### Breaking Changes
 
 - Session evidence contract 5 adds full-session evidence, prompt identities and recorded event ordering.

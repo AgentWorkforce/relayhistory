@@ -40,6 +40,8 @@ mod cursor_cloud;
 mod cursor_hydrate;
 mod devin_auth;
 mod devin_cloud;
+mod devin_send;
+mod devin_transport;
 
 use codex_diff::acquire_codex_remote_session;
 #[cfg(test)]
@@ -61,7 +63,7 @@ use devin_auth::{devin_provider_at, devin_status};
 pub use devin_cloud::DevinCloudProvider;
 
 mod dispatch;
-pub use dispatch::provider;
+pub use dispatch::{provider, provider_with};
 
 mod send;
 pub use send::{send_remote_message_at, send_remote_message_with, RemoteCredential};

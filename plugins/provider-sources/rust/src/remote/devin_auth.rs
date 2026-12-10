@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::claude_web::require_https_or_loopback;
-use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
+use super::devin_cloud::DevinCloudProvider;
+use super::devin_transport::UreqDevinTransport;
 
 // ---------------------------------------------------------------------------
 // configuration — Devin CLI files plus explicit environment overrides
@@ -16,6 +17,7 @@ use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
 
 /// The Devin API coordinates resolved from the Devin CLI's own files and
 /// explicit environment overrides. The bearer is never logged or returned.
+#[derive(Clone)]
 pub(super) struct DevinAuth {
     pub(super) bearer: String,
     pub(super) org_id: String,
@@ -147,12 +149,44 @@ pub(super) fn devin_auth_explicit(
         !org_id.trim().is_empty(),
         "INVALID_ARGUMENT: Devin organization id is empty"
     );
+    // The shared URL guard includes the rejected URL in its diagnostic. A
+    // host-provided URL may contain sensitive material, so keep that detail
+    // out of errors from the explicit credential API.
+    let supplied_url = base_url.unwrap_or("https://api.devin.ai");
+    let invalid_url = || anyhow::anyhow!("INVALID_ARGUMENT: invalid Devin API base URL");
+    let parsed = url::Url::parse(supplied_url).map_err(|_| invalid_url())?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+        _ => false,
+    };
+    anyhow::ensure!(
+        parsed.host().is_some()
+            && (parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback))
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        invalid_url()
+    );
     checked_auth(
         bearer.trim().to_string(),
         org_id.trim().to_string(),
-        base_url.unwrap_or("https://api.devin.ai"),
+        parsed.as_str(),
         "INVALID_ARGUMENT",
     )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+/// Flatten explicit request failures so neither the bearer nor a host-supplied
+/// base URL survives in the error chain or Debug output.
+pub(super) fn redact_explicit_error(error: anyhow::Error, auth: &DevinAuth) -> anyhow::Error {
+    let detail = format!("{error:#}").replace(&auth.base_url, "[REDACTED_URL]");
+    // HTTP status errors have already hidden the bearer in the response body.
+    let partly_redacted_url = auth.base_url.replace(&auth.bearer, "[REDACTED]");
+    let detail = detail.replace(&partly_redacted_url, "[REDACTED_URL]");
+    anyhow::anyhow!(detail.replace(&auth.bearer, "[REDACTED]"))
 }
 
 /// The guards every `DevinAuth` passes — from files, env or a host's own
