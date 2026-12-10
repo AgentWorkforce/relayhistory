@@ -2092,6 +2092,23 @@ fn serve_devin_listing_with_body(
                 break;
             }
         }
+        let header_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let content_length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() - header_end < content_length {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "request body ended early");
+            request.extend_from_slice(&buffer[..count]);
+        }
         write!(
             stream,
             "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2540,5 +2557,7 @@ fn explicit_devin_send_hides_base_url_on_request_failure() {
         assert!(!rendered.contains("cog_url_secret"), "{rendered}");
         assert!(!rendered.contains("cog_send_secret"), "{rendered}");
     }
-    assert!(request.join().unwrap().starts_with("POST "));
+    let request = request.join().unwrap();
+    assert!(request.starts_with("POST "));
+    assert!(request.contains("\"message\":\"hello\""));
 }
