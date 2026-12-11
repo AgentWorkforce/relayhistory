@@ -1,7 +1,6 @@
 # Fast path: run the CI checks and build the native release artifacts on
-# Blacksmith runners, outside the shared GitHub-hosted queue. Anyone with
-# write access (people or agents) may start it; nothing runs until Khaliq
-# approves the fast-path environment.
+# GitHub-hosted runners. Anyone with write access (people or agents) may start
+# it; nothing runs until Khaliq approves the fast-path environment.
 #
 # It publishes nothing. npm and crates.io use trusted publishing bound to
 # publish.yml, so the fast path builds the Node-API addons, assembles the npm
@@ -11,9 +10,8 @@
 # uploads everything as workflow artifacts. No dist-tag, git tag or GitHub
 # release is created or moved.
 #
-# Blacksmith has no Intel macOS and no Windows arm64 runners: x86_64-apple-darwin
-# is cross-built on Apple Silicon without its native smoke test, and
-# aarch64-pc-windows-msvc (and its CI job) is left to publish.yml. The optional
+# The x86_64-apple-darwin lane cross-compiles on Apple Silicon. The
+# aarch64-pc-windows-msvc lane runs in publish.yml. The optional
 # provider-sources helper binaries are not built here.
 name: fast-path
 run-name: fast-path ${{ inputs.ref }} (${{ inputs.reason }})
@@ -36,7 +34,7 @@ jobs:
   gate:
     name: Approve and resolve ref
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
     steps:
@@ -49,7 +47,7 @@ jobs:
 
   verify:
     needs: gate
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,7 +95,7 @@ jobs:
 
   public-api:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -121,7 +119,7 @@ jobs:
 
   code-quality:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,7 +140,7 @@ jobs:
   rust-examples:
     name: Rust consumer, local source and MSRV
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -181,7 +179,7 @@ jobs:
 
   node-22-sdk:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -200,7 +198,7 @@ jobs:
 
   object-store-plugin:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     env:
       MANIFEST: plugins/object-store/rust/Cargo.toml
     steps:
@@ -241,7 +239,7 @@ jobs:
 
   optional-history-plugins:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -289,7 +287,7 @@ jobs:
 
   windows-helper-cancellation:
     needs: gate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     defaults:
       run:
         shell: bash
@@ -317,7 +315,7 @@ jobs:
       - name: Verify installed local SDK on Windows
         run: node scripts/smoke-history-packages.mjs
 
-  # The addon matrix from publish.yml, on Blacksmith runners.
+  # The addon matrix from publish.yml, on GitHub-hosted runners.
   build:
     name: Build ${{ matrix.target }}
     needs: gate
@@ -331,20 +329,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-6vcpu-macos-15
+          - os: macos-15
             target: aarch64-apple-darwin
             test_native: true
-          # No Intel macOS on Blacksmith: cross-built on Apple Silicon, no native smoke test.
-          - os: blacksmith-6vcpu-macos-15
+          # Cross-compile the x64 target on Apple Silicon.
+          - os: macos-15
             target: x86_64-apple-darwin
             test_native: false
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             cross: true
             glibc: '2.28'
             test_native: true
             test_glibc: true
-          - os: blacksmith-4vcpu-ubuntu-2404-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             cross: true
             glibc: '2.28'
@@ -352,16 +350,16 @@ jobs:
             test_glibc: true
             # Zig 0.13 cannot link the Cortex-A53 flag emitted by Rust 1.98.
             rust: 1.97.0
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             cross: true
             test_musl: true
-          - os: blacksmith-4vcpu-ubuntu-2404-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             cross: true
             rust: 1.97.0
             test_musl: true
-          - os: blacksmith-4vcpu-windows-2025
+          - os: windows-2025
             target: x86_64-pc-windows-msvc
             test_native: true
     steps:
@@ -454,7 +452,7 @@ jobs:
   package:
     name: Pack npm packages and crate
     needs: [gate, verify, public-api, code-quality, rust-examples, node-22-sdk, object-store-plugin, optional-history-plugins, windows-helper-cancellation, build]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: crates/ai-hist-napi
@@ -504,7 +502,7 @@ jobs:
             if ls "$dir"/*.node >/dev/null 2>&1; then
               (cd "$dir" && npm pack --ignore-scripts --pack-destination "$out")
             else
-              echo "::notice::no addon for $dir (not built on Blacksmith); not packed"
+              echo "::notice::no addon for $dir (outside the fast-path matrix); not packed"
             fi
           done
           npm pack --ignore-scripts --pack-destination "$out"
