@@ -28,7 +28,7 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
   assert.equal(i.ami, "ami-08cf17e3856f70154");
   assert.deepEqual(i.laneFiles, ["lead-prompt.md", "setup-lane.sh"]);
   assert.deepEqual(i.repos, ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud"]);
-  assert.equal(i.relayDescription, "relayhistory layered lead: relayhistory and relayhistory-cloud (EC2, Codex GPT-6.2 Astra)");
+  assert.equal(i.relayDescription, "relayhistory layered lead: relayhistory and relayhistory-cloud (EC2, Codex GPT-6.3 Astra)");
   assert.equal(i.awsAdmin, undefined);
   assert.equal(i.credentialBroker, undefined);
   assert.deepEqual(agent.names, {
@@ -50,10 +50,10 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
   assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.57");
 });
 
-test("lead: Codex on GPT-6.2 Astra, signed in from its own key parameter", () => {
-  assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-relayhistory" });
+test("lead: Codex on GPT-6.3 Astra, signed in from its own key parameter", () => {
+  assert.deepEqual(agent.input.lead, { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: "/relaycast-agent-host/dev/openai-api-key-relayhistory" });
   assert.match(agent.envFile, /^LEAD_HARNESS=codex$/m);
-  assert.match(agent.envFile, /^LEAD_MODEL=gpt-6\.2-astra$/m);
+  assert.match(agent.envFile, /^LEAD_MODEL=gpt-6\.3-astra$/m);
 });
 
 test("secrets: exactly the kit's two, the sessions token and the OpenAI key, all by name, none exported or written", () => {
