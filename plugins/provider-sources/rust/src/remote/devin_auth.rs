@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::claude_web::require_https_or_loopback;
-use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
+use super::devin_cloud::DevinCloudProvider;
+use super::devin_transport::UreqDevinTransport;
 
 // ---------------------------------------------------------------------------
 // configuration — Devin CLI files plus explicit environment overrides
@@ -176,6 +177,16 @@ pub(super) fn devin_auth_explicit(
         "INVALID_ARGUMENT",
     )
     .map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+/// Flatten explicit request failures so neither the bearer nor a host-supplied
+/// base URL survives in the error chain or Debug output.
+pub(super) fn redact_explicit_error(error: anyhow::Error, auth: &DevinAuth) -> anyhow::Error {
+    let detail = format!("{error:#}").replace(&auth.base_url, "[REDACTED_URL]");
+    // HTTP status errors have already hidden the bearer in the response body.
+    let partly_redacted_url = auth.base_url.replace(&auth.bearer, "[REDACTED]");
+    let detail = detail.replace(&partly_redacted_url, "[REDACTED_URL]");
+    anyhow::anyhow!(detail.replace(&auth.bearer, "[REDACTED]"))
 }
 
 /// The guards every `DevinAuth` passes — from files, env or a host's own

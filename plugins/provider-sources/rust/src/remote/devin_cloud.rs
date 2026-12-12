@@ -10,7 +10,6 @@
 //! broader `ManageOrgSessions`, and a denied send names that scope.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ai_hist::{EvidenceKind, EvidenceRecord, SessionLocation};
@@ -23,7 +22,8 @@ use sha2::{Digest, Sha256};
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 
 use super::claude_web::{excerpt_one_line, urlencode};
-use super::devin_auth::{devin_auth, DevinAuth};
+use super::devin_auth::{devin_auth, redact_explicit_error, DevinAuth};
+use super::devin_transport::{DevinHttpResponse, DevinTransport, UreqDevinTransport};
 use super::{
     excerpt, string_field, take_fetched, FetchedRows, RemoteSessionEvidence, DEVIN_CLOUD_CONNECTOR,
     MAX_LIST_PAGES, MAX_REMOTE_EVIDENCE_BYTES,
@@ -33,77 +33,6 @@ use super::{
 const DEVIN_PAGE_LIMIT: usize = 200;
 /// api.devin.ai speaks epoch *seconds*; the ledger stores epoch milliseconds.
 const SECONDS_TO_MS: i64 = 1_000;
-
-// ---------------------------------------------------------------------------
-// transport
-// ---------------------------------------------------------------------------
-
-/// One HTTP response from an api.devin.ai endpoint.
-pub struct DevinHttpResponse {
-    pub status: u16,
-    pub body: String,
-}
-
-/// The HTTP side of the Devin organization API, abstracted so mapping and
-/// pagination are testable without a network.
-pub trait DevinTransport: Send + Sync {
-    fn get(&self, url: &str, bearer_token: &str) -> Result<DevinHttpResponse>;
-    fn post(&self, url: &str, bearer_token: &str, body: &Value) -> Result<DevinHttpResponse>;
-}
-
-pub(super) struct UreqDevinTransport;
-
-impl DevinTransport for UreqDevinTransport {
-    fn get(&self, url: &str, bearer_token: &str) -> Result<DevinHttpResponse> {
-        let request = devin_agent()
-            .get(url)
-            .timeout(std::time::Duration::from_secs(30))
-            .set("Authorization", &format!("Bearer {bearer_token}"))
-            .set("Content-Type", "application/json");
-        match request.call() {
-            Ok(response) => bounded_devin_response(response.status(), response),
-            Err(ureq::Error::Status(status, response)) => bounded_devin_response(status, response),
-            Err(error) => Err(anyhow::Error::from(error).context("api.devin.ai request")),
-        }
-    }
-
-    fn post(&self, url: &str, bearer_token: &str, body: &Value) -> Result<DevinHttpResponse> {
-        match devin_agent()
-            .post(url)
-            .timeout(std::time::Duration::from_secs(30))
-            .set("Authorization", &format!("Bearer {bearer_token}"))
-            .send_json(body)
-        {
-            Ok(response) => bounded_devin_response(response.status(), response),
-            Err(ureq::Error::Status(status, response)) => bounded_devin_response(status, response),
-            Err(error) => Err(anyhow::Error::from(error).context("api.devin.ai request")),
-        }
-    }
-}
-
-fn devin_agent() -> ureq::Agent {
-    // Redirects are never followed: ureq would re-send the Authorization
-    // header to the redirect target, so a redirecting endpoint could move
-    // the stored credential to a host the https-or-loopback guard never
-    // saw. A 3xx therefore surfaces as a failed request, not a hop.
-    ureq::AgentBuilder::new().redirects(0).build()
-}
-
-fn bounded_devin_response(status: u16, response: ureq::Response) -> Result<DevinHttpResponse> {
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take((MAX_REMOTE_EVIDENCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_REMOTE_EVIDENCE_BYTES,
-        "Devin response exceeded the 16 MiB response-size limit"
-    );
-    Ok(DevinHttpResponse {
-        status,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
-    })
-}
 
 // ---------------------------------------------------------------------------
 // listing — GET /v3/organizations/{org}/sessions?first=N&after=cursor
@@ -174,8 +103,35 @@ pub(super) fn ensure_devin_status(
     }
 }
 
-fn redact_bearer_error(error: anyhow::Error, bearer: &str) -> anyhow::Error {
-    anyhow::anyhow!(format!("{error:#}").replace(bearer, "[REDACTED]"))
+fn read_devin_response(
+    transport: &dyn DevinTransport,
+    url: &str,
+    auth: &DevinAuth,
+    what: &str,
+    explicit: bool,
+) -> Result<DevinHttpResponse> {
+    let response = transport.get(url, &auth.bearer).map_err(|error| {
+        if explicit {
+            anyhow::anyhow!("CONNECTOR_FAILURE: Devin API request failed")
+        } else {
+            error
+        }
+    })?;
+    ensure_devin_status(
+        what,
+        "ViewOrgSessions",
+        response.status,
+        if explicit { "" } else { &response.body },
+        &auth.bearer,
+    )
+    .map_err(|error| {
+        if explicit {
+            redact_explicit_error(error, auth)
+        } else {
+            error
+        }
+    })?;
+    Ok(response)
 }
 
 /// `category` values the v3 listing assigns to code-review work. Cognition's
@@ -386,13 +342,14 @@ pub(super) fn acquire_devin_remote_session_at(
             })
         }
     };
-    acquire_devin_remote_session(&auth, session_id, transport)
+    acquire_devin_remote_session(&auth, session_id, transport, false)
 }
 
 fn acquire_devin_remote_session(
     auth: &DevinAuth,
     session_id: &str,
     transport: &dyn DevinTransport,
+    explicit: bool,
 ) -> Result<RemoteSessionEvidence> {
     let Some(hex) = devin_session_hex(session_id) else {
         anyhow::bail!("INVALID_ARGUMENT: remote Devin session id is malformed");
@@ -409,14 +366,8 @@ fn acquire_devin_remote_session(
             DEVIN_PAGE_LIMIT,
             cursor.as_deref(),
         );
-        let response = transport.get(&url, &auth.bearer)?;
-        ensure_devin_status(
-            "Devin message history",
-            "ViewOrgSessions",
-            response.status,
-            &response.body,
-            &auth.bearer,
-        )?;
+        let response =
+            read_devin_response(transport, &url, auth, "Devin message history", explicit)?;
         source_bytes = source_bytes.saturating_add(response.body.len());
         anyhow::ensure!(
             source_bytes <= MAX_REMOTE_EVIDENCE_BYTES,
@@ -508,8 +459,9 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 auth,
                 &observation.key.session_id,
                 self.transport.as_ref(),
+                true,
             )
-            .map_err(|error| redact_bearer_error(error, &auth.bearer)),
+            .map_err(|error| redact_explicit_error(error, auth)),
             None => acquire_devin_remote_session_at(
                 &self.credentials_path,
                 &self.config_path,
@@ -555,19 +507,12 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 None => DEVIN_PAGE_LIMIT,
             };
             let url = devin_page_url(&auth, "sessions", page_limit, cursor.as_deref());
-            let response = self.transport.get(&url, &auth.bearer).map_err(|error| {
-                if self.explicit_auth.is_some() {
-                    redact_bearer_error(error, &auth.bearer)
-                } else {
-                    error
-                }
-            })?;
-            ensure_devin_status(
+            let response = read_devin_response(
+                self.transport.as_ref(),
+                &url,
+                &auth,
                 "Devin session list",
-                "ViewOrgSessions",
-                response.status,
-                &response.body,
-                &auth.bearer,
+                self.explicit_auth.is_some(),
             )?;
             let page = parse_devin_page(&response.body, "session list")?;
             let before = candidates.len();
