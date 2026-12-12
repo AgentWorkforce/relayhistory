@@ -5,6 +5,7 @@
  * deploy workflow's shape, and the deprecation guidance in the prompt.
  */
 import { test } from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -42,6 +43,11 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
     platformPrefix: "/relaycast-agent-host/dev",
   });
   assert.match(agent.envFile, /^RELAY_NAME=layered-relayhistory$/m);
+  assert.deepEqual(i.relaySessions, {
+    tokenParam: `/relaycast-agent-host/${i.stage}/relay-sessions-token-relayhistory`,
+    ...(i.stage === "dev" ? { profile: "staging" } : {}),
+  });
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.57");
 });
 
 test("lead: Codex on GPT-6.2 Astra, signed in from its own key parameter", () => {
@@ -130,4 +136,24 @@ test("workflows: CI checks agent/; deploy only from main through the kit's actio
   assert.match(deploy, /allow-restart: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.allow_restart \}\}/);
   assert.match(deploy, /id-token: write/);
   assert.doesNotMatch(deploy, /uses: AgentWorkforce\/layered-agents\/\.github\/workflows/, "a public repo cannot call the private reusable workflow");
+});
+
+test("Relay profile: dev retains staging MCP and Core; prod retains kit defaults", () => {
+  const configUrl = new URL("../agent.config.ts", import.meta.url).href;
+  const evaluate = `const { default: a } = await import(${JSON.stringify(configUrl)}); console.log(JSON.stringify({ relaySessions: a.input.relaySessions, envFile: a.envFile }));`;
+  for (const stage of ["dev", "prod"]) {
+    const rendered = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", evaluate], {
+      env: { ...process.env, LAYERED_AGENT_STAGE: stage }, encoding: "utf8",
+    })) as { relaySessions: { tokenParam: string; profile?: string; url?: string }; envFile: string };
+    assert.equal(rendered.relaySessions.tokenParam, `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory`);
+    assert.equal(rendered.relaySessions.url, undefined, "the profile supplies the endpoint");
+    if (stage === "dev") {
+      assert.equal(rendered.relaySessions.profile, "staging");
+      assert.match(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=https:\/\/api\.public-staging\.agentrelay\.com\/cloud\/api\/v1\/mcp\/shared-sessions$/m);
+      assert.match(rendered.envFile, /^RELAY_PROFILE=staging$/m);
+    } else {
+      assert.equal(rendered.relaySessions.profile, undefined);
+      assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=/m);
+    }
+  }
 });
