@@ -67,6 +67,73 @@ scope requested by the caller, while row `locations` are the presences actually
 observed. Thus a current `--all` discovery summary says `all` even though its
 connector-location work is local-only.
 
+## Transcript capture and team uploads
+
+RelayHistory indexes coding sessions into local SQLite. For Antigravity, it
+reads native JSONL logs under `~/.gemini/antigravity/brain`,
+`~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-ide/brain`.
+It prefers the full transcript when both full and compact logs exist, and
+reads conversation metadata from the sibling `conversation_summaries.db` when
+available. User and assistant text become searchable messages. Native step
+payloads are also retained as session markers and can include tool arguments
+and results, reasoning, image paths in native metadata, and the entries of
+the native JSON `media` array. Before storing markers locally, RelayHistory
+limits string lengths and the number of entries in arrays and objects.
+Referenced files stay on disk. See the [step validation](../crates/ai-hist/src/providers/antigravity/format.rs#L33),
+[marker serialization](../crates/ai-hist/src/providers/antigravity/normalize.rs#L348),
+and [local marker limits](../crates/ai-hist/src/ingest.rs#L7168).
+
+`ai-hist sync` ingests evidence into the local store. Agent Relay Desktop runs
+its own capture and can send eligible evidence to the configured team history
+destination. Uploads contain normalized session records, including prompt and
+response text, session metadata, and session markers containing bounded step
+payloads. Desktop separately scrubs upload bodies and may shorten oversized
+records before delivery. Shared sessions are visible to members of your workspace. Antigravity
+follows the same session-sharing rules as other sources. See the
+[Desktop delivery policy][delivery].
+
+In Agent Relay Desktop, open **Settings → General → Upload policy** to check the
+effective mode:
+
+- **Only sessions I choose** limits automatic uploads to sessions you have
+  selected. Sessions you put on Agent Relay are always shared with your
+  workspace, even in this mode.
+- **Automatically upload new sessions** shares new sessions and uses a baseline
+  to keep existing sessions out of automatic uploads unless individually enabled.
+- **Automatically upload all sessions, past and future** shares existing and
+  future sessions automatically, subject to per-session exclusions.
+
+Choose **Only sessions I choose** to stop automatic sharing of unselected
+local sessions. Previously selected sessions can remain eligible, and sessions
+you put on Agent Relay remain shared. Changing modes leaves existing Cloud
+copies in place. See the [Desktop sharing settings][sharing]. For an individual
+session, use its menu in **My sessions**:
+
+- **Hide session** stops sharing and retains any existing Cloud copy.
+  **Unhide session** restores visibility. To share it again, explicitly
+  enable **Upload session**. See the [Desktop hide behavior][hide].
+- To remove the Cloud copy, turn off **Upload session** and confirm
+  **Delete from Cloud** when workspace policy allows it. Desktop sends a
+  deletion request and displays an error if it fails. A successful deletion
+  removes the uploaded session and its subagents, stops future uploads, and
+  takes the session off Agent Relay. Local history
+  stays on this machine. Turning uploads back on creates a new copy. See the
+  [Desktop deletion confirmation][delete].
+- **Don't upload** keeps a session local while it is waiting in an
+  organization's upload window, where that action is offered.
+
+Pausing Agent Relay Desktop suspends uploads and agent messaging. Signing
+out stops uploads. Existing Cloud copies remain in either case.
+
+Workspace policy can enforce the sharing mode and restrict pause, exclusion,
+and deletion controls. Desktop withholds uploads and deletion while it cannot read the
+applicable operator policy.
+
+[delivery]: https://github.com/AgentWorkforce/relay-desktop/blob/b566aa8d04ce448a99a51c060bbd5441058224a2/docs/agent-relay-probe.md#L178-L191
+[sharing]: https://github.com/AgentWorkforce/relay-desktop/blob/b566aa8d04ce448a99a51c060bbd5441058224a2/macos/Sources/RelayDesktop/GlobalSessionSharingSettings.swift#L77-L96
+[hide]: https://github.com/AgentWorkforce/relay-desktop/blob/b566aa8d04ce448a99a51c060bbd5441058224a2/macos/Sources/RelayDesktop/AppModel.swift#L1984-L2026
+[delete]: https://github.com/AgentWorkforce/relay-desktop/blob/b566aa8d04ce448a99a51c060bbd5441058224a2/macos/Sources/RelayDesktop/LocalSessionSidebar.swift#L125-L172
+
 ## SDK
 
 ```bash

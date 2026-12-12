@@ -111,7 +111,7 @@ remote provider acquisition. Its connectors reuse sign-ins you already have: `cl
 
 `ai-hist export --selection FILE` writes a selected slice of history as NDJSON for your own tooling. See [export](docs/export.md).
 
-Team uploads come from the [Agent Relay desktop app](https://agentrelay.com), not from this repository.
+Agent Relay Desktop can upload eligible coding-session content, including Antigravity transcripts, under its session-sharing settings. See [what is captured and how to control team uploads](docs/getting-started.md#transcript-capture-and-team-uploads).
 
 ## Why `ai-hist`
 
