@@ -5314,6 +5314,49 @@ fn deep_page_query_budget() -> Result<()> {
         sparse_steps < 5000,
         "sparse multi-provider continuation scanned {sparse_steps} VM steps"
     );
+    // Remote multi-provider pagination must not scan a selected provider's
+    // large local-only backlog when another selected provider fills the page.
+    let remote_conn = catalog();
+    remote_conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<14600)
+         INSERT INTO sessions(source,session_id,last_activity_ms)
+         SELECT 'codex', printf('local-%05d', i), 20000 - i FROM n;
+         WITH RECURSIVE m(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM m WHERE i<200)
+         INSERT INTO sessions(source,session_id,last_activity_ms)
+         SELECT 'claude', printf('remote-%03d', i), 30000 - i FROM m;
+         WITH RECURSIVE m(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM m WHERE i<200)
+         INSERT INTO session_presences(source,session_id,location)
+         SELECT 'claude', printf('remote-%03d', i), 'remote' FROM m",
+    )?;
+    let remote_p1 = list_session_catalog_page(
+        &remote_conn,
+        &CatalogListOptions {
+            scope: SessionScope::Remote,
+            sources: vec!["claude".into(), "codex".into()],
+            limit: Some(50),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(remote_p1.sessions.len(), 50);
+    let remote_opts = CatalogListOptions {
+        scope: SessionScope::Remote,
+        sources: vec!["claude".into(), "codex".into()],
+        limit: Some(50),
+        after: remote_p1.next_cursor,
+        ..Default::default()
+    };
+    let (remote_sql, remote_args) = catalog_list_query(&remote_opts);
+    let mut remote_stmt = remote_conn.prepare(&remote_sql)?;
+    let remote_rows = remote_stmt
+        .query_map(rusqlite::params_from_iter(remote_args), row_to_session)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(remote_rows.len(), 50);
+    assert_eq!(remote_rows[0].session_id, "remote-051");
+    let remote_steps = remote_stmt.get_status(StatementStatus::VmStep);
+    assert!(
+        remote_steps < 10000,
+        "remote multi-provider continuation scanned {remote_steps} VM steps"
+    );
     Ok(())
 }
 

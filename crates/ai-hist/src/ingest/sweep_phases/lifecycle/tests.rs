@@ -653,7 +653,11 @@ fn idle_lifecycle_seeks_changes_and_detects_in_place_replacement() {
     home.catalog("claude", "unrelated");
     home.conn.progress_handler(5000, Some(|| true));
     let pass = home.pass("codex");
-    assert!(!pass.checkpoint && !pass.unread);
+    // Unrelated source moved the feed head: stamp advances without re-reading
+    // the Codex store, so subsequent idle checks short-circuit on head equality.
+    assert!(pass.checkpoint && !pass.changed && !pass.unread);
+    let second = home.pass("codex");
+    assert!(!second.checkpoint && !second.changed && !second.unread);
     home.conn.progress_handler(0, None::<fn() -> bool>);
     home.conn
         .execute(

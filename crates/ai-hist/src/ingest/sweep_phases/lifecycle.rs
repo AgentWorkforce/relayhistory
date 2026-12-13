@@ -178,36 +178,69 @@ struct Applied {
     unread: usize,
 }
 
+enum StampFreshness {
+    Stale,
+    Current,
+    Advance(crate::change_feed::Watermark),
+}
+
 /// An unchanged feed head proves that no session moved. If another source
 /// advanced the clock, seek only the newer catalog rows and tombstones.
 /// A replacement can reuse both the rowid and the old count.
-fn still_current(conn: &Connection, source: &str, store: &str, applied: &str) -> Result<bool> {
+fn still_current(
+    conn: &Connection,
+    source: &str,
+    store: &str,
+    applied: &str,
+) -> Result<StampFreshness> {
     let head = read_head(conn)?;
     let Some(previous) = applied.strip_prefix(&format!("feed:{}:", head.epoch)) else {
-        return Ok(false);
+        return Ok(StampFreshness::Stale);
     };
     let Some((revision, stamp)) = previous.split_once(':') else {
-        return Ok(false);
+        return Ok(StampFreshness::Stale);
     };
     let Ok(revision) = revision.parse::<u64>() else {
-        return Ok(false);
+        return Ok(StampFreshness::Stale);
     };
     if stamp != store || revision > head.revision || !catalog_writes_move_the_head(conn)? {
-        return Ok(false);
+        return Ok(StampFreshness::Stale);
     }
     if revision == head.revision {
-        return Ok(true);
+        return Ok(StampFreshness::Current);
     }
-    Ok(!conn.prepare_cached(
-        "SELECT 1 FROM sessions INDEXED BY idx_sessions_revision
+    let changed = conn
+        .prepare_cached(
+            "SELECT 1 FROM sessions INDEXED BY idx_sessions_revision
          WHERE revision>?1 AND source=?2
          UNION ALL SELECT 1 FROM evidence_tombstones INDEXED BY idx_evidence_tombstones_kind_revision
-         WHERE kind='session' AND revision>?1 AND source=?2 LIMIT 1"
-    )?.exists(rusqlite::params![revision,source])?)
+         WHERE kind='session' AND revision>?1 AND source=?2 LIMIT 1",
+        )?
+        .exists(rusqlite::params![revision, source])?;
+    if changed {
+        Ok(StampFreshness::Stale)
+    } else {
+        Ok(StampFreshness::Advance(head))
+    }
 }
 
-/// `Some` when the reader ran; `None` when there was no store or nothing
-/// moved.
+fn record_stamp(
+    state: &mut Map<String, Value>,
+    source: &str,
+    head: &crate::change_feed::Watermark,
+    store_stamp: &str,
+) {
+    let stamps = state
+        .entry(STATE_KEY)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(stamps) = stamps.as_object_mut() {
+        let stamp = format!("feed:{}:{}:{store_stamp}", head.epoch, head.revision);
+        stamps.insert(source.to_string(), Value::String(stamp));
+    }
+}
+
+/// `Some` when the reader ran or advanced its saved feed revision; `None` when
+/// there was no store or the saved stamp already matches the feed head.
 fn apply(
     conn: &Connection,
     state: &mut Map<String, Value>,
@@ -223,8 +256,16 @@ fn apply(
         .and_then(|stamps| stamps.get(source))
         .and_then(Value::as_str);
     if let Some(applied) = applied {
-        if still_current(conn, source, &store_stamp, applied)? {
-            return Ok(None);
+        match still_current(conn, source, &store_stamp, applied)? {
+            StampFreshness::Current => return Ok(None),
+            StampFreshness::Advance(head) => {
+                record_stamp(state, source, &head, &store_stamp);
+                return Ok(Some(Applied {
+                    changed: 0,
+                    unread: 0,
+                }));
+            }
+            StampFreshness::Stale => {}
         }
     }
     let Reading { facts, unread } = (plan.read)()?;
@@ -238,13 +279,7 @@ fn apply(
     })?;
     // What was read is kept either way; the stamp says "all of it was".
     if unread == 0 {
-        let stamps = state
-            .entry(STATE_KEY)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(stamps) = stamps.as_object_mut() {
-            let stamp = format!("feed:{}:{}:{store_stamp}", head.epoch, head.revision);
-            stamps.insert(source.to_string(), Value::String(stamp));
-        }
+        record_stamp(state, source, &head, &store_stamp);
     }
     Ok(Some(Applied { changed, unread }))
 }

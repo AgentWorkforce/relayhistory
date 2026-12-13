@@ -86,10 +86,20 @@ pub(super) fn catalog_list_query(
         ),
         SessionScope::All => {}
     }
-    let multi_source_after = options.after.is_some() && options.sources.len() > 1;
+    let multi_source_after =
+        options.after.is_some() && options.sources.len() > 1 && options.scope != SessionScope::Remote;
     if !options.sources.is_empty() && !multi_source_after {
         let placeholders = vec!["?"; options.sources.len()].join(", ");
-        sql.push_str(&format!(" AND source IN ({placeholders})"));
+        // For multi-provider remote continuations, keep the IN filter out of
+        // index selection so SQLite drives from the shared recency index and
+        // stops once the page fills instead of walking local-only rows of a
+        // selected provider with no remote matches.
+        let column = if options.after.is_some() && options.sources.len() > 1 {
+            "+source"
+        } else {
+            "source"
+        };
+        sql.push_str(&format!(" AND {column} IN ({placeholders})"));
         for source in &options.sources {
             args.push(Box::new(source.clone()));
         }
