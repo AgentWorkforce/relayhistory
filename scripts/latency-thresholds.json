@@ -51,6 +51,7 @@
       "stage": "writable SQLite open",
       "p99Ms": 30,
       "enforced": true,
+      "regressionPercentile": "p50",
       "absoluteMs": { "p50": 15, "max": 150 },
       "platforms": {
         "linux-x64": { "p99Ms": 10, "absoluteMs": { "p50": 7, "max": 50 } }
@@ -60,6 +61,7 @@
       "stage": "single-path capture on a retained connection",
       "p99Ms": 150,
       "enforced": true,
+      "regressionPercentile": "p50",
       "absoluteMs": { "p50": 25, "max": 500 },
       "platforms": {
         "linux-x64": { "p99Ms": 35, "absoluteMs": { "p50": 15, "max": 150 } }

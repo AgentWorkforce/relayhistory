@@ -324,3 +324,38 @@ test("Linux release measurements pass and tighter Linux limits apply even on unf
     "e2e@30d.e2e_visible", "stages@30d.capture_path_retained", "stages@30d.open_db",
   ]);
 });
+
+test("hard-ceiling stages allow noisy sub-ceiling p99 when p50 is stable, and still fail p99/max/p50 breaches", () => {
+  const baseReport = gateReport();
+  const r = gateReport();
+  for (let i = 0; i < r.runs.length; i += 1) {
+    r.runs[i].base = { metrics: { ...baseReport.runs[i].result.metrics } };
+  }
+  const stages = r.runs.find((run) => run.phase === "stages");
+  // Stable p50 with variable sub-ceiling p99 (macOS WAL-checkpoint tail, e.g. 26 ms open_db and 109 ms retained).
+  stages.result.metrics.open_db = summary(26, { p50: 7.9, max: 120 });
+  stages.result.metrics.capture_path_retained = summary(109, { p50: 14.2, max: 300 });
+  const noisyButHealthy = evaluateGate(r, real, "darwin-arm64");
+  assert.equal(noisyButHealthy.passed, true);
+  assert.equal(status(noisyButHealthy, "vs base p50", "stages@30d.open_db"), "ok");
+  assert.equal(status(noisyButHealthy, "vs base p50", "stages@30d.capture_path_retained"), "ok");
+
+  // Genuine p99 ceiling breach still fails.
+  stages.result.metrics.capture_path_retained = summary(150, { p50: 14.2, max: 300 });
+  const p99Breach = evaluateGate(r, real, "darwin-arm64");
+  assert.equal(p99Breach.passed, false);
+  assert.equal(status(p99Breach, "budget", "stages@30d.capture_path_retained"), "fail");
+
+  // Genuine max ceiling breach still fails.
+  stages.result.metrics.capture_path_retained = summary(109, { p50: 14.2, max: 500 });
+  const maxBreach = evaluateGate(r, real, "darwin-arm64");
+  assert.equal(maxBreach.passed, false);
+  assert.equal(status(maxBreach, "absolute max", "stages@30d.capture_path_retained"), "fail");
+
+  // Genuine p50 regression against base still fails (7.853 * 1.1 + 3.0 = 11.638).
+  stages.result.metrics.capture_path_retained = summary(109, { p50: 14.2, max: 300 });
+  stages.result.metrics.open_db = summary(20, { p50: 12.5, max: 80 });
+  const p50Regressed = evaluateGate(r, real, "darwin-arm64");
+  assert.equal(p50Regressed.passed, false);
+  assert.equal(status(p50Regressed, "vs base p50", "stages@30d.open_db"), "fail");
+});

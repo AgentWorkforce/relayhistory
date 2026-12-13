@@ -81,6 +81,9 @@ export function budgetEnforced(budget, platform) {
  * that stage will move. Absolute tail checks are independent of this rule.
  */
 export function regressionPercentile(budget, platform) {
+  if (budget.regressionPercentile === "p50" || budget.regressionPercentile === "p99") {
+    return budget.regressionPercentile;
+  }
   return budgetEnforced(budget, platform) ? "p99" : "p50";
 }
 
