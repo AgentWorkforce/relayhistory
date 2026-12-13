@@ -158,4 +158,102 @@ test('large history rows stay bounded through SDK, CLI and MCP', async (t) => {
       assert.deepEqual(page, await searchPage(query, { dbPath, snippetOnly: snippet_only, maxTotalContentChars: 1024 }));
     }
   });
+
+  await t.test('shrinking boundary snippets preserves interior hits, codepoint offsets and complete-snippet flags', async () => {
+    const dir2 = join(home, '.claude', 'projects', '-edge');
+    await mkdir(dir2, { recursive: true });
+    // 1) Whole 300-char prompt with hit near position 250 (native snippetStartOffset = 0, contentTruncated = false).
+    const wholePrompt = 'a'.repeat(250) + ' edgeneedle ' + 'b'.repeat(38);
+    // 2) Long prompt (>320 chars) with hit at codepoint 101 inside the native head window (offset = 0).
+    const headPrompt = 'h'.repeat(101) + ' headneedle ' + 'z'.repeat(800);
+    // 3) Long prompt with hit near the tail (offset > 0, no trailing ellipsis) but 140 chars before the end.
+    const tailInterior = 't'.repeat(900) + ' tailinterior ' + 'q'.repeat(140);
+    // 4) Short complete 211-char prompt where dropping duplicate prompt alone fits the full snippet.
+    const shortComplete = 's'.repeat(100) + ' shortfit ' + 'e'.repeat(101);
+    // 5) Genuine leading ellipsis in original text with an interior hit for CLI snake-case single-pass budget.
+    const ellipsisPrompt = '…' + 'k'.repeat(400) + '…' + 'm'.repeat(40) + ' ellipsisneedle ' + 'n'.repeat(400);
+
+    await writeFile(join(dir2, 'edge-session.jsonl'), [
+      { sessionId: 'edge-session', cwd: '/edge', type: 'user', uuid: 'u1', timestamp: '2026-09-02T10:00:00Z',
+        message: { role: 'user', content: wholePrompt } },
+      { sessionId: 'edge-session', cwd: '/edge', type: 'user', uuid: 'u2', timestamp: '2026-09-02T10:00:01Z',
+        message: { role: 'user', content: headPrompt } },
+      { sessionId: 'edge-session', cwd: '/edge', type: 'user', uuid: 'u3', timestamp: '2026-09-02T10:00:02Z',
+        message: { role: 'user', content: tailInterior } },
+      { sessionId: 'edge-session', cwd: '/edge', type: 'user', uuid: 'u4', timestamp: '2026-09-02T10:00:03Z',
+        message: { role: 'user', content: shortComplete } },
+      { sessionId: 'edge-session', cwd: '/edge', type: 'user', uuid: 'u5', timestamp: '2026-09-02T10:00:04Z',
+        message: { role: 'user', content: ellipsisPrompt } },
+    ].map((record) => JSON.stringify(record)).join('\n') + '\n');
+    await sync({ dbPath, scope: 'local', sourceConnectors: [] });
+
+    // Whole 300-char prompt shrunk to fit ~100 snippet chars retains 'edgeneedle' & exact offset.
+    const wholePage = await searchPage('edgeneedle', { dbPath, role: 'prompt', maxTotalContentChars: 740 });
+    assert.ok(JSON.stringify(wholePage).length <= 740);
+    assert.match(wholePage.matches[0].snippet, /edgeneedle/);
+    assert.equal(wholePage.matches[0].contentTruncated, true);
+    assert.ok(wholePage.matches[0].snippetStartOffset !== null);
+    assert.equal(
+      Array.from(wholePrompt).slice(
+        wholePage.matches[0].snippetStartOffset,
+        wholePage.matches[0].snippetStartOffset + Array.from(wholePage.matches[0].snippet).length,
+      ).join(''),
+      wholePage.matches[0].snippet,
+    );
+
+    // Head window with hit at codepoint 101 shrunk below 100 chars retains 'headneedle' & exact offset.
+    const headPage = await searchPage('headneedle', { dbPath, role: 'prompt', maxTotalContentChars: 730 });
+    assert.ok(JSON.stringify(headPage).length <= 730);
+    assert.match(headPage.matches[0].snippet, /headneedle/);
+    assert.ok(headPage.matches[0].snippetStartOffset !== null);
+    assert.equal(
+      Array.from(headPrompt).slice(
+        headPage.matches[0].snippetStartOffset,
+        headPage.matches[0].snippetStartOffset + Array.from(headPage.matches[0].snippet).length,
+      ).join(''),
+      headPage.matches[0].snippet,
+    );
+
+    // Tail window with hit 140 chars before end shrunk below 100 chars still retains 'tailinterior' & exact offset.
+    const tailPage = await searchPage('tailinterior', { dbPath, role: 'prompt', maxTotalContentChars: 730 });
+    assert.ok(JSON.stringify(tailPage).length <= 730);
+    assert.match(tailPage.matches[0].snippet, /tailinterior/);
+    assert.ok(tailPage.matches[0].snippetStartOffset !== null);
+    assert.equal(
+      Array.from(tailInterior).slice(
+        tailPage.matches[0].snippetStartOffset,
+        tailPage.matches[0].snippetStartOffset + Array.from(tailPage.matches[0].snippet).length,
+      ).join(''),
+      tailPage.matches[0].snippet,
+    );
+
+    // Dropping duplicate prompt alone makes the 211-char snippet fit -> contentTruncated stays false, page.truncated is true.
+    const [fullShort] = await search('shortfit', { dbPath, role: 'prompt' });
+    assert.equal(fullShort.contentTruncated, false);
+    const shortBudget = JSON.stringify({
+      matches: [{ ...fullShort, prompt: '' }], nextCursor: null, truncated: true, totalContentCharsUsed: 999,
+    }).length + 20;
+    const shortPage = await searchPage('shortfit', { dbPath, role: 'prompt', maxTotalContentChars: shortBudget });
+    assert.equal(shortPage.truncated, true);
+    assert.equal(shortPage.matches[0].prompt, '');
+    assert.equal(shortPage.matches[0].snippet, shortComplete);
+    assert.equal(shortPage.matches[0].contentTruncated, false);
+
+    // CLI JSON single-pass budget with genuine leading ellipsis & interior hit keeps offset and match.
+    const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      cli, 'search', 'ellipsisneedle', '--db', dbPath, '--role', 'prompt', '--json', '--no-warning',
+      '--max-total-content-chars', '760',
+    ]);
+    assert.ok(stdout.length <= 760);
+    const [cliMatch] = JSON.parse(stdout);
+    assert.match(cliMatch.snippet, /ellipsisneedle/);
+    assert.equal(
+      Array.from(ellipsisPrompt).slice(
+        cliMatch.snippet_start_offset,
+        cliMatch.snippet_start_offset + Array.from(cliMatch.snippet).length,
+      ).join(''),
+      cliMatch.snippet,
+    );
+  });
 });

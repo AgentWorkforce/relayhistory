@@ -46,8 +46,7 @@ export function validateMcpManifests(sdk, wrapper) {
     assert.ok(range, `ai-hist-mcp must install ${name}`);
     assert.equal(sdk.dependencies?.[name], undefined, `ai-hist must not require ${name}`);
     assert.equal(sdk.optionalDependencies?.[name], undefined, `npm installs optionalDependencies by default: ${name}`);
-    assert.equal(sdk.peerDependencies?.[name], range);
-    assert.equal(sdk.peerDependenciesMeta?.[name]?.optional, true, `${name} must be an optional peer`);
+    assert.equal(sdk.peerDependencies?.[name], undefined, `peerDependencies can trigger ERESOLVE for non-MCP projects: ${name}`);
     assert.equal(sdk.devDependencies?.[name], range);
   }
 }

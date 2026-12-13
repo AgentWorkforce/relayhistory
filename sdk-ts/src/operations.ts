@@ -198,7 +198,7 @@ export async function nativeBuildProfile(): Promise<string> {
 const DEFAULT_MAX_TOTAL_CONTENT_CHARS = 20_000;
 
 /** Validate the snippet and budget arguments every search surface shares. */
-function validateSearchBudget(options: SearchOptions): void {
+export function validateSearchBudget(options: SearchOptions): void {
   if (options.maxContentChars !== undefined
     && (!Number.isInteger(options.maxContentChars) || options.maxContentChars < 40 || options.maxContentChars > 2000)) {
     throw new InvalidArgumentError(
@@ -243,7 +243,7 @@ export async function search(query: string, options: SearchOptions = {}): Promis
     const rows = await native.search(query, nativeSearchOptions(options));
     const matches = rows.map((row) => presentSearchMatch(row, options));
     if (options.maxTotalContentChars === undefined) return matches;
-    return applySearchBudget(matches, options.maxTotalContentChars).matches;
+    return applySearchBudget(matches, options.maxTotalContentChars, undefined, JSON.stringify, query).matches;
   });
 }
 
@@ -263,7 +263,7 @@ export async function searchPage(query: string, options: SearchOptions = {}): Pr
   return nativeCall(async (native) => {
     const page = await native.searchPage(query, nativeSearchOptions(options));
     const matches = Array.isArray(page.matches) ? page.matches.map((row) => presentSearchMatch(row, options)) : [];
-    return applySearchBudget(matches, budget, historyCursor(page.nextCursor));
+    return applySearchBudget(matches, budget, historyCursor(page.nextCursor), JSON.stringify, query);
   });
 }
 

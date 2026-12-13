@@ -120,9 +120,20 @@ function runOrThrow(command, args, options = {}) {
   return result;
 }
 
+export function validateInstalledMcpLayout(sdk, wrapper) {
+  if (sdk.dependencies?.['@modelcontextprotocol/sdk']) {
+    if (wrapper.version !== sdk.version || wrapper.dependencies?.['ai-hist'] !== sdk.version) {
+      throw new Error(`legacy ai-hist-mcp@${wrapper.version} does not match ai-hist@${sdk.version}`);
+    }
+    return 'legacy';
+  }
+  validateMcpManifests(sdk, wrapper);
+  return 'wrapper-owned';
+}
+
 function assertMcpStartup(directory) {
   const manifest = (name) => JSON.parse(readFileSync(join(directory, 'node_modules', name, 'package.json'), 'utf8'));
-  validateMcpManifests(manifest('ai-hist'), manifest('ai-hist-mcp'));
+  const layout = validateInstalledMcpLayout(manifest('ai-hist'), manifest('ai-hist-mcp'));
   const request = {
     jsonrpc: '2.0', id: 1, method: 'initialize',
     params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'registry-smoke', version: '1' } },
@@ -133,7 +144,8 @@ function assertMcpStartup(directory) {
   if (JSON.parse(stdout).result?.serverInfo?.name !== 'ai-hist') {
     throw new Error(`ai-hist-mcp failed to initialize: ${stdout}`);
   }
-  console.error('PASS: ai-hist-mcp initialized over stdio');
+  console.error(`PASS: ai-hist-mcp initialized over stdio (${layout} layout)`);
+  return layout;
 }
 
 function assertNoMcpRuntime(cwd) {
@@ -211,6 +223,7 @@ export async function registryCleanInstallSmoke(options) {
 
   const libc = hostLibc();
   const publicEnv = publicRegistryEnv();
+  let layout = 'wrapper-owned';
   const smoke = mkdtempSync(join(tmpdir(), 'ai-hist-registry-smoke-'));
   try {
     writeManifest(smoke, coreSmokeManifest(version));
@@ -232,7 +245,7 @@ export async function registryCleanInstallSmoke(options) {
       join(smoke, 'node_modules/ai-hist/dist/cli.js'),
       '--prove-rejection',
     ], { stdio: 'inherit', cwd: smoke });
-    assertMcpStartup(smoke);
+    layout = assertMcpStartup(smoke);
   } finally {
     rmSync(smoke, { recursive: true, force: true });
   }
@@ -255,7 +268,7 @@ export async function registryCleanInstallSmoke(options) {
       reset: options.reset,
       log: options.log,
     });
-    assertNoMcpRuntime(noOptional);
+    if (layout === 'wrapper-owned') assertNoMcpRuntime(noOptional);
     assertNativePackageMissing(version, noOptional);
   } finally {
     rmSync(noOptional, { recursive: true, force: true });

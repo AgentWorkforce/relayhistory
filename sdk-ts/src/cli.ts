@@ -14,6 +14,7 @@ import {
   type SessionFileEditsPage, type SessionMarkersPage, type SessionRelationship, type SessionScope,
   type SessionToolCallsPage, type SessionUsage, type SearchRole, type HistoryCursor, type Source,
 } from './index.js';
+import { validateSearchBudget } from './operations.js';
 import { applySearchBudget } from './search-budget.js';
 import { runHistoryExportCommand, loadHistoryApplicationConfig } from './delivery-cli.js';
 
@@ -1235,17 +1236,25 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
     return 0;
   }
   if (command === 'search') {
+    const query = [subcommand, ...rest].join(' ');
     const maxTotalContentChars = numberFlag(args, 'max-total-content-chars');
-    const rows = await search([subcommand, ...rest].join(' '), {
+    const searchOptions = {
       ...common(args), rawFts: args.flags.has('fts'), role: textFlag(args, 'role') as SearchRole | undefined,
       after: historyCursorFlag(args), snippetOnly: args.flags.has('snippet-only'),
-      maxContentChars: numberFlag(args, 'max-content-chars'), maxTotalContentChars,
-    });
-    // Charge the CLI's snake-case keys and final newline as well.
-    const result = json && maxTotalContentChars !== undefined
-      ? applySearchBudget(rows, maxTotalContentChars - 1, undefined, (row) => JSON.stringify(wireValue(row))).matches
-      : rows;
-    output(io, result, json);
+      maxContentChars: numberFlag(args, 'max-content-chars'),
+    };
+    if (json && maxTotalContentChars !== undefined) {
+      validateSearchBudget({ maxTotalContentChars });
+      const rows = await search(query, searchOptions);
+      // Charge the CLI's snake-case keys and final newline in one pass so a
+      // genuine leading ellipsis is never trimmed twice.
+      const result = applySearchBudget(
+        rows, maxTotalContentChars - 1, undefined, (row) => JSON.stringify(wireValue(row)), query,
+      ).matches;
+      output(io, result, json);
+      return 0;
+    }
+    output(io, await search(query, { ...searchOptions, maxTotalContentChars }), json);
     return 0;
   }
   if (command === 'recent') {

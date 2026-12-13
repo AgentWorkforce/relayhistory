@@ -12,7 +12,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Moved `@modelcontextprotocol/sdk` and `zod` from mandatory `ai-hist` dependencies into `ai-hist-mcp` (remaining optional peer dependencies of `ai-hist`), cutting `ai-hist` production lockfile dependencies from 94 to 1. Direct imports of `ai-hist/mcp-server` without those optional peers now return actionable install instructions.
+- Moved `@modelcontextprotocol/sdk` and `zod` from mandatory `ai-hist` dependencies into `ai-hist-mcp` (and removed them from `ai-hist` peer dependencies to avoid `npm ERESOLVE` conflicts in non-MCP projects), cutting `ai-hist` production lockfile dependencies from 94 to 1. Direct imports of `ai-hist/mcp-server` without those packages now return actionable install instructions.
 
 ### Fixed
 

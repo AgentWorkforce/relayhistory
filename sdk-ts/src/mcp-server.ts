@@ -14,11 +14,11 @@ import type { CatalogSource, HistoryCursor, HistoryPluginRegistry } from './inde
 import { loadHistoryApplicationConfig } from './delivery-cli.js';
 import { joinRelay, leaveRelay, listRelayAgents, relayStatus } from './relay-agents.js';
 
-const { version, peerDependencies } = JSON.parse(
+const { version, devDependencies } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-) as { version: string; peerDependencies: Record<string, string> };
+) as { version: string; devDependencies?: Record<string, string> };
 
-// Only this subpath loads the optional peers. Preserve unrelated startup errors.
+// Only this subpath loads the MCP server runtime. Preserve unrelated startup errors.
 const [{ McpServer }, { StdioServerTransport }, { z }] = await Promise.all([
   import('@modelcontextprotocol/sdk/server/mcp.js'),
   import('@modelcontextprotocol/sdk/server/stdio.js'),
@@ -26,9 +26,11 @@ const [{ McpServer }, { StdioServerTransport }, { z }] = await Promise.all([
 ]).catch((cause: unknown) => {
   if (cause instanceof Error && 'code' in cause && cause.code === 'ERR_MODULE_NOT_FOUND'
     && /Cannot find package ['"](@modelcontextprotocol\/sdk|zod)['"]/.test(cause.message)) {
+    const mcpRange = devDependencies?.['@modelcontextprotocol/sdk'] ?? '^1.32.2';
+    const zodRange = devDependencies?.zod ?? '^4.6.7';
     throw new Error(
-      'ai-hist/mcp-server requires optional peers. Run "npx -y ai-hist-mcp" or install them with '
-      + `"npm install @modelcontextprotocol/sdk@${peerDependencies['@modelcontextprotocol/sdk']} zod@${peerDependencies.zod}".`,
+      'ai-hist/mcp-server requires the MCP runtime packages. Run "npx -y ai-hist-mcp" or install them with '
+      + `"npm install @modelcontextprotocol/sdk@${mcpRange} zod@${zodRange}".`,
       { cause },
     );
   }

@@ -7,24 +7,37 @@ import {
   coreSmokeManifest,
   npmViewVersion,
   REGISTRY_RELEASE_PACKAGES,
+  validateInstalledMcpLayout,
   waitForRegistryPackages,
 } from './registry-clean-install-smoke.mjs';
 import { hostInstallArgs } from './npm-host-install.mjs';
 
-test('the version-pinned MCP wrapper owns the optional SDK peers and executable', () => {
+test('the version-pinned MCP wrapper owns the MCP runtime and executable without SDK peer constraints', () => {
   const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
   const sdk = read('../sdk-ts/package.json');
   const wrapper = read('../mcp-package/package.json');
   validateMcpManifests(sdk, wrapper);
+  assert.equal(validateInstalledMcpLayout(sdk, wrapper), 'wrapper-owned');
   const { packages } = read('../sdk-ts/package-lock.json');
-  for (const name of Object.keys(sdk.peerDependencies)) {
+  for (const name of ['@modelcontextprotocol/sdk', 'zod']) {
     assert.equal(packages[`node_modules/${name}`].dev, true);
   }
   sdk.dependencies.zod = wrapper.dependencies.zod;
   assert.throws(() => validateMcpManifests(sdk, wrapper), /must not require zod/);
   delete sdk.dependencies.zod;
+  sdk.peerDependencies = { zod: wrapper.dependencies.zod };
+  assert.throws(() => validateMcpManifests(sdk, wrapper), /ERESOLVE/);
+  delete sdk.peerDependencies;
   delete wrapper.dependencies.zod;
   assert.throws(() => validateMcpManifests(sdk, wrapper), /must install zod/);
+
+  // Older published releases (e.g. 0.65.0) placed MCP dependencies on ai-hist.
+  const legacySdk = {
+    version: '0.65.0',
+    dependencies: { '@modelcontextprotocol/sdk': '^1.32.2', zod: '^4.6.7' },
+  };
+  const legacyWrapper = { version: '0.65.0', dependencies: { 'ai-hist': '0.65.0' } };
+  assert.equal(validateInstalledMcpLayout(legacySdk, legacyWrapper), 'legacy');
 });
 
 test('core smoke project depends on ai-hist and ai-hist-mcp at the release version', () => {
