@@ -195,7 +195,14 @@ pub(crate) fn ingest_transcript_at_with_roots(
     // hydration after it, rather than a second `open_db` and its schema check.
     let conn = open_db(db_path)?;
     {
-        let env = DiscoveryEnv::with_provider_roots(&conn, roots.clone());
+        let mut env = DiscoveryEnv::with_provider_roots(&conn, roots.clone());
+        // An older observation can match the stat without carrying this
+        // snapshot's proof. Let the captured fork reconcile its aliases.
+        env.fresh_paths = single
+            .preloaded
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(crate::discover::hook_needs_catalog_write);
         if claude_sidecar {
             return index_claude_sidecar(
                 &conn,
@@ -380,7 +387,7 @@ fn snapshot_candidate(
         // accepting a same-stamp row previously cached for this locator
         // under Claude's filename fallback.
         session_id: (!sidecar).then(|| snapshot.session_id()).flatten(),
-        recency_hint_ms: snapshot.modified_ms,
+        recency_hint_ms: modified_ms_of(&snapshot.metadata),
         stamp: snapshot.stamp.clone(),
     }
 }
@@ -391,8 +398,11 @@ fn snapshot_shallow_session(
     candidate: &Candidate,
     snapshot: &ClaudeTranscriptSnapshot,
 ) -> Result<Option<ShallowSession>> {
-    let mut session =
-        crate::discover::claude_shallow_session_from_bytes(candidate, snapshot.text.as_bytes())?;
+    let mut session = crate::discover::claude_shallow_session_from_bytes(
+        candidate,
+        snapshot.text.as_bytes(),
+        Some(&snapshot.metadata),
+    )?;
     if let Some(session) = &mut session {
         if let Some(session_id) = snapshot.session_id() {
             // Shallow discovery intentionally examines bounded head/tail

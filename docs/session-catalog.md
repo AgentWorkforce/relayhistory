@@ -499,7 +499,7 @@ mark captured is missing for every consumer, not just for `ai-hist`.
 
 | Source | `session_id` | `cwd` | `git_branch` | `first_activity` | `last_activity` | `first_prompt` | `models` | `originator` | `agent_version` | `repo_url` | `initial_commit` | `workspace_roots` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **claude** | ✓ | ✓ | ✓ | ✓ | ✓ (tail) | ✓ | ✓ (head) | ✓ (record `entrypoint`) | ✓ (record `version`) | – | – | – |
+| **claude** | ✓ | ✓ | ✓ | ✓ | ✓ (tail) | ✓ | ✓ (head) | ✓ (record `entrypoint`, or the desktop app's fork record matched by `cliSessionId`) | ✓ (record `version`) | – | – | – |
 | **codex** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **cursor** | ✓ (dir name; a subagent's file stem) | ✓ (decoded path) | – (never) | ✓ (injected `<timestamp>`) | ✓ (injected `<timestamp>`, else mtime) | ✓ | ✓ (if a build writes `message.model`) | – | – | – | – | – |
 | **grok** | ✓ | ✓ | ✓ | ✓ (`updates.jsonl`, else `summary.json`) | ✓ (`updates.jsonl`, else `summary.json`) | ✓ | ✓ | – | – | – | – | – |
@@ -508,6 +508,18 @@ mark captured is missing for every consumer, not just for `ai-hist`.
 | **devin** | ✓ | ✓ (`working_directory`) | – | ✓ (`created_at`, seconds→ms) | ✓ (`last_activity_at`, seconds→ms) | ✓ | ✓ (`model` / `generation_model`) | – | – (transcript `agent.version` rides a marker) | – | – | ✓ (`workspace_dirs`) |
 | **copilot** | ✓ (`session.start` `sessionId`) | ✓ (header `context.cwd`) | ✓ (header `context.branch`) | ✓ (header `timestamp`) | ✓ (16 KiB tail) | ✓ (first typed `user.message` in the 64 KiB head) | ✓ (`selectedModel`) | – | ✓ (`copilotVersion`) | – | – | – |
 | **grok-bot** | ✓ (decoded replica key) | – (hosted bot) | – | ✓ (bounded head) | ✓ (bounded tail) | – (full capture only) | – | – | – | – | – | – |
+
+When a Claude fork initially exposes only its parent's records, discovery can
+temporarily associate the fork's file with the parent. A complete hook snapshot
+can identify the fork even when its records omit the opening client. Discovery
+preserves that identity while later native evidence can still fill in the client.
+Before removing the parent’s file association or choosing a cached owner for a
+shared path, it checks file identity where available and hashes windows at the
+start and end of the
+previously observed bytes. This recognizes ordinary appends and replacements.
+A same-inode rewrite confined to the unsampled middle can pass the check if
+it preserves size and modification time. The parent’s catalog history survives
+removal of the file association.
 
 Grok Bot reads `sand-client-persistence/` under the Electron user-data directory
 (`~/Library/Application Support/Grok Bot/` on macOS). Set

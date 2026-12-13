@@ -37,7 +37,9 @@ pub(super) fn discover_sessions_with_worker_limit(
     let limit = options.limit.unwrap_or(usize::MAX);
     let mut emitted = 0usize;
     let mut emitted_sessions: BTreeSet<(String, String)> = BTreeSet::new();
-    let scan = env.scan();
+    let claude_files = env.claude_files.borrow().clone();
+    let mut scan = env.scan();
+    scan.claude_files = claude_files.as_deref();
     let mut position = 0usize;
 
     while position < candidates.len() {
@@ -188,11 +190,14 @@ fn lookup_unchanged_entry<'c>(
     identity: IdentityRefresh,
 ) -> Result<Option<WindowEntry<'c>>> {
     let conn = env.conn();
-    let Some((id, stamp)) = observed_stamps::observed_candidate_stamp(conn, provider, candidate)?
+    let observed = observed_stamps::observed_candidate_stamp(conn, provider, candidate)?;
+    let Some((id, stamp)) = super::claude_shallow::preferred_cached_owner(env, provider, candidate, observed)?
     else {
         return Ok(None);
     };
-    if !observed_stamps::matches(env.fresh_paths, stamp.as_deref(), expected) {
+    if !observed_stamps::matches(
+        env.fresh_paths, stamp.as_deref(), expected, provider, candidate,
+    ) {
         return Ok(None);
     }
     match identity {

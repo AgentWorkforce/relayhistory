@@ -16,7 +16,7 @@
 
 use super::*;
 
-mod lifecycle;
+pub(crate) mod lifecycle;
 
 /// The single files a sweep reads that no discovery adapter enumerates: the
 /// flat per-harness logs, Codex's thread-name index, and the stores the
