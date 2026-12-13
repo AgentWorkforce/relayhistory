@@ -56,7 +56,17 @@ pub(crate) fn busy_retry_handler(prior_attempts: i32) -> bool {
         .subsec_nanos() as u64;
     let seed = clock ^ u64::from(std::process::id()) ^ prior_attempts as u64;
     let jitter_us = seed % (delay.as_micros() as u64 / BUSY_RETRY_JITTER_DIVISOR + 1);
-    super::busy_wait::sleep(delay + Duration::from_micros(jitter_us));
+    let delay = delay + Duration::from_micros(jitter_us);
+    // sync_resilience launches the actual CLI (a dependency build without
+    // cfg(test)). Keep every SQLite retry, but cap the sleeps in that debug
+    // subprocess. Release builds always use the full grace period.
+    #[cfg(all(debug_assertions, feature = "unstable-internal"))]
+    let delay = if std::env::var("AI_HIST_TEST_SHORT_BUSY_SLEEP").as_deref() == Ok("1") {
+        delay.min(Duration::from_millis(1))
+    } else {
+        delay
+    };
+    super::busy_wait::sleep(delay);
     true
 }
 

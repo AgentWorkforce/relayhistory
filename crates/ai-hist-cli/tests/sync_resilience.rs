@@ -11,6 +11,9 @@ fn isolated_sync(temp: &tempfile::TempDir, db_path: &std::path::Path) -> Command
         .env("HOME", temp.path())
         .env("USERPROFILE", temp.path())
         .env("XDG_DATA_HOME", temp.path().join("xdg"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("AI_HIST_DB")
         .env_remove("OPENCODE_DB");
     command
@@ -72,7 +75,12 @@ fn a_busy_source_failure_prints_a_fresh_write_capability_probe() {
     )
     .unwrap();
 
-    let output = isolated_sync(&temp, &db_path).output().unwrap();
+    // Hold the writer through retry exhaustion AND the fresh 1.5 s probe.
+    // Only shorten backoff sleeps in this child, never the probe itself.
+    let output = isolated_sync(&temp, &db_path)
+        .env("AI_HIST_TEST_SHORT_BUSY_SLEEP", "1")
+        .output()
+        .unwrap();
     // Other absent/up-to-date sources still complete, so #48 deliberately
     // keeps the aggregate run successful while reporting this source failure.
     assert!(
@@ -87,7 +95,30 @@ fn a_busy_source_failure_prints_a_fresh_write_capability_probe() {
         "missing automatic capability diagnostic: {stderr}"
     );
 
+    let imported = || {
+        holder
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE source = 'claude' AND prompt = 'contended prompt'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(imported(), 0);
     holder.execute_batch("ROLLBACK").unwrap();
+
+    let retry = isolated_sync(&temp, &db_path).output().unwrap();
+    let stderr = String::from_utf8_lossy(&retry.stderr);
+    assert!(retry.status.success(), "retry failed: {stderr}");
+    assert!(
+        !stderr.contains("ai-hist contention diagnostic"),
+        "{stderr}"
+    );
+    assert_eq!(
+        imported(),
+        1,
+        "the blocked prompt must recover exactly once"
+    );
 }
 
 #[test]

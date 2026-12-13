@@ -116,7 +116,7 @@ test("a tracked stage getting worse fails only when it is over both the base and
   assert.equal(gate({ ingest_hook: summary(46) }, { base: { ingest_hook: summary(44) } }).passed, true);
 });
 
-test("a tracked stage's tail does not decide", () => {
+test("a tracked stage without an absolute ceiling still uses p50 for regressions", () => {
   // p99 400 against a known p99 of 200, p50 unchanged.
   assert.equal(gate({ ingest_hook: summary(400, { p50: 20 }) }).passed, true);
 });
@@ -212,14 +212,115 @@ test("a base manifest gains the harness's notify dev-dependency exactly once", (
   assert.match(withNotifyDevDependency('[package]\nname = "x"\n'), /\[dev-dependencies\]\nnotify = /);
 });
 
+const real = JSON.parse(readFileSync(join(here, "latency-thresholds.json"), "utf8"));
+
 test("every budget names a run the gate profile measures, and every tracked one has known numbers", () => {
-  const file = JSON.parse(readFileSync(join(here, "latency-thresholds.json"), "utf8"));
-  const runs = new Set(file.profiles.gate.runs.map((run) => `${run.phase}@${run.days}d`));
-  for (const [id, budget] of Object.entries(file.budgets)) {
+  const runs = new Set(real.profiles.gate.runs.map((run) => `${run.phase}@${run.days}d`));
+  for (const [id, budget] of Object.entries(real.budgets)) {
     assert.ok(runs.has(id.split(".")[0]), `${id} is not measured by the gate profile`);
     for (const platform of ["linux-x64", "darwin-arm64"]) {
       const enforced = Array.isArray(budget.enforced) ? budget.enforced.includes(platform) : budget.enforced;
       if (!enforced) assert.ok(budget.known?.[platform], `${id} is tracked on ${platform} with no known numbers`);
     }
   }
+});
+
+function gateReport(cpu = "Apple M1 (Virtual)") {
+  const r = report({}, { cpu });
+  r.runs = real.profiles.gate.runs.map((run) => {
+    const metrics = {};
+    for (const id of Object.keys(real.budgets)) {
+      const [prefix, name] = id.split(".");
+      if (prefix === `${run.phase}@${run.days}d`) metrics[name] = summary(0.1);
+    }
+    if (run.phase === "stages") {
+      metrics.capture_path_retained = summary(38.218, { p50: 14.028 });
+      metrics.open_db = summary(12.63, { p50: 7.853 });
+    }
+    if (run.phase === "e2e") metrics.e2e_visible = summary(76.144, { p50: 36.889 });
+    return { ...run, result: { metrics } };
+  });
+  return r;
+}
+
+test("9,999 ms fails each real latency limit independently, even on an unknown CPU", () => {
+  for (const cpu of ["Apple M1 (Virtual)", "unrecorded"]) {
+    const r = gateReport(cpu);
+    const evaluate = () => evaluateGate(r, real, "darwin-arm64");
+    const initial = evaluate();
+    assert.equal(initial.passed, true);
+    assert.equal(status(initial, "budget", "e2e@30d.e2e_visible"), "xfail");
+    assert.equal(real.budgets["e2e@30d.e2e_visible"].p99Ms, 5);
+    for (const [phase, name, fields] of [
+      ["e2e", "e2e_visible", ["p99", "max"]],
+      ["stages", "capture_path_retained", ["p50", "p99", "max"]],
+      ["stages", "open_db", ["p50", "p99", "max"]],
+    ]) {
+      const sample = r.runs.find((run) => run.phase === phase).result.metrics[name];
+      for (const field of fields) {
+        const previous = sample[field];
+        sample[field] = 9_999;
+        const result = evaluate();
+        const rule = field === "p99" && phase === "stages" ? "budget" : `absolute ${field}`;
+        assert.equal(result.passed, false);
+        assert.equal(status(result, rule, `${phase}@30d.${name}`), "fail");
+        sample[field] = previous;
+      }
+    }
+  }
+});
+
+test("required phases, metrics, fields and individual rounds cannot disappear", () => {
+  const evaluate = (r) => evaluateGate(r, real, "darwin-arm64").passed;
+  for (const run of real.profiles.gate.runs) {
+    const r = gateReport();
+    r.runs = r.runs.filter((item) => item.phase !== run.phase || item.days !== run.days);
+    assert.equal(evaluate(r), false);
+  }
+  for (const id of Object.keys(real.budgets)) {
+    const r = gateReport();
+    const [prefix, name] = id.split(".");
+    const { metrics } = r.runs.find((run) => `${run.phase}@${run.days}d` === prefix).result;
+    delete metrics[name];
+    assert.equal(evaluate(r), false, id);
+  }
+  for (const bad of [{ p50: null }, { p99: NaN }, { max: undefined }, { n: 0 }]) {
+    assert.equal(gate({ ingest_hook: summary(30, bad) }).passed, false);
+  }
+  const missingBase = report(healthy, { base: { fs_event: healthy.fs_event } });
+  assert.equal(evaluateGate(missingBase, thresholds, "linux-x64").passed, false);
+  const partial = aggregateRounds([{ metrics: healthy }, { metrics: { fs_event: summary(0.1) } }]);
+  const twoRounds = { ...report(partial.metrics), rounds: 2 };
+  const result = evaluateGate(twoRounds, thresholds, "linux-x64");
+  assert.deepEqual(result.checks.filter((c) => c.status === "fail").map((c) => c.id), ["stages@30d.ingest_hook"]);
+});
+
+test("a single slow sample at the ceiling fails across rounds even without a base", () => {
+  const r = gateReport();
+  const run = r.runs.find((item) => item.phase === "e2e");
+  const round = (max) => ({ metrics: { e2e_visible: summary(15, { max }) } });
+  run.result = aggregateRounds([round(20), round(750), round(20)]);
+  r.rounds = 3;
+  for (const item of r.runs) {
+    if (item !== run) item.result = aggregateRounds(Array(3).fill(item.result));
+  }
+  const result = evaluateGate(r, real, "darwin-arm64");
+  assert.deepEqual(result.checks.filter((c) => c.status === "fail").map((c) => c.rule), ["absolute max"]);
+});
+
+test("Linux release measurements pass and tighter Linux limits apply even on unfamiliar CPUs", () => {
+  const r = gateReport("unrecorded");
+  const stages = r.runs.find((run) => run.phase === "stages").result.metrics;
+  stages.open_db = summary(3.581, { p50: 3.479 });
+  stages.capture_path_retained = summary(11.481, { p50: 8.130 });
+  const e2e = r.runs.find((run) => run.phase === "e2e").result.metrics;
+  e2e.e2e_visible = summary(14.636, { p50: 10.765 });
+  assert.equal(evaluateGate(r, real, "linux-x64").passed, true);
+  e2e.e2e_visible = summary(50);
+  stages.open_db = summary(10);
+  stages.capture_path_retained = summary(35, { p50: 8 });
+  const failed = evaluateGate(r, real, "linux-x64").checks.filter((c) => c.status === "fail");
+  assert.deepEqual(failed.map((c) => c.id).sort(), [
+    "e2e@30d.e2e_visible", "stages@30d.capture_path_retained", "stages@30d.open_db",
+  ]);
 });
