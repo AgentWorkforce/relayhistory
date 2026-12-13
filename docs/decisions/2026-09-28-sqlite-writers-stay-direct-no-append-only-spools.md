@@ -46,18 +46,22 @@ comes from, today's writers are:
 
 | Writer | Entry points | Input | Replayable if the write fails? |
 | --- | --- | --- | --- |
-| Local ingest | `ai-hist sync`/`watch`, napi `sync()`, `SessionStore::sync`/`watch` | Provider transcripts and `history.jsonl` files on disk | Yes: the provider file is untouched and `.sync-state.json` only advances after commit |
-| Hook ingest | `ai-hist ingest --hook <harness>` | The `transcript_path` the hook names, or a forced local sweep | Yes: same files, and the next hook or sync re-reads them |
-| Discovery / hydration | `discover_sessions`, `hydrate_session`, `apply_source_observations`, `apply_source_evidence` | Provider catalogs, remote connectors, host-supplied evidence | Yes: rediscovery or rehydration reproduces it |
+| Local ingest | `ai-hist sync`/`watch`, napi `sync()`, `SessionStore::sync`/`watch` | Provider transcripts and `history.jsonl` files on disk | While the file retains the evidence. `.sync-state.json` advances only after commit |
+| Hook ingest | `ai-hist ingest --hook <harness>` | The `transcript_path` the hook names, or a forced local sweep | While the next hook or sync can still read the same input |
+| Discovery / hydration | `discover_sessions`, `hydrate_session`, `apply_source_observations`, `apply_source_evidence` | Provider catalogs, remote connectors, host-supplied evidence | Only if the source can still supply the same evidence |
 | Git links | `link_git_commit`, installed post-commit hook | The commit in the repository | Yes: re-linking the commit reproduces it |
 | User-authored rows | `ai-hist tag`, `tag_session` | The command line | No, but the command is interactive and reports the failure |
 
-The first four rows are the "append-only spool with a byte-offset cursor" #47
-asked for: the provider's own files are the spool, `.sync-state.json` (and
-source fingerprints) is the cursor, and `ai-history.db` is a derived index that
-can always be rebuilt from them. A stopped writer delays that index; it does
-not lose evidence, because nothing is consumed from the source when a write
-fails.
+### Amendment on replay and retention
+
+A failed write leaves the source untouched. Retrying is safe while the source
+still holds those records. A later rebuild can lose evidence. For example,
+[Claude compaction](../../crates/ai-hist/tests/claude_rewrite_retention.rs)
+can remove earlier turns and [Grok Bot](../../plans/history-providers/grok-bot.md)
+keeps a bounded local tail, dropping replicas older than seven days.
+`ai-history.db` may hold the only surviving copy. Preserve it during recovery
+and migrations. The direct-writer decision and commit-before-checkpoint rule
+still apply.
 
 The incident verdict of 2026-08-06 also removed the other half of #47's
 motivation. The reported fleet freeze was a Relaycast inventory timestamp, not
@@ -91,11 +95,10 @@ is exactly the pattern that no longer exists.
    - `ai-hist doctor` and contention errors probe whether a writer can start
      now and name stopped or zombie holders (#52,
      `crates/ai-hist/src/diagnostics.rs`).
-4. **Periodic in-process capture loops are not a supported integration.** A
-   long-lived host (a broker, an editor extension, a desktop app) that wants
-   fresh history calls `sync` explicitly or runs `ai-hist watch` as its own
-   process. It does not run a scan on a timer inside every one of its
-   processes; that multiplication of writers is what produced #50.
+4. **Coordinate scheduled capture.** The host responsible for freshness can
+   [schedule incremental capture](../sourcing-sdk.md#incremental-embedder-scheduling)
+   in process or run `ai-hist watch`. Avoid independent full-scan timers in
+   every broker process, the pattern behind #50.
 
 ## Escalation triggers
 
@@ -114,10 +117,9 @@ these is observed on a supported configuration:
 
 ### Per-producer append-only JSONL spools, one read-write `ai-hist sync` (#47)
 
-Rejected for now. It would be the right shape if producers held evidence that
-existed only in their memory. They do not: every remaining producer is an
-ingester of files or APIs that are already durable and replayable. A spool in
-front of them would copy evidence the provider already keeps, and would add:
+Rejected for now. The ingest paths can retry against the original source
+while it retains the evidence. An intermediate spool cannot recover records
+the source has already discarded. It would add the following costs.
 
 - a versioned spool record schema for each write kind, including user tags and
   host-supplied `apply_source_evidence` payloads;
@@ -157,5 +159,6 @@ database when the owner resumes.
   "Deferred architecture" section point here.
 - The residual risk is stated rather than hidden: a writer stopped *inside* a
   write transaction still blocks other writers until it resumes or exits.
-  Readers are unaffected, evidence is not lost, and `ai-hist doctor` names the
-  stopped holder.
+  Readers can still use committed data. `ai-hist doctor` identifies the
+  stopped holder. A delay long enough for provider data to expire can prevent
+  capture of records that have yet to commit.

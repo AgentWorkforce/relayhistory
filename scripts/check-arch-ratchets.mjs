@@ -6,7 +6,7 @@
  * regress in future PRs:
  * 1. Single owner for `discovery_state` SQL mutations (`crates/ai-hist/src/discovery_state.rs`),
  *    checked across multiline SQL string literals (excluding WHERE/RETURNING predicates)
- *    and `INSERT OR REPLACE`.
+ *    and explicit INSERT column lists.
  * 2. Explicit SQLite transaction intent (no raw `.unchecked_transaction()`,
  *    `::unchecked_transaction()`, `.transaction()`, or `Transaction::new_unchecked()`
  *    in production `crates/ai-hist/src/`; use `store::immediate_transaction*`,
@@ -293,40 +293,68 @@ export function stripRustTestTail(source) {
   return chars.join('');
 }
 
-/**
- * Check whether a SQL string mutates `discovery_state` via a top-level SET
- * assignment (ignoring comparisons inside `CASE ... END`, parenthesized
- * subqueries, and `WHERE`/`RETURNING` clauses) or `INSERT OR REPLACE`.
- */
-function sqlMutatesDiscoveryState(sql) {
-  for (const stmt of sql.split(';')) {
-    if (/\bINSERT\s+OR\s+REPLACE\b[\s\S]*\bdiscovery_state\b/i.test(stmt)) {
-      return true;
+// A Rust format! placeholder alone does not establish ownership. Check for
+// either a positional argument or a captured local bound to the owner.
+function ownerAssignmentFor(source, token) {
+  if (/^\s*,\s*crate::discovery_state::\w+_UPSERT_ASSIGN\b/.test(source.slice(token.end))) {
+    return '{}';
+  }
+  if (/let discovery_state_assign = crate::discovery_state::\w+_UPSERT_ASSIGN;\s*[^;]*$/.test(source.slice(0, token.start))) {
+    return '{discovery_state_assign}';
+  }
+  return null;
+}
+
+/** Recognize explicit INSERT targets, including SQLite conflict clauses.
+ * SELECT inputs and VALUES expressions are not assignment targets. */
+function insertsDiscoveryState(stmt, file, ownerAssignment) {
+  const insert = /\b(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+(?:\w+\s*\.\s*)?(\w+)(?:\s+AS\s+\w+)?\s*\(([^()]*)\)/i.exec(stmt);
+  if (!insert) return false;
+  const [, table, columns] = insert;
+  if (!columns.split(',').some((column) => column.trim().toLowerCase() === 'discovery_state')) return false;
+
+  // The four production upserts initialize a new row and interpolate the
+  // owner's merge expression on conflict. Still check their SET clauses below.
+  const body = stmt.slice(insert.index + insert[0].length);
+  const assignments = body.split(/\bDO\s+UPDATE\s+SET\b/i)[1];
+  if (ownerAssignment && assignments?.includes(ownerAssignment)) return false;
+
+  // Legacy migrations copy existing state without replacing a destination row.
+  if (/^INSERT\s+OR\s+IGNORE\b/i.test(insert[0]) && /^\s*SELECT\b/i.test(body)) {
+    if (file === 'store.rs' && table === 'session_presences') {
+      return !/source_stamp,\s*discovery_state\s+FROM sessions\b/.test(body);
     }
+    if (file === 'observations/schema.rs' && table === 'session_observations') {
+      return !/COALESCE\(discovery_state,\s*\?\),\s*\?,0\s+FROM session_presences\b/.test(body);
+    }
+    if (file === 'providers/antigravity/migrate.rs' && table === 'sessions') {
+      return !/source_stamp,\s*discovery_state,\s*project_key,.*\bFROM sessions\b/.test(body);
+    }
+  }
+  return true;
+}
+
+/** Check SET targets and INSERT column lists in Rust SQL literals. */
+function sqlMutatesDiscoveryState(sql, file, ownerAssignment) {
+  // Mask literals and comments before splitting statements. Unquote simple
+  // SQLite identifiers so the same target check covers each spelling.
+  const normalized = sql.replace(/'(?:''|[^'])*'|--[^\n]*|\/\*[\s\S]*?\*\/|"\w+"|`\w+`|\[\w+\]/g,
+    (token) => {
+      if (token.startsWith("'")) return '?';
+      if (token.startsWith('--') || token.startsWith('/*')) return ' ';
+      return token.slice(1, -1);
+    });
+  for (const stmt of normalized.split(';')) {
+    if (insertsDiscoveryState(stmt, file, ownerAssignment)) return true;
     const setRe = /\bSET\b/gi;
     let m;
     while ((m = setRe.exec(stmt)) !== null) {
       let idx = m.index + m[0].length;
       let parenDepth = 0;
       let caseDepth = 0;
-      let inSingle = false;
       let topLevel = '';
       while (idx < stmt.length) {
         const ch = stmt[idx];
-        if (inSingle) {
-          if (ch === '\'' && stmt[idx + 1] === '\'') {
-            idx += 2;
-            continue;
-          }
-          if (ch === '\'') inSingle = false;
-          idx += 1;
-          continue;
-        }
-        if (ch === '\'') {
-          inSingle = true;
-          idx += 1;
-          continue;
-        }
         if (ch === '(') {
           parenDepth += 1;
           idx += 1;
@@ -379,7 +407,9 @@ export function checkDiscoveryStateOwner(repoRoot = DEFAULT_ROOT) {
     if (isRustTestFile(rel)) continue;
     const prod = stripRustTestTail(readFileSync(file, 'utf8'));
     for (const tok of scanRust(prod)) {
-      if (tok.kind === 'string' && tok.raw && sqlMutatesDiscoveryState(tok.raw)) {
+      if (tok.kind !== 'string' || !tok.raw || !/discovery_state/i.test(tok.raw)) continue;
+      const path = relative(srcRoot, file).replace(/\\/g, '/');
+      if (sqlMutatesDiscoveryState(tok.raw, path, ownerAssignmentFor(prod, tok))) {
         violations.push(`${rel}:${tok.line}: direct SQL write to discovery_state outside discovery_state.rs`);
       }
     }

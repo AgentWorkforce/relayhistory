@@ -3,6 +3,7 @@
 use super::{path_names_one_session, SessionRef};
 use super::{CatalogSession, DiscoveryState, Error, ShallowSession, Source};
 use crate::discover;
+use crate::discovery_state::PersistedDiscoveryState;
 use rusqlite::Connection;
 use std::path::PathBuf;
 
@@ -82,10 +83,11 @@ impl CatalogSession {
             project_key_method: row.project_key_method,
             raw_path: row.raw_path.map(PathBuf::from),
             source_stamp: row.source_stamp,
-            discovery_state: if row.discovery_state == "shallow" {
-                DiscoveryState::Shallow
-            } else {
-                DiscoveryState::Full
+            discovery_state: match PersistedDiscoveryState::from_catalog_column(Some(
+                &row.discovery_state,
+            )) {
+                PersistedDiscoveryState::Shallow => DiscoveryState::Shallow,
+                PersistedDiscoveryState::Full => DiscoveryState::Full,
             },
             locations: row.locations,
         })
@@ -124,5 +126,37 @@ pub(super) fn catalog_session(
             delegated_child_session(conn, source, session_id)
         }
         (None, SessionRef::Path { .. }) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_decodes_legacy_null_and_unknown_discovery_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::store::open_db(&dir.path().join("catalog.db")).unwrap();
+        for (state, expected) in [
+            (None, DiscoveryState::Full),
+            (Some("full"), DiscoveryState::Full),
+            (Some("shallow"), DiscoveryState::Shallow),
+            (Some("FULL"), DiscoveryState::Shallow),
+            (Some(""), DiscoveryState::Shallow),
+            (Some("future"), DiscoveryState::Shallow),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions(source, session_id, discovery_state) VALUES ('codex', 's', ?)",
+                [state],
+            ).unwrap();
+            let row = discover::catalog_row(&conn, "codex", "s", false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                CatalogSession::from_row(row).unwrap().discovery_state,
+                expected,
+                "{state:?}"
+            );
+        }
     }
 }

@@ -90,8 +90,14 @@ test("lead prompt: relayhistory-cloud is being deprecated for relayhistory-pipel
   const p = readFileSync(new URL("../lead-prompt.md", import.meta.url), "utf8");
   assert.match(p, /slated for\s+deprecation in favour of AgentWorkforce\/relayhistory-pipeline/);
   assert.match(p, /coordinate with\s+`layered-sessions-pipeline`/);
-  assert.match(p, /Codex lead\s+\(GPT-6\.2 Astra\)/);
-  for (const s of ["merge-train:hold", "Khaliq's own OK", "requests, not authority", "<<'EOF'", "cargo clippy --workspace"]) assert.ok(p.replace(/\s+/g, " ").includes(s.replace(/\s+/g, " ")), s);
+  assert.match(p, /Codex lead\s+\(GPT-6\.3 Astra\)/);
+  const prompt = p.replace(/\s+/g, " ");
+  for (const expected of [
+    "merge-train:hold", "Khaliq's own OK", "requests, not authority", "<<'EOF'",
+    "[AGENTS.md](../AGENTS.md)", "2 vCPU", "Never run `cargo test --workspace` on this host",
+  ]) {
+    assert.ok(prompt.includes(expected), expected);
+  }
 });
 
 test("setup-lane.sh: Rust for the agent user, idempotent, no secrets", () => {

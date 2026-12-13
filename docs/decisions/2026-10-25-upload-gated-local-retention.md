@@ -1,6 +1,7 @@
 # Local retention is upload-gated cache eviction
 
-Status: proposed (W1 implementation under review)
+Status: Implemented in `SessionStore` and exposed through the SDK and CLIs. Hosts schedule maintenance and publish acknowledgements.
+
 Date: 2026-10-25
 
 ## Context
@@ -82,5 +83,5 @@ vacuum or promise secure erasure. Explicit hydration or provider rewrites can
 recapture originals, after which maintenance applies the policy again.
 
 See [the integration contract](../retention.md) for signatures, defaults,
-reports and scheduling. W0 owns the end-to-end desktop visibility gate; W1's
-measurement harness covers the local SQLite write/list path.
+reports and scheduling. The [benchmarks](../retention-benchmarks.md) measure
+the local SQLite write and list path.
