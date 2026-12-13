@@ -203,7 +203,9 @@ record is. OpenCode's cells are
 `✓`: one normalizer (`src/ingest/opencode.rs`) writes every assistant message
 as evidence from all three of its storage layouts: the JSON tree, the SQLite
 `session` / `message` / `part` tables, and OpenCode 2's `session_v2` /
-`session_message` tables.
+`session_message` tables. Each part retains the raw `tokens` object.
+Request and session usage count it once per assistant message ID within
+the session, including separate cache read, cache write and reasoning counters.
 
 **Cursor, since [#166](https://github.com/AgentWorkforce/relayhistory/issues/166).**
 `ingest_cursor_transcript` replaced the prompt-only `ingest_cursor_line`, so

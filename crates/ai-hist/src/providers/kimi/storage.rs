@@ -1,9 +1,4 @@
 use super::*;
-pub(super) fn selected(context: &AcquisitionContext<'_>, path: &Path) -> Result<PathBuf> {
-    context.validate(path)?;
-    roots::identity(context.roots, path)?;
-    Ok(path.to_owned())
-}
 fn directories(context: &AcquisitionContext<'_>, root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !root.try_exists()? {
@@ -73,7 +68,7 @@ fn session_candidates(
     Ok(())
 }
 pub(super) fn capture(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
-    let path = selected(context, path)?;
+    let path = selected(context, path, roots::identity)?;
     let state_path = path
         .parent()
         .and_then(Path::parent)
@@ -110,7 +105,7 @@ pub(super) fn shallow(
     path: &Path,
 ) -> Result<AcquiredSession> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = selected(context, path)?;
+    let path = selected(context, path, roots::identity)?;
     let state_path = path
         .parent()
         .and_then(Path::parent)

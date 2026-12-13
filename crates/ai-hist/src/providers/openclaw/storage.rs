@@ -2,6 +2,8 @@ use super::conversation::{self, Conversation};
 use super::schema::Schema;
 use super::*;
 use crate::ingest::check_capture_cancelled;
+use crate::providers::sqlite;
+pub(super) use crate::providers::sqlite::sidecar;
 use anyhow::{ensure, Context};
 use sha2::{Digest, Sha256};
 pub(super) const DATABASE: &str = "openclaw-agent.sqlite";
@@ -50,33 +52,6 @@ fn native_id<'a>(namespace: &str, id: &'a str) -> Result<&'a str> {
         .context("SESSION_SOURCE_MISMATCH: OpenClaw session not in this agent database")
 }
 
-pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-/// A WAL, shm or rollback sidecar that is present and inside the provider
-/// root. A file another connection unlinks mid-check is absent.
-fn acknowledge_sidecar(context: &AcquisitionContext<'_>, path: &Path) -> Result<bool> {
-    if !path.try_exists()? {
-        return Ok(false);
-    }
-    match context.validate(path) {
-        Ok(()) => Ok(true),
-        Err(error) if is_not_found(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-fn is_not_found(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
 /// Open one coherent read-only snapshot of an agent database. The gateway
 /// keeps it in WAL mode; a reader never checkpoints, migrates or changes it.
 pub(super) fn read<T>(
@@ -90,9 +65,7 @@ pub(super) fn read<T>(
         path.file_name().is_some_and(|n| n == DATABASE),
         "OpenClaw locator must name {DATABASE}"
     );
-    for suffix in SIDECARS {
-        acknowledge_sidecar(context, &sidecar(path, suffix))?;
-    }
+    sqlite::visit_sidecars(context, path, |_| {})?;
     let agent = agent_id(path)?;
     sqlite_snapshot(context, path, |conn| {
         let schema = schema::detect(conn, agent)?;
@@ -468,12 +441,7 @@ pub(super) fn capture(
             read_paths.push(cold::archive_path(path, &archive.name)?);
         }
     }
-    for suffix in SIDECARS {
-        let sidecar = sidecar(path, suffix);
-        if acknowledge_sidecar(context, &sidecar)? {
-            read_paths.push(sidecar);
-        }
-    }
+    sqlite::visit_sidecars(context, path, |p| read_paths.push(p))?;
     // SQLite bytes read are unknown; never report the file size.
     Ok(AcquiredSession::new(
         serde_json::to_value(conv)?,

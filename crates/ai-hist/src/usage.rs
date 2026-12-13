@@ -660,7 +660,10 @@ fn apply_grok_usage(
 
 /// Read one counter: absent and `null` are "not reported"; anything that is
 /// not a non-negative integer is an error, never a clamp.
-fn read_counter(value: Option<&Value>, field: &'static str) -> Result<Option<u64>, UsageError> {
+pub(crate) fn read_counter(
+    value: Option<&Value>,
+    field: &'static str,
+) -> Result<Option<u64>, UsageError> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value

@@ -48,15 +48,24 @@ consumer whether summing records is meaningful.
 | Mode | Sources | What one record is |
 | --- | --- | --- |
 | `per-request` | `grok` | One request — for Grok, one inference from `logs/unified.jsonl`, or one turn's `turn_completed.usage` when the log does not cover the session — reported once |
-| `per-message` | `claude` | One assistant message, **copied onto every content block of that message** |
+| `per-message` | `claude`, `opencode` | One assistant message, **copied onto every content block of that message** |
 | `cumulative-delta` | `codex` | A cumulative counter differenced into a per-request delta at parse time |
 | `context-proxy` | (none yet) | Context-window occupancy, not a billed request — never sum |
 
 A session summary may report several modes. When it does, its totals mix units
 and should be read per mode rather than as one number.
 
-`cursor` and `opencode` record no usage this crate can
-normalize; asking for one is `USAGE_UNKNOWN_SOURCE` rather than a zero.
+Asking for usage from an unsupported source such as `cursor` returns
+`USAGE_UNKNOWN_SOURCE`.
+
+### OpenCode
+
+The JSON tree and both SQLite layouts carry the assistant message's `tokens`
+object on each part. Sum requests by native message ID within a session.
+Summing event rows counts the same tokens once per part. The request view
+excludes tool result rows and rejects conflicting copies. Input and output
+stay as recorded, with `reasoning`, `cache.read`, `cache.write` and `total`
+reported separately when present.
 
 ### Claude
 

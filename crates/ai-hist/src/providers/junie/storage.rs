@@ -145,12 +145,6 @@ impl IndexData {
     }
 }
 
-pub(super) fn selected(context: &AcquisitionContext<'_>, path: &Path) -> Result<PathBuf> {
-    context.validate(path)?;
-    roots::identity(context.roots, path)?;
-    Ok(path.to_owned())
-}
-
 pub(super) fn enumerate(env: &DiscoveryEnv<'_>, limit: Option<usize>) -> Result<Vec<Candidate>> {
     env.provider_roots.ensure_provider_roots(ID)?;
     let context = AcquisitionContext::new(ID, &env.provider_roots);
@@ -226,7 +220,7 @@ fn enumerate_root(
         if !path.try_exists()? {
             continue;
         }
-        if let Err(error) = selected(context, &path) {
+        if let Err(error) = selected(context, &path, roots::identity) {
             eprintln!("Junie {}: {error:#}", path.display());
             continue;
         }
@@ -288,7 +282,7 @@ fn capture_inner(
     context: &AcquisitionContext<'_>,
     cache: Option<&IndexCache>,
 ) -> Result<AcquiredSession> {
-    let path = selected(context, path)?;
+    let path = selected(context, path, roots::identity)?;
     let sid = roots::identity(context.roots, &path)?;
     let events = context.read(&path)?;
     let (rows, partial) = format::parse(&events)?;
@@ -328,7 +322,7 @@ pub(super) fn shallow(
     path: &Path,
     cache: &IndexCache,
 ) -> Result<AcquiredSession> {
-    let path = selected(context, path)?;
+    let path = selected(context, path, roots::identity)?;
     let sid = roots::identity(context.roots, &path)?;
     let (summary, index, newly_read) = summary(context, &path, Some(cache))?;
     if newly_read && index.path.is_some() {

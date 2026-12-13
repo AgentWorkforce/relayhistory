@@ -1,10 +1,7 @@
 use super::*;
 use std::ffi::OsString;
 
-pub(super) fn resolve(home: &Path, use_env: bool) -> ResolvedProviderRoots {
-    resolve_with(home, use_env, |key| std::env::var_os(key))
-}
-fn resolve_with(
+pub(super) fn resolve_with(
     home: &Path,
     use_env: bool,
     env: impl Fn(&str) -> Option<OsString>,

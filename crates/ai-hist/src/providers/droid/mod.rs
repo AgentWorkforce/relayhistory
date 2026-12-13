@@ -1,11 +1,11 @@
 //! Passive Droid v2 JSONL history. No agent process, configuration or model access.
+use super::acquisition::{prefix, HEAD_LIMIT};
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
 use crate::sources::catalog::{Discovery, Fixtures, Hydration, LocalSource, Relationships};
 use crate::EvidenceKind;
 use anyhow::Context;
-use std::io::Read;
 mod blocks;
 mod format;
 mod normalize;
@@ -15,7 +15,6 @@ mod tests;
 
 const ID: &str = "droid";
 const UNAVAILABLE_STAMP: &str = "droid_stamp_unavailable";
-const HEAD_LIMIT: u64 = 64 * 1024;
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
     id: ID,
     discovery: Discovery::Provider(|| Box::new(Provider)),
@@ -48,14 +47,6 @@ fn resolve_roots(home: &Path, _: bool) -> Vec<PathBuf> {
     vec![home.join(".factory/sessions")]
 }
 
-fn prefix(context: &AcquisitionContext<'_>, path: &Path) -> Result<Vec<u8>> {
-    context.validate(path)?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(HEAD_LIMIT)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
 struct Provider;
 impl ShallowSessionProvider for Provider {
     fn source(&self) -> &'static str {

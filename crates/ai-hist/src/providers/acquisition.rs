@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// Provider-owned roots, required before opening any primary or sidecar data.
@@ -23,6 +24,75 @@ impl<'a> AcquisitionContext<'a> {
     }
 }
 
+pub(super) const HEAD_LIMIT: u64 = 64 * 1024;
+pub(super) fn prefix(context: &AcquisitionContext<'_>, path: &Path) -> Result<Vec<u8>> {
+    context.validate(path)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(HEAD_LIMIT)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn read_window(
+    context: &AcquisitionContext<'_>,
+    path: &Path,
+    head_limit: u64,
+    tail_limit: u64,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    context.validate(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut head = Vec::new();
+    (&mut file).take(head_limit).read_to_end(&mut head)?;
+    let mut tail = Vec::new();
+    if len > head_limit {
+        file.seek(std::io::SeekFrom::Start(
+            len.saturating_sub(tail_limit).max(head_limit),
+        ))?;
+        file.take(tail_limit).read_to_end(&mut tail)?;
+    }
+    Ok((head, tail))
+}
+
+pub(super) fn expand(home: &Path, value: &str) -> PathBuf {
+    if value == "~" {
+        home.into()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(value)
+    }
+}
+
+pub(super) fn selected(
+    context: &AcquisitionContext<'_>,
+    path: &Path,
+    identity: impl FnOnce(&crate::ProviderRoots, &Path) -> Result<String>,
+) -> Result<PathBuf> {
+    context.validate(path)?;
+    identity(context.roots, path)?;
+    Ok(path.to_owned())
+}
+
+pub(super) fn jsonl_snapshot(
+    path: &Path,
+    context: &AcquisitionContext<'_>,
+    parse: impl FnOnce(&[u8], bool) -> Result<Vec<Value>>,
+) -> Result<AcquiredSession> {
+    let bytes = context.read(path)?;
+    let entries = parse(&bytes, false)?;
+    let records = entries.len() as i64;
+    // Preserve the entire trailing fragment in the stamp, without normalizing it.
+    let tail = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+    Ok(AcquiredSession::new(
+        serde_json::json!({"entries":entries,"tail":tail}),
+        bytes.len() as i64,
+        records,
+        vec![path.into()],
+    ))
+}
+
 /// Immutable provider evidence captured together with its content stamp.
 /// The selected parser consumes this payload, never reopens a newer source.
 #[derive(Debug)]
@@ -33,6 +103,7 @@ pub(crate) struct AcquiredSession {
     pub records: i64,
     pub read_paths: Vec<PathBuf>,
 }
+
 impl AcquiredSession {
     pub fn new(payload: Value, bytes: i64, records: i64, read_paths: Vec<PathBuf>) -> Self {
         // `Value`'s `Display` is the same compact encoding as `to_vec`, and
