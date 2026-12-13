@@ -25,7 +25,7 @@ rust_roots = ["crates/ai-hist-cli/src", "crates/ai-hist-napi/src", "crates/ai-hi
 [baseline.file_loc]
 "crates/ai-hist-napi/src/lib.rs" = 1974
 "crates/ai-hist/src/change_feed.rs" = 1172
-"crates/ai-hist/src/discover.rs" = 2624
+"crates/ai-hist/src/discover.rs" = 2606
 "crates/ai-hist/src/ingest.rs" = 8027
 "crates/ai-hist/src/ingest/devin.rs" = 808
 "crates/ai-hist/src/ingest/hydrate.rs" = 3207
