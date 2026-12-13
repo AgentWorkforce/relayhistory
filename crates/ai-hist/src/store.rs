@@ -36,6 +36,7 @@ mod user_turn_page;
 use crate::ingest::evidence_reconcile::{record_history_presence, record_marker_presence};
 pub(crate) use event_row::row_to_session_event;
 use schema_check::schema_has_required_indexes;
+pub(crate) use schema_check::{session_read_current, Schema};
 use user_turn_page::UserTurnHeader;
 
 pub use crate::relationship_graph::{
@@ -812,19 +813,6 @@ fn retired_capture_objects() -> Vec<(&'static str, String)> {
 /// The marker [`retire_export_capture`] records.
 const EXPORT_CAPTURE_RETIRED: &str = "export_capture_retired_v1";
 
-/// Whether any [`retired_capture_objects`] entry still exists: a database an
-/// earlier release opened, before or after this one retired its capture.
-fn retired_capture_present(conn: &Connection) -> Result<bool> {
-    let mut object =
-        conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1")?;
-    for (kind, name) in retired_capture_objects() {
-        if object.exists(params![kind, name])? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Drop every [`retired_capture_objects`] entry and record
 /// [`EXPORT_CAPTURE_RETIRED`]. Idempotent: it drops only what exists, so a
 /// database an earlier release re-armed is retired again on its next
@@ -927,30 +915,28 @@ const REQUIRED_SCHEMA_MIGRATIONS: &[&str] = &[
 /// first search instead of a silent migration. Callers fall back to a writable
 /// open (which migrates) when this returns false.
 pub fn schema_is_current(conn: &Connection) -> Result<bool> {
-    Ok(schema_check::writable_schema_is_current(conn)?
-        && crate::observations::schema_is_current(conn)?
-        && crate::change_feed::schema_is_current(conn)?)
+    Schema::check(conn, |schema| schema.writable_current(conn))
 }
 
 /// Whether read-only APIs can safely and efficiently query this database.
 pub fn schema_is_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_SCOPE_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_SCOPE_READ_INDEXES])
 }
 
 /// Whether the cache-only catalog can use its sort-free query plans.
 pub fn schema_is_catalog_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_CATALOG_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_CATALOG_READ_INDEXES])
 }
 
 /// Whether the identity listing can seek the catalog in `(source,
 /// session_id)` order.
 pub fn schema_is_identity_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_IDENTITY_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_IDENTITY_READ_INDEXES])
 }
 
 /// Whether bounded event pagination has both source-scoped and source-less indexes.
 pub fn schema_is_event_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_EVENT_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_EVENT_READ_INDEXES])
 }
 
 /// Whether a user-turn page can seek one session's rows for a message id.
@@ -959,39 +945,33 @@ pub fn schema_is_event_read_current(conn: &Connection) -> Result<bool> {
 /// The native turn-page read uses this guard to migrate when it can,
 /// without refusing an event or usage read of the same database.
 pub fn schema_is_user_turn_read_current(conn: &Connection) -> Result<bool> {
-    Ok(schema_is_event_read_current(conn)?
-        && schema_has_required_indexes(conn, &[USER_TURN_MESSAGE_INDEX])?)
+    schema_has_required_indexes(
+        conn,
+        &[REQUIRED_EVENT_READ_INDEXES, &[USER_TURN_MESSAGE_INDEX]],
+    )
 }
 
 /// Whether delegation-topology reads can use their indexed parent and child
 /// lookups over the v2 `session_relationships` shape.
 pub fn schema_is_relationship_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_RELATIONSHIP_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_RELATIONSHIP_READ_INDEXES])
 }
 
 /// Whether bounded tool call, file edit and marker pagination has its page
 /// indexes.
 pub fn schema_is_evidence_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_EVIDENCE_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_EVIDENCE_READ_INDEXES])
 }
 
 /// Whether per-request usage reads can be served: the `session_requests` view
 /// has to exist, and the grouped scan behind it rides the same session-scoped
 /// event indexes as the event page.
 pub fn schema_is_usage_read_current(conn: &Connection) -> Result<bool> {
-    schema_has_required_indexes(conn, REQUIRED_EVENT_READ_INDEXES)
+    schema_has_required_indexes(conn, &[REQUIRED_EVENT_READ_INDEXES])
 }
 
-/// Whether any [`RETIRED_INDEXES`] entry still exists.
-fn retired_indexes_present(conn: &Connection) -> Result<bool> {
-    let mut index =
-        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1")?;
-    for name in RETIRED_INDEXES {
-        if index.exists([name])? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+fn retired_indexes_present(schema: &Schema) -> bool {
+    RETIRED_INDEXES.iter().any(|name| schema.has("index", name))
 }
 
 /// Open the database for reading only.
@@ -1028,10 +1008,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 /// Whether [`init_db`] has migration work to do on this database. A leftover
 /// retired index counts as outstanding work: its DROP is a real write.
 fn needs_migration(conn: &Connection) -> Result<bool> {
-    Ok(!schema_is_current(conn)?
-        || retired_indexes_present(conn)?
-        || retired_capture_present(conn)?
-        || crate::ingest::standalone_records_migration_pending(conn)?)
+    Schema::check(conn, |schema| {
+        Ok(!schema.writable_current(conn)?
+            || retired_indexes_present(schema)
+            || retired_capture_objects()
+                .iter()
+                .any(|(kind, name)| schema.has(kind, name))
+            || !schema.migrated(crate::ingest::STANDALONE_RECORDS_MIGRATION))
+    })
 }
 
 /// A schema migration an open in this process runs on an existing database.
@@ -7089,10 +7073,10 @@ mod tests {
         conn.execute("CREATE INDEX idx_sessions_cwd ON sessions(cwd)", [])
             .unwrap();
         assert!(schema_is_current(&conn).unwrap());
-        assert!(retired_indexes_present(&conn).unwrap());
+        assert!(Schema::check(&conn, |schema| Ok(retired_indexes_present(schema))).unwrap());
 
         init_db(&conn).unwrap();
-        assert!(!retired_indexes_present(&conn).unwrap());
+        assert!(!Schema::check(&conn, |schema| Ok(retired_indexes_present(schema))).unwrap());
     }
 
     /// `session_markers` has to reach a database written before it existed,

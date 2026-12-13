@@ -26,16 +26,12 @@ rust_roots = ["crates/ai-hist-cli/src", "crates/ai-hist-napi/src", "crates/ai-hi
 "crates/ai-hist-napi/src/lib.rs" = 1974
 "crates/ai-hist/src/change_feed.rs" = 1172
 "crates/ai-hist/src/discover.rs" = 2624
-"crates/ai-hist/src/ingest.rs" = 8027
+"crates/ai-hist/src/ingest.rs" = 8001
 "crates/ai-hist/src/ingest/devin.rs" = 808
 "crates/ai-hist/src/ingest/hydrate.rs" = 3207
 "crates/ai-hist/src/ingest/opencode.rs" = 854
-"crates/ai-hist/src/session_store.rs" = 1609
-"crates/ai-hist/src/store.rs" = 2948
+"crates/ai-hist/src/session_store.rs" = 1603
+"crates/ai-hist/src/store.rs" = 2936
 
 [baseline.cyclomatic]
-"crates/ai-hist/src/source_intake.rs::apply_normalized" = 41
 "crates/ai-hist/src/store.rs::init_db_locked" = 68
-
-[baseline.cognitive]
-"crates/ai-hist/src/source_intake.rs::apply_normalized" = 29

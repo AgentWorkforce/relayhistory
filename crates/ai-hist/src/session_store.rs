@@ -53,11 +53,9 @@ use crate::remote::SourceConnectorSelection;
 use crate::session_usage::{session_requests_all, SessionRequest, SessionUsageSummary};
 use crate::source_evidence::EvidenceKind;
 use crate::store::{
-    open_db, open_db_readonly, prompt_hash, schema_is_event_read_current,
-    schema_is_evidence_read_current, schema_is_relationship_read_current,
-    schema_is_usage_read_current, session_events_sized, session_file_edits, session_prompts_sized,
-    session_tool_calls, session_user_turns_all, PromptRow, SessionEvent, SessionFileEdit,
-    SessionScope, SessionToolCall, SessionUserTurn,
+    open_db, open_db_readonly, prompt_hash, session_events_sized, session_file_edits,
+    session_prompts_sized, session_read_current, session_tool_calls, session_user_turns_all,
+    PromptRow, SessionEvent, SessionFileEdit, SessionScope, SessionToolCall, SessionUserTurn,
 };
 use crate::usage::{normalize_usage_str, source_accounting, NormalizedUsage, UsageAccounting};
 use crate::usage_snapshot::{self, UsageSnapshot};
@@ -616,11 +614,7 @@ impl SessionStore {
         let readers = if opts.read_only {
             let conn = open_db_readonly(&db_path)
                 .map_err(|error| Error::DatabaseOpen(format!("{error:#}")))?;
-            let current = schema_is_event_read_current(&conn)
-                .and_then(|ok| Ok(ok && schema_is_evidence_read_current(&conn)?))
-                .and_then(|ok| Ok(ok && schema_is_relationship_read_current(&conn)?))
-                .and_then(|ok| Ok(ok && schema_is_usage_read_current(&conn)?))
-                .map_err(Error::query)?;
+            let current = session_read_current(&conn).map_err(Error::query)?;
             if !current {
                 return Err(Error::stale_schema(&db_path, "session-evidence"));
             }

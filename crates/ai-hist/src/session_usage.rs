@@ -16,7 +16,9 @@
 use crate::store::SessionToolCall;
 use crate::usage::{normalize_usage_str, NormalizedUsage, UsageAccounting};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -122,7 +124,8 @@ GROUP BY e.source, e.session_id, CASE
 /// splitting one Claude turn into a request per content block — silently,
 /// reporting a well-formed total several times too large. So a stale view is
 /// outstanding migration work, not a cosmetic difference.
-pub(crate) fn session_requests_view_is_current(conn: &Connection) -> Result<bool> {
+#[cfg(test)]
+fn session_requests_view_is_current(conn: &Connection) -> Result<bool> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'session_requests'",

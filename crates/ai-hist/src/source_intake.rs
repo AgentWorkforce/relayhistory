@@ -86,8 +86,8 @@ pub struct ApplyEvidenceRequest {
     #[serde(flatten)]
     pub evidence: NormalizedSourceEvidence,
 }
-pub fn apply_source_evidence(mut request: ApplyEvidenceRequest) -> Result<HydrateSessionResult> {
-    validate(&request.key, &mut request.evidence)?;
+pub fn apply_source_evidence(request: ApplyEvidenceRequest) -> Result<HydrateSessionResult> {
+    let validated = ValidatedEvidence::new(&request.key, request.evidence)?;
     ensure!(
         !request.expected_revision.is_empty(),
         "INVALID_ARGUMENT: expected_revision is required"
@@ -98,26 +98,36 @@ pub fn apply_source_evidence(mut request: ApplyEvidenceRequest) -> Result<Hydrat
         "SESSION_NOT_FOUND: source observation is missing"
     );
     let mut conn = open_db(&path)?;
-    apply_normalized(
+    apply_validated(
         &mut conn,
-        &request.key,
+        validated,
         &request.expected_revision,
-        request.evidence,
         request.include_related.unwrap_or(true),
         Instant::now(),
     )
 }
-fn validate(key: &ObservationKey, evidence: &mut NormalizedSourceEvidence) -> Result<()> {
-    ensure!(
-        evidence.source_bytes >= 0,
-        "INVALID_ARGUMENT: negative source_bytes"
-    );
-    ensure!(
-        !evidence.source_stamp.is_empty(),
-        "INVALID_ARGUMENT: source_stamp is required"
-    );
-    source_evidence::validate_records(key, &evidence.covered_kinds, &mut evidence.records)
+
+/// Keep the observation identity paired with the records validated against it.
+struct ValidatedEvidence<'a> {
+    key: &'a ObservationKey,
+    evidence: NormalizedSourceEvidence,
 }
+
+impl<'a> ValidatedEvidence<'a> {
+    fn new(key: &'a ObservationKey, mut evidence: NormalizedSourceEvidence) -> Result<Self> {
+        ensure!(
+            evidence.source_bytes >= 0,
+            "INVALID_ARGUMENT: negative source_bytes"
+        );
+        ensure!(
+            !evidence.source_stamp.is_empty(),
+            "INVALID_ARGUMENT: source_stamp is required"
+        );
+        source_evidence::validate_records(key, &evidence.covered_kinds, &mut evidence.records)?;
+        Ok(Self { key, evidence })
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct ManagedRecord {
     record: EvidenceRecord,
@@ -188,11 +198,27 @@ pub(crate) fn apply_normalized(
     conn: &mut Connection,
     key: &ObservationKey,
     expected: &str,
-    mut evidence: NormalizedSourceEvidence,
+    evidence: NormalizedSourceEvidence,
     include_related: bool,
     started: Instant,
 ) -> Result<HydrateSessionResult> {
-    validate(key, &mut evidence)?;
+    apply_validated(
+        conn,
+        ValidatedEvidence::new(key, evidence)?,
+        expected,
+        include_related,
+        started,
+    )
+}
+
+fn apply_validated(
+    conn: &mut Connection,
+    validated: ValidatedEvidence<'_>,
+    expected: &str,
+    include_related: bool,
+    started: Instant,
+) -> Result<HydrateSessionResult> {
+    let ValidatedEvidence { key, mut evidence } = validated;
     // Plugin intake is an acquisition pass like any other, and it is the one
     // that most often runs in a process that never exits. The Node addon
     // serves request after request from one long-lived host, so without a
@@ -229,7 +255,8 @@ pub(crate) fn apply_normalized(
             .records
             .retain(|record| record.kind != EvidenceKind::Relationship);
     }
-    let (_claude_write, tx) = crate::ingest::claude_write_fence::begin_transaction(conn, &key.source)?;
+    let (_claude_write, tx) =
+        crate::ingest::claude_write_fence::begin_transaction(conn, &key.source)?;
     ensure!(
         observations::revision(&tx, key)?.as_deref() == Some(expected),
         "SOURCE_REVISION_CONFLICT: source observation changed during acquisition"
@@ -241,85 +268,7 @@ pub(crate) fn apply_normalized(
         "CONNECTOR_NOT_CONFIGURED: selected observation is withdrawn"
     );
     let previous = observations::checkpoint(&tx, key)?;
-    let mut snapshots = BTreeMap::new();
-    let mut ambiguous_local = false;
-    for observed in observations::list(&tx, &key.source, &key.session_id)? {
-        let snapshot = read_snapshot(&tx, &observed.key)?;
-        // Direct local parsers and legacy rows do not yet prove per-record
-        // ownership. Preserve canonical rows, even if byte-identical to remote
-        // evidence, while retaining each remote snapshot separately.
-        ambiguous_local |=
-            observed.key.location == SessionLocation::Local && snapshot.covered_kinds.is_empty();
-        let snapshot = retirement::restore_management(&tx, &observed.key, snapshot)?;
-        snapshots.insert(owner(&observed.key), snapshot);
-    }
-    let previous_winners = retirement::previous_winners(&tx, &snapshots)?;
-    let mut revoked = observations::protected_canonical_evidence(&tx, key)?;
-    for (identity, record) in previous_winners {
-        if (ambiguous_local && record.exists(&tx)?) || !record.matches_canonical(&tx)? {
-            observations::protect_canonical_evidence(&tx, key, &identity)?;
-            revoked.insert(identity);
-        }
-    }
-    // Apply canonical protection only to this reconciliation view. Other
-    // connectors retain their exact acquired snapshot and revision fence.
-    for snapshot in snapshots.values_mut() {
-        for item in &mut snapshot.records {
-            if revoked.contains(&item.record.identity()) {
-                item.managed = false;
-            }
-        }
-    }
-    let mut previously_managed = BTreeMap::new();
-    for snapshot in snapshots.values() {
-        for item in &snapshot.records {
-            if item.managed {
-                previously_managed.insert(item.record.identity(), item.record.clone());
-            }
-        }
-    }
-    let mut own = snapshots.remove(&owner(key)).unwrap_or_default();
-    let prior_records = own.records.clone();
-    let prior_kinds = own.acquired_kinds.take();
-    own.format = "records".into();
-    own.records
-        .retain(|item| !evidence.covered_kinds.contains(&item.record.kind));
-    let mut kinds: BTreeSet<_> = own.covered_kinds.into_iter().collect();
-    kinds.extend(evidence.covered_kinds.iter().copied());
-    own.covered_kinds = kinds.into_iter().collect();
-    for record in &evidence.records {
-        let managed = retirement::management_allowed(
-            &tx, record, &prior_records, &revoked, &previously_managed,
-        )?;
-        own.records.push(ManagedRecord {
-            record: record.clone(),
-            managed,
-        });
-    }
-    own.records
-        .sort_by_cached_key(|item| item.record.identity());
-    // Coverage is part of the result, not just bookkeeping: an acquisition that
-    // covers a different set from the last one changes the capability even when
-    // it adds or removes no row. Compared against the *last acquisition's* set
-    // rather than the accumulated one, which only grows and so can only ever
-    // notice widening -- a later narrowing pass would report `partial` while
-    // calling itself `unchanged`, and a consumer that skips work on `unchanged`
-    // would keep the earlier `full` ranking. A snapshot written before this
-    // field existed has no previous set to compare, so it is not unchanged.
-    own.acquired_kinds = Some(evidence.covered_kinds.clone());
-    let unchanged = own.records == prior_records
-        && prior_kinds.as_deref() == Some(evidence.covered_kinds.as_slice())
-        && previous.as_ref().is_some_and(|checkpoint| {
-            checkpoint.source_stamp.as_deref() == Some(&evidence.source_stamp)
-        });
-    observations::save_evidence(&tx, key, &serde_json::to_value(&own)?)?;
-    // The accumulated set models what this connector's snapshot as a whole
-    // still asserts, which is what the stored `discovery_state` is about: an
-    // acquisition that did not cover a kind does not withdraw the records an
-    // earlier one contributed.
-    let full = FULL_SESSION_KINDS
-        .iter()
-        .all(|kind| own.covered_kinds.contains(kind));
+    let (full, unchanged) = reconcile_snapshot(&tx, key, &evidence, previous.as_ref())?;
     // The result's `coverage` is a different question: what *this* acquisition
     // examined. Reporting the accumulated set would let a later
     // `include_related: false` snapshot inherit `relationship` from an earlier
@@ -334,8 +283,6 @@ pub(crate) fn apply_normalized(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    snapshots.insert(owner(key), own);
-    event_order::apply_union(&tx, key, &snapshots, &previously_managed)?;
     crate::hydrate::save_observation_progress(
         &tx,
         &observation,
@@ -403,6 +350,70 @@ pub(crate) fn apply_normalized(
             diagnostic_message: "selected source snapshot committed",
         },
     )
+}
+
+/// Reconcile the connector's snapshot against every retained observation.
+/// Return accumulated full coverage and whether this acquisition was unchanged.
+fn reconcile_snapshot(
+    tx: &Connection,
+    key: &ObservationKey,
+    evidence: &NormalizedSourceEvidence,
+    previous: Option<&ObservationCheckpoint>,
+) -> Result<(bool, bool)> {
+    let retirement::PriorEvidence {
+        mut snapshots,
+        revoked,
+        previously_managed,
+    } = retirement::prior_evidence(tx, key)?;
+    let mut own = snapshots.remove(&owner(key)).unwrap_or_default();
+    let prior_records = own.records.clone();
+    let prior_kinds = own.acquired_kinds.take();
+    own.format = "records".into();
+    own.records
+        .retain(|item| !evidence.covered_kinds.contains(&item.record.kind));
+    let mut kinds: BTreeSet<_> = own.covered_kinds.into_iter().collect();
+    kinds.extend(evidence.covered_kinds.iter().copied());
+    own.covered_kinds = kinds.into_iter().collect();
+    for record in &evidence.records {
+        let managed = retirement::management_allowed(
+            tx,
+            record,
+            &prior_records,
+            &revoked,
+            &previously_managed,
+        )?;
+        own.records.push(ManagedRecord {
+            record: record.clone(),
+            managed,
+        });
+    }
+    own.records
+        .sort_by_cached_key(|item| item.record.identity());
+    // Coverage is part of the result, not just bookkeeping: an acquisition that
+    // covers a different set from the last one changes the capability even when
+    // it adds or removes no row. Compared against the *last acquisition's* set
+    // rather than the accumulated one, which only grows and so can only ever
+    // notice widening -- a later narrowing pass would report `partial` while
+    // calling itself `unchanged`, and a consumer that skips work on `unchanged`
+    // would keep the earlier `full` ranking. A snapshot written before this
+    // field existed has no previous set to compare, so it is not unchanged.
+    own.acquired_kinds = Some(evidence.covered_kinds.clone());
+    let unchanged = own.records == prior_records
+        && prior_kinds.as_deref() == Some(evidence.covered_kinds.as_slice())
+        && previous.is_some_and(|checkpoint| {
+            checkpoint.source_stamp.as_deref() == Some(&evidence.source_stamp)
+        });
+    observations::save_evidence(tx, key, &serde_json::to_value(&own)?)?;
+    // The accumulated set models what this connector's snapshot as a whole
+    // still asserts, which is what the stored `discovery_state` is about: an
+    // acquisition that did not cover a kind does not withdraw the records an
+    // earlier one contributed.
+    let full = FULL_SESSION_KINDS
+        .iter()
+        .all(|kind| own.covered_kinds.contains(kind));
+    snapshots.insert(owner(key), own);
+    event_order::apply_union(tx, key, &snapshots, &previously_managed)?;
+    Ok((full, unchanged))
 }
 
 /// One acquired catalog row, with a separate opaque handle for subsequent reads.

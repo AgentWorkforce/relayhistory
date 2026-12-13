@@ -1,6 +1,6 @@
 //! Whether a local hydration reads a session's evidence back.
 
-use super::Key;
+use super::{Key, Selection};
 use crate::ingest::check_capture_cancelled;
 use crate::ProviderRoots;
 use rusqlite::{params, Connection};
@@ -47,6 +47,104 @@ impl Family {
         Ok(family)
     }
 
+    /// Follow only the edges recovery can use. Descend through uncatalogued
+    /// children, then walk back up from *each* target (including shared
+    /// children) to the first catalogued ancestor on each path.
+    pub(super) fn named(conn: &Connection, named: BTreeSet<Key>) -> anyhow::Result<Selection> {
+        let snapshot = crate::store::read_snapshot_if_autocommit(conn)?;
+        let mut family = Self::default();
+        let mut catalog = HashSet::new();
+        let scope = Self::descendants(conn, named, &mut catalog)?;
+        family.load_ancestors(conn, &scope, &mut catalog)?;
+        if let Some(tx) = snapshot {
+            tx.commit()?;
+        }
+        Ok(Selection {
+            family,
+            catalog,
+            scope,
+        })
+    }
+
+    fn descendants(
+        conn: &Connection,
+        mut reached: BTreeSet<Key>,
+        catalog: &mut HashSet<Key>,
+    ) -> anyhow::Result<BTreeSet<Key>> {
+        let mut lookup = conn.prepare("SELECT 1 FROM sessions WHERE source=? AND session_id=?")?;
+        let mut children = conn.prepare(
+            "SELECT child_session_id FROM session_relationships INDEXED BY idx_session_relationships_parent
+             WHERE source=? AND parent_session_id=? AND relationship=? AND child_session_id IS NOT NULL"
+        )?;
+        let mut frontier: Vec<_> = reached.iter().cloned().collect();
+        while let Some(parent) = frontier.pop() {
+            check_capture_cancelled()?;
+            if lookup.exists([&parent.0, &parent.1])? {
+                catalog.insert(parent.clone());
+            }
+            let mut rows = children.query(params![
+                parent.0,
+                parent.1,
+                crate::relationships::RELATIONSHIP_DELEGATED
+            ])?;
+            while let Some(row) = rows.next()? {
+                let child = (parent.0.clone(), row.get::<_, String>(0)?);
+                if reached.contains(&child) || lookup.exists([&child.0, &child.1])? {
+                    continue;
+                }
+                reached.insert(child.clone());
+                frontier.push(child);
+            }
+        }
+        Ok(reached)
+    }
+
+    fn load_ancestors(
+        &mut self,
+        conn: &Connection,
+        scope: &BTreeSet<Key>,
+        catalog: &mut HashSet<Key>,
+    ) -> anyhow::Result<()> {
+        let mut parents = conn.prepare(
+            "SELECT r.parent_session_id,r.evidence_locator,s.session_id IS NOT NULL
+             FROM session_relationships r LEFT JOIN sessions s
+             ON s.source=r.source AND s.session_id=r.parent_session_id
+             WHERE r.source=? AND r.child_session_id=? AND r.relationship=?",
+        )?;
+        let mut reached = scope.clone();
+        let mut frontier: Vec<_> = reached.iter().cloned().collect();
+        while let Some(child) = frontier.pop() {
+            check_capture_cancelled()?;
+            let mut rows = parents.query(params![
+                child.0,
+                child.1,
+                crate::relationships::RELATIONSHIP_DELEGATED
+            ])?;
+            while let Some(row) = rows.next()? {
+                let parent = (child.0.clone(), row.get::<_, String>(0)?);
+                if parent == child {
+                    continue;
+                }
+                if let Some(locator) = row.get::<_, Option<String>>(1)? {
+                    self.locators
+                        .entry(child.clone())
+                        .or_default()
+                        .push(locator);
+                }
+                self.parents
+                    .entry(child.clone())
+                    .or_default()
+                    .push(parent.clone());
+                if row.get::<_, bool>(2)? {
+                    catalog.insert(parent);
+                } else if reached.insert(parent.clone()) {
+                    frontier.push(parent);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The nearest catalogued ancestors of `key`: up through its parents,
     /// stopping on each path at the first catalogued session.
     pub(super) fn catalogued_ancestors(&self, key: &Key, catalog: &HashSet<Key>) -> Vec<Key> {
@@ -68,19 +166,13 @@ impl Family {
         found
     }
 
-    /// `start` and every descendant reached through children `descend`
-    /// admits.
-    pub(super) fn closure(
-        &self,
-        start: BTreeSet<Key>,
-        descend: impl Fn(&Key) -> bool,
-    ) -> BTreeSet<Key> {
+    /// Include all descendants in the keep set for AllExcept.
+    pub(super) fn closure(&self, start: BTreeSet<Key>) -> BTreeSet<Key> {
         let mut reached = start;
         let mut frontier: Vec<Key> = reached.iter().cloned().collect();
         while let Some(node) = frontier.pop() {
             for child in self.children.get(&node).into_iter().flatten() {
-                if !reached.contains(child) && descend(child) {
-                    reached.insert(child.clone());
+                if reached.insert(child.clone()) {
                     frontier.push(child.clone());
                 }
             }
@@ -169,7 +261,11 @@ impl<'a> Recovery<'a> {
             roots,
             family,
             catalog,
-            transcripts: claude_transcripts(conn)?,
+            transcripts: if catalog.iter().any(|(source, _)| source == "claude") {
+                claude_transcripts(conn)?
+            } else {
+                HashMap::new()
+            },
             probe: crate::ingest::hydrate::HydrationProbe::default(),
             reads: HashMap::new(),
         })

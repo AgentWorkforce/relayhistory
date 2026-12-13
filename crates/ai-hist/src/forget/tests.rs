@@ -323,3 +323,29 @@ fn plan_only_tracks_vouching_local_ancestors_not_unrelated_remote_parents() {
         0
     );
 }
+
+#[test]
+fn named_plan_seeks_only_the_target_family() -> anyhow::Result<()> {
+    let conn = Connection::open_in_memory()?;
+    crate::init_db(&conn)?;
+    conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+      INSERT INTO sessions(source,session_id) SELECT 'codex',i FROM n;
+      INSERT INTO session_relationships(source,parent_session_id,child_session_id,relationship_uid,relationship,identity_status,evidence_kind,created_ms,updated_ms)
+      SELECT source,session_id,'child-'||session_id,session_id,'delegated','observed','sidecar',1,1 FROM sessions;")?;
+    let target = ("codex".to_owned(), "999".to_owned());
+    let named = BTreeSet::from([target.clone()]);
+    // A full scan of either table exceeds this instruction budget.
+    conn.progress_handler(1500, Some(|| true));
+    let Selection {
+        family,
+        catalog,
+        scope,
+    } = select_scope(&conn, named, false)?;
+    assert_eq!(catalog, HashSet::from([target.clone()]));
+    assert_eq!(family.parents.len(), 1);
+    assert_eq!(
+        scope,
+        BTreeSet::from([target, ("codex".into(), "child-999".into())])
+    );
+    Ok(())
+}

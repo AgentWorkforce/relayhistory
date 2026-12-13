@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::Result;
 use rusqlite::Connection;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Columns [`super::init_db`] adds to `sessions` after the original DDL. The shallow
 /// session catalog (`ai-hist sessions list` / `discover`) reads every one of
@@ -39,45 +39,133 @@ pub(super) const REQUIRED_SESSIONS_COLUMNS: &[&str] = &[
     "lifecycle_json",
 ];
 
-/// Whether the schema has every table, trigger, migration and column the
-/// current version adds, plus `required_indexes`.
-pub(super) fn schema_has_required_indexes(
-    conn: &Connection,
-    required_indexes: &[&str],
-) -> Result<bool> {
-    let mut table = conn.prepare("SELECT 1 FROM sqlite_master WHERE name = ? LIMIT 1")?;
-    if !all_exist(&mut table, REQUIRED_TABLES)? || !all_exist(&mut table, REQUIRED_TRIGGERS)? {
-        return Ok(false);
-    }
-    // A view is a query shape, not a row set: it can be present and still be
-    // derived from a column set the table no longer has, which is why this
-    // asks whether it is *current* rather than whether it exists.
-    if !crate::session_usage::session_requests_view_is_current(conn)? {
-        return Ok(false);
-    }
-    let mut migration = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ? LIMIT 1")?;
-    if !all_exist(&mut migration, REQUIRED_SCHEMA_MIGRATIONS)? || !required_columns_exist(conn)? {
-        return Ok(false);
-    }
-    let mut index =
-        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1")?;
-    if !all_exist(&mut index, required_indexes)? {
-        return Ok(false);
-    }
-    // Rows or tables a retired source left behind are a pending migration
-    // too: a read served before it would list sessions under a source this
-    // build cannot name.
-    Ok(!super::retired_sources::retired_sources_present(conn)?)
+/// A single validation pass. Never carry this across opens, or from the
+/// optimistic check into the check under the migration lock.
+#[derive(Default)]
+pub(crate) struct Schema {
+    tables: HashSet<String>,
+    indexes: HashSet<String>,
+    triggers: HashMap<String, String>,
+    views: HashMap<String, String>,
+    migrations: HashSet<String>,
 }
 
-/// Whether `lookup`, a one-parameter existence query, finds every name.
-fn all_exist(lookup: &mut rusqlite::Statement<'_>, names: &[&str]) -> Result<bool> {
-    for name in names {
-        if !lookup.exists([*name])? {
-            return Ok(false);
+impl Schema {
+    fn load(conn: &Connection) -> Result<Self> {
+        let mut schema = Self::default();
+        let mut stmt = conn.prepare(
+            "SELECT type, name, CASE WHEN type IN ('view','trigger') THEN sql END FROM sqlite_master"
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            schema.insert(row)?;
+        }
+        if schema.tables.contains("schema_migrations") {
+            schema.migrations = conn
+                .prepare("SELECT name FROM schema_migrations WHERE name IS NOT NULL")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(schema)
+    }
+
+    fn insert(&mut self, row: &rusqlite::Row<'_>) -> Result<()> {
+        let name = row.get(1)?;
+        match row.get_ref(0)?.as_str()? {
+            "table" => {
+                self.tables.insert(name);
+            }
+            "index" => {
+                self.indexes.insert(name);
+            }
+            "trigger" => {
+                self.triggers
+                    .insert(name, row.get::<_, Option<String>>(2)?.unwrap_or_default());
+            }
+            "view" => {
+                self.views
+                    .insert(name, row.get::<_, Option<String>>(2)?.unwrap_or_default());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        conn: &Connection,
+        validate: impl FnOnce(&Self) -> Result<bool>,
+    ) -> Result<bool> {
+        let tx = super::read_snapshot_if_autocommit(conn)?;
+        let result = validate(&Self::load(conn)?)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn has(&self, kind: &str, name: &str) -> bool {
+        match kind {
+            "table" => self.tables.contains(name),
+            "index" => self.indexes.contains(name),
+            "trigger" => self.triggers.contains_key(name),
+            _ => false,
         }
     }
-    Ok(true)
+
+    pub(crate) fn migrated(&self, name: &str) -> bool {
+        self.migrations.contains(name)
+    }
+
+    pub(crate) fn trigger_has(&self, name: &str, guard: &str) -> bool {
+        self.triggers
+            .get(name)
+            .is_some_and(|sql| sql.contains(guard))
+    }
+
+    fn core_current(&self, conn: &Connection, indexes: &[&[&str]]) -> Result<bool> {
+        Ok(
+            REQUIRED_TABLES.iter().all(|name| self.tables.contains(*name))
+            && REQUIRED_TRIGGERS.iter().all(|name| self.triggers.contains_key(*name))
+            // The stored grouping key must match the current view exactly.
+            && self.views.get("session_requests").map(String::as_str) == Some(crate::session_usage::SESSION_REQUESTS_VIEW_DDL)
+            && REQUIRED_SCHEMA_MIGRATIONS.iter().all(|name| self.migrated(name))
+            && indexes.iter().all(|group| group.iter().all(|name| self.indexes.contains(*name)))
+            && required_columns_exist(conn)?
+            && !super::retired_sources::retired_sources_present(conn, self)?,
+        )
+    }
+
+    pub(super) fn writable_current(&self, conn: &Connection) -> Result<bool> {
+        Ok(self.core_current(conn, &[super::REQUIRED_INDEXES])?
+            && [
+                "store_settings",
+                "retention_consumers",
+                "retention_sweep",
+                "retention_pending",
+                "retention_changes",
+            ]
+            .iter()
+            .all(|name| self.tables.contains(*name))
+            && crate::retention::indexes_current(&self.indexes)
+            && crate::observations::schema_current_in(conn, self)?
+            && crate::change_feed::current_in(conn, self)?)
+    }
+}
+
+pub(super) fn schema_has_required_indexes(conn: &Connection, indexes: &[&[&str]]) -> Result<bool> {
+    Schema::check(conn, |schema| schema.core_current(conn, indexes))
+}
+
+/// Usage reads require the event indexes too.
+pub(crate) fn session_read_current(conn: &Connection) -> Result<bool> {
+    schema_has_required_indexes(
+        conn,
+        &[
+            super::REQUIRED_EVENT_READ_INDEXES,
+            super::REQUIRED_EVIDENCE_READ_INDEXES,
+            super::REQUIRED_RELATIONSHIP_READ_INDEXES,
+        ],
+    )
 }
 
 /// Whether the column set `columns_sql` reads contains every `needed` name.
@@ -170,18 +258,55 @@ pub(super) fn init_evidence_schemas(conn: &Connection) -> Result<()> {
     super::retired_sources::delete_retired_source_rows(conn)
 }
 
-/// Maintenance-only tables do not raise the bar for older read-only stores.
-pub(super) fn writable_schema_is_current(conn: &Connection) -> Result<bool> {
-    let mut table = conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?;
-    Ok(schema_has_required_indexes(conn, super::REQUIRED_INDEXES)?
-        && all_exist(
-            &mut table,
-            &[
-                "store_settings",
-                "retention_consumers",
-                "retention_sweep",
-                "retention_pending",
-            ],
-        )?
-        && crate::retention::indexes_current(conn)?)
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    fn count(sql: &str) {
+        let (objects, markers) = COUNTS.get();
+        COUNTS.set((
+            objects + usize::from(sql.contains("FROM sqlite_master")),
+            markers + usize::from(sql.contains("FROM schema_migrations")),
+        ));
+    }
+
+    #[test]
+    fn validation_query_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.db");
+        let mut conn = sync_connection::open_uninitialized(&path)?;
+        conn.trace(Some(count));
+        assert!(needs_migration(&conn)?);
+        assert_eq!(COUNTS.take(), (1, 0));
+        init_db(&conn)?;
+        COUNTS.take();
+        init_db(&conn)?;
+        assert_eq!(COUNTS.take(), (1, 1));
+        let mut reader = open_db_readonly(&path)?;
+        reader.trace(Some(count));
+        assert!(session_read_current(&reader)?);
+        assert_eq!(COUNTS.take(), (1, 1));
+
+        let external = Connection::open(&path)?;
+        external.execute_batch("DROP INDEX idx_session_relationships_child;")?;
+        assert!(!session_read_current(&reader)?);
+        assert_eq!(COUNTS.take(), (1, 1));
+        init_db(&external)?;
+        assert!(session_read_current(&reader)?);
+        assert_eq!(COUNTS.take(), (1, 1));
+        external.execute_batch(
+            "DELETE FROM schema_migrations WHERE name='connector_observations_v1'",
+        )?;
+        assert!(needs_migration(&conn)?);
+        assert_eq!(COUNTS.take(), (1, 1));
+        init_db(&external)?;
+        assert!(!needs_migration(&conn)?);
+        assert_eq!(COUNTS.take(), (1, 1));
+        Ok(())
+    }
 }

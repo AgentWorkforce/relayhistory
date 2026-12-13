@@ -22,15 +22,15 @@ mod lifecycle;
 /// flat per-harness logs, Codex's thread-name index, and the stores the
 /// lifecycle pass reads. Each is one stat in the sweep's fingerprint, so a
 /// change confined to one of them still runs the sweep.
-pub(super) fn sweep_only_paths(roots: &crate::ProviderRoots) -> Vec<PathBuf> {
+pub(super) fn sweep_only_paths(roots: &crate::ProviderRoots) -> Option<Vec<PathBuf>> {
     let mut paths = vec![
         roots.claude.join("history.jsonl"),
         roots.codex.join("history.jsonl"),
         codex_thread_names::session_index_path(&roots.codex),
         grok_unified_log_path(&roots.grok),
     ];
-    paths.extend(lifecycle::store_paths(roots));
-    paths
+    paths.extend(lifecycle::store_paths(roots)?);
+    Some(paths)
 }
 
 /// The lifecycle stores the fingerprint counts by a stamp of their facts

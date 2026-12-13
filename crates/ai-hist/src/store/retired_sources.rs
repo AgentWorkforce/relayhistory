@@ -1,8 +1,9 @@
 //! Sources an earlier release stored and this one retired, and the migration
 //! that removes what they left behind.
 
+use super::Schema;
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 
 /// Sources earlier releases stored and this one no longer reads: `trajectory`
 /// (records swept from `.trajectories` directories and `ai-hist learn`
@@ -67,19 +68,8 @@ const EVIDENCE_TABLES: &[&str] = &[
     "canonical_evidence_protection",
 ];
 
-/// Whether table `name` exists. A database mid-migration may not have every
-/// [`EVIDENCE_TABLES`] entry yet.
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")?
-        .exists([name])?)
-}
-
 /// Whether `table` holds a row under a [`RETIRED_SOURCES`] source.
 fn holds_retired_rows(conn: &Connection, table: &str) -> Result<bool> {
-    if !table_exists(conn, table)? {
-        return Ok(false);
-    }
     let sources = retired_sources_sql();
     Ok(conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE source IN ({sources}))"),
@@ -96,16 +86,14 @@ fn holds_retired_rows(conn: &Connection, table: &str) -> Result<bool> {
 /// presence rather than a migration marker, so what an older client writes
 /// again is retired again on the next writable open, and a read-only handle
 /// treats the database as stale until then.
-pub(super) fn retired_sources_present(conn: &Connection) -> Result<bool> {
-    let mut object =
-        conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1")?;
+pub(super) fn retired_sources_present(conn: &Connection, schema: &Schema) -> Result<bool> {
     for (kind, name) in RETIRED_TRAJECTORY_OBJECTS {
-        if object.exists(params![kind, name])? {
+        if schema.has(kind, name) {
             return Ok(true);
         }
     }
     for table in EVIDENCE_TABLES {
-        if holds_retired_rows(conn, table)? {
+        if schema.has("table", table) && holds_retired_rows(conn, table)? {
             return Ok(true);
         }
     }
@@ -384,7 +372,7 @@ mod tests {
             ),
             vec!["needle claude"]
         );
-        assert!(!retired_sources_present(&conn).unwrap());
+        assert!(!Schema::check(&conn, |schema| retired_sources_present(&conn, schema)).unwrap());
         // A row an older client writes again makes the schema stale until the
         // next writable open retires it.
         conn.execute(

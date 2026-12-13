@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 mod schema;
 
-pub(crate) use schema::{init_schema, schema_is_current};
+pub(crate) use schema::{init_schema, schema_current_in, schema_is_current};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationKey {

@@ -71,7 +71,7 @@ use std::sync::Arc;
 mod schema;
 
 pub(crate) use schema::{
-    catalog_writes_move_the_head, init_schema, release_update_guard, schema_is_current,
+    catalog_writes_move_the_head, current_in, init_schema, release_update_guard, schema_is_current,
 };
 
 /// The column every fed table carries. Named once so a stored row can leave

@@ -4659,3 +4659,110 @@ fn a_rewrite_after_cached_read_selection_revalidates_before_using_bytes() {
         "changed generation is read again; unchanged sibling is reused"
     );
 }
+
+#[test]
+fn deep_page_query_budget() -> Result<()> {
+    use rusqlite::StatementStatus;
+    let conn = catalog();
+    conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<14600)
+        INSERT INTO sessions(source,session_id,last_activity_ms) SELECT 'claude',printf('%05d',i),14601-i FROM n")?;
+    for (update, timestamp) in [
+        ("", Some(51)),
+        ("UPDATE sessions SET last_activity_ms=51", Some(51)),
+        ("UPDATE sessions SET last_activity_ms=NULL", None),
+    ] {
+        conn.execute_batch(update)?;
+        for sources in [
+            vec![],
+            vec!["claude".to_owned()],
+            vec!["codex".into(), "claude".into()],
+        ] {
+            let options = CatalogListOptions {
+                scope: SessionScope::All,
+                sources,
+                limit: Some(50),
+                after: Some(CatalogCursor {
+                    last_activity_ms: timestamp,
+                    source: "claude".into(),
+                    session_id: "14550".into(),
+                }),
+                ..Default::default()
+            };
+            let (sql, args) = catalog_list_query(&options);
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args), row_to_session)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows.len(), 50);
+            assert_eq!(rows[0].session_id, "14551");
+            let steps = stmt.get_status(StatementStatus::VmStep);
+            assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+            assert!(steps < 10000, "{steps} steps for {options:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pages_match_single_read_across_scopes_and_timestamp_boundaries() -> Result<()> {
+    let conn = catalog();
+    for source in ["claude", "codex", "grok"] {
+        for (i, ms) in [
+            Some(i64::MAX),
+            Some(0),
+            Some(0),
+            Some(i64::MIN),
+            None,
+            None,
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("id-{i}");
+            conn.execute("INSERT INTO sessions(source,session_id,last_activity_ms,project_key,session_kind) VALUES (?,?,?,'repo',?)",
+                params![source,id,ms,if i==1 {"subagent"} else {"root"}])?;
+            if i % 2 == 0 {
+                mark_session_presence(&conn, source, &id, SessionLocation::Remote)?;
+            }
+            if i % 3 == 0 {
+                mark_session_presence(&conn, source, &id, SessionLocation::Local)?;
+            }
+        }
+    }
+    seed_row(&conn, "claude", "different-project", Some(0));
+    for scope in [SessionScope::Local, SessionScope::Remote, SessionScope::All] {
+        for sources in [
+            vec![],
+            vec!["codex".into()],
+            vec!["claude".into(), "grok".into()],
+        ] {
+            let mut opts = CatalogListOptions {
+                scope,
+                sources,
+                project_key: Some("repo".into()),
+                exclude_delegated: true,
+                ..Default::default()
+            };
+            let expected = list_session_catalog(&conn, &opts)?;
+            for size in [1, 2, 5] {
+                opts.limit = Some(size);
+                opts.after = None;
+                opts.before_ms = None;
+                let mut actual = Vec::new();
+                loop {
+                    let page = list_session_catalog_page(&conn, &opts)?;
+                    actual.extend(page.sessions);
+                    assert!(actual.len() <= expected.len());
+                    opts.after = page.next_cursor;
+                    if opts.after.is_none() {
+                        break;
+                    }
+                    opts.before_ms = Some(i64::MIN);
+                }
+                assert_eq!(actual, expected, "{opts:?}");
+            }
+        }
+    }
+    Ok(())
+}

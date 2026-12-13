@@ -3181,7 +3181,15 @@ fn catalog_list_query(options: &CatalogListOptions) -> (String, Vec<Box<dyn rusq
     }
     if !options.sources.is_empty() {
         let placeholders = vec!["?"; options.sources.len()].join(", ");
-        sql.push_str(&format!(" AND source IN ({placeholders})"));
+        // On a mixed-source continuation, keep the IN filter out of
+        // index selection. A source-leading seek per provider would scan
+        // the entire equal-time group and sort it before the LIMIT.
+        let column = if options.after.is_some() && options.sources.len() > 1 {
+            "+source"
+        } else {
+            "source"
+        };
+        sql.push_str(&format!(" AND {column} IN ({placeholders})"));
         for source in &options.sources {
             args.push(Box::new(source.clone()));
         }
@@ -3191,48 +3199,56 @@ fn catalog_list_query(options: &CatalogListOptions) -> (String, Vec<Box<dyn rusq
         args.push(Box::new(project_key.clone()));
     }
     if options.exclude_delegated {
-        sql.push_str(" AND COALESCE(sessions.session_kind <> 'subagent' OR sessions.source <> 'grok', 1)");
+        sql.push_str(
+            " AND COALESCE(sessions.session_kind <> 'subagent' OR sessions.source <> 'grok', 1)",
+        );
         sql.push_str(&format!(
             " AND NOT {}",
             crate::relationships::delegated_child_sql("sessions.source", "sessions.session_id")
         ));
     }
-    match options.after.as_ref() {
-        // Everything strictly after the cursor in the catalog's total order.
-        // Undated rows sort last, so a dated cursor must still reach them.
-        Some(cursor) => match cursor.last_activity_ms {
-            Some(ms) => {
-                sql.push_str(
-                    " AND (last_activity_ms IS NULL OR last_activity_ms < ? \
-                       OR (last_activity_ms = ? \
-                           AND (source > ? OR (source = ? AND session_id > ?))))",
-                );
-                args.push(Box::new(ms));
-                args.push(Box::new(ms));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.session_id.clone()));
-            }
-            None => {
-                sql.push_str(
-                    " AND last_activity_ms IS NULL \
-                       AND (source > ? OR (source = ? AND session_id > ?))",
-                );
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.session_id.clone()));
-            }
-        },
-        None => {
-            if let Some(before_ms) = options.before_ms {
-                sql.push_str(" AND last_activity_ms < ?");
-                args.push(Box::new(before_ms));
-            }
-        }
+    if let Some(cursor) = &options.after {
+        sql = catalog_after(sql, &mut args, cursor, &options.sources);
+    } else if let Some(before_ms) = options.before_ms {
+        sql.push_str(" AND last_activity_ms < ?");
+        args.push(Box::new(before_ms));
     }
     sql.push_str(" ORDER BY last_activity_ms DESC, source ASC, session_id ASC LIMIT ?");
     args.push(Box::new(options.limit.unwrap_or(DEFAULT_CATALOG_LIMIT)));
     (sql, args)
+}
+
+/// Disjoint ranges let SQLite seek by timestamp and then by the ascending
+/// tie-breakers. A comparison alone excludes the NULL tail.
+fn catalog_after(
+    mut sql: String,
+    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    cursor: &CatalogCursor,
+    sources: &[String],
+) -> String {
+    if let Some(ms) = cursor.last_activity_ms {
+        args.push(Box::new(ms));
+    }
+    // A source-leading index needs a scalar bound within a large tie.
+    let tie = if sources == std::slice::from_ref(&cursor.source) {
+        "session_id > ?"
+    } else {
+        args.push(Box::new(cursor.source.clone()));
+        "(source, session_id) > (?, ?)"
+    };
+    args.push(Box::new(cursor.session_id.clone()));
+    if let Some(ms) = cursor.last_activity_ms {
+        args.push(Box::new(ms));
+        format!(
+            "WITH eligible AS NOT MATERIALIZED ({sql}) \
+             SELECT * FROM eligible WHERE last_activity_ms = ? AND {tie} \
+             UNION ALL SELECT * FROM eligible WHERE last_activity_ms < ? \
+             UNION ALL SELECT * FROM eligible WHERE last_activity_ms IS NULL"
+        )
+    } else {
+        sql.push_str(&format!(" AND last_activity_ms IS NULL AND {tie}"));
+        sql
+    }
 }
 
 /// List the session catalog straight out of the database.
@@ -3886,18 +3902,7 @@ fn select_providers(
             connectors,
         )?;
     }
-    let mut providers: Vec<Box<dyn ShallowSessionProvider>> = Vec::new();
-    if matches!(options.scope, SessionScope::Local | SessionScope::All) {
-        providers.extend(shallow_providers());
-    }
-    if matches!(options.scope, SessionScope::Remote | SessionScope::All) {
-        providers.extend(crate::remote::selected_remote_providers(
-            home,
-            options.limit,
-            connectors,
-            &options.sources,
-        ));
-    }
+    let mut providers = shallow_providers();
     if !options.sources.is_empty() {
         providers.retain(|provider| options.sources.iter().any(|s| s == provider.source()));
     }
