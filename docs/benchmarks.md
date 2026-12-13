@@ -1217,7 +1217,7 @@ node scripts/benchmark-latency.mjs --report-only latency.json   # re-render or r
 
 | Phase | Store | Timed work |
 |---|---|---|
-| `stages` | 30 days | each stage above in isolation, plus diagnostics: `open_db` (the writable open every sync, hydrate, forget and change-feed commit performs), `open_raw` (SQLite's own open), `schema_check_cached` (what a cached "schema is current" check would cost per write: stat the file's dev/ino, so a replaced database invalidates it, and read `PRAGMA schema_version` on an open connection), and on macOS `fs_event_kqueue` / `fs_event_kqueue_resolved` (a raw-libc kqueue `EVFILT_VNODE`/`NOTE_WRITE` watch on the project directory, and that plus the `read_dir` diff that finds which file is new, since a vnode event names none). The kqueue probe is raw libc because enabling notify's `macos_kqueue` feature, even in a test, switches ai-hist's own watcher to kqueue |
+| `stages` | 30 days | each stage above in isolation, plus gated `open_db` and `capture_path_retained`. Diagnostics include `open_raw` (SQLite's own open), `schema_check_cached` (what a cached "schema is current" check would cost per write: stat the file's dev/ino, so a replaced database invalidates it, and read `PRAGMA schema_version` on an open connection), and on macOS `fs_event_kqueue` / `fs_event_kqueue_resolved` (a raw-libc kqueue `EVFILT_VNODE`/`NOTE_WRITE` watch on the project directory, and that plus the `read_dir` diff that finds which file is new, since a vnode event names none). The kqueue probe is raw libc because enabling notify's `macos_kqueue` feature, even in a test, switches ai-hist's own watcher to kqueue |
 | `e2e` | 30 days | write a new transcript → `TickReport` naming it → list query returns it. Samples are spaced past the debounce window, so each is a leading-edge tick: the new-session case |
 | `list_scale` | 30 days, 1 year | the list query alone: first page, the desktop's 500-row page, and a page halfway back through history |
 | `ingest_upload` | 30 days | hook-path ingest of N new sessions alone, then again while an uploader on its own `SessionStore` drains the change feed from a named cursor, serializes each row and commits the cursor. The uploader drains its backlog before the measured batch starts |
@@ -1261,13 +1261,23 @@ required status check, an unlabelled pull request reports the job as
 itself force the measurement to run; a reviewer or a labelling rule has to
 add the label.
 
-Only the metrics with a budget are gated: the stages of the 5 ms path.
-Everything else in the table (`open_db`, `open_raw`, the uploader's own drain
-and commit, the quiet reads) is diagnostic. A budgeted metric is **enforced**
-on a platform class or **tracked** there. `enforced` is `true`, `false`, or a
-list of classes: the raw filesystem event meets its budget under inotify and
-not under FSEvents, and holding Linux to it is worth more than waiting for
-macOS.
+Every budgeted metric in the selected profile must be present with valid
+samples in every round, including on the base when comparing two builds.
+The 5 ms p99 visibility target stays **tracked**. The gate separately fails
+at or above these absolute limits in milliseconds, even on an unfamiliar CPU.
+The maximum covers every sample across every round.
+
+| Metric | macOS and default p50 / p99 / max | Linux x64 p50 / p99 / max |
+|---|---:|---:|
+| `e2e_visible` | — / 200 / 750 | — / 50 / 250 |
+| `capture_path_retained` | 25 / 150 / 500 | 15 / 35 / 150 |
+| `open_db` | 15 / 30 / 150 | 7 / 10 / 50 |
+
+The visibility median still has its relative regression checks. Metrics
+without budgets, including `open_raw`, remain diagnostic. The `enforced`
+field applies to the stage target and can be a boolean or a list of platform
+classes. For example, the raw filesystem event meets its target under
+inotify and remains tracked under FSEvents.
 
 **Enforced stage** (the code meets the budget):
 
@@ -1578,7 +1588,26 @@ was read at, for the life of the process, and reads only the files whose stamp
 moved. Each row of this table is a new process, so it shows the first sweep a
 process makes and not the ones a watch makes after it; that later cost is
 covered by a test (`a_rewritten_desktop_file_is_the_only_one_read_again`) and
-has not been timed.
+can now be timed with the optional final phase below.
+
+```sh
+node scripts/benchmark-sync.mjs --phases cold_sync,warm_lifecycle \
+  --lifecycle-rows 1000 --repeat 1 --output warm.json
+```
+
+`warm_lifecycle` adds transcripts for the unmatched Claude Desktop IDs and
+checks that all requested files have catalog rows with archive facts. It
+primes the file cache, then keeps one `SessionStore` for nine pairs of
+unchanged syncs and syncs after toggling the archive flag in one Desktop
+file. Each unchanged call must skip the sweep. Each rewrite must change
+exactly the target session and persist the expected flag.
+
+The phase reports each series separately in `detail` with samples, p50 and
+maximum in milliseconds. The table's elapsed time sums the 18 sync calls,
+excluding setup, rewrites and verification. Records count verified catalog
+updates. Process I/O and peak RSS include setup. Request this phase last
+because it expands the fixture. The default five gated phases retain
+their original inputs and thresholds.
 
 The `ci-debug` gate with 1,000 rows moved `unchanged_sync` from 16.4 to
 22.8 ms and `incremental_sync` from 57.5 to 67.9 ms on the same machine, both

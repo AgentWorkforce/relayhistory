@@ -62,6 +62,9 @@
 //! It is `#[ignore]`d for the same reason `discovery_bench.rs` is: it writes
 //! and parses tens of megabytes, and its headline numbers are wall clocks.
 
+#[path = "sync_bench/warm_lifecycle.rs"]
+mod warm_lifecycle;
+
 use ai_hist::{
     hydrate_session_at, open_db_readonly, HydrateSessionOptions, SessionScope, SessionStore,
     StoreOptions, SyncOptions,
@@ -234,6 +237,10 @@ fn lifecycle_ids(manifest: &Value, source: &str, rows: usize) -> Vec<String> {
     known.chain(padding).take(rows).collect()
 }
 
+fn desktop_dir(home: &Path) -> PathBuf {
+    app_data(home).join("Claude/claude-code-sessions/bench-account/bench-org")
+}
+
 /// Write the stores the sweep's lifecycle pass reads, `rows` sessions each:
 /// Codex's thread table, the Cursor editor's composer index and the Claude
 /// desktop app's session files. See the module docs.
@@ -281,7 +288,7 @@ fn write_lifecycle_stores(home: &Path, manifest: &Value, rows: usize) {
     tx.commit().expect("commit composers");
     drop(db);
 
-    let app = app_data(home).join("Claude/claude-code-sessions/bench-account/bench-org");
+    let app = desktop_dir(home);
     fs::create_dir_all(&app).expect("create claude app sessions");
     for (index, id) in lifecycle_ids(manifest, "claude", rows).iter().enumerate() {
         let session = json!({
@@ -532,6 +539,7 @@ fn calibration() -> Measurement {
 fn run_phase(phase: &str, home: &Path, db_path: &Path) -> Measurement {
     match phase {
         "calibration" => calibration(),
+        "warm_lifecycle" => warm_lifecycle::measure(home, db_path),
         "cold_sync" => {
             assert!(
                 !db_path.exists(),

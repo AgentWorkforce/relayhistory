@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import { generateStore } from "./gen-synthetic-history.mjs";
 import {
   FILE_SOURCES,
+  PHASE_REQUIREMENTS,
   baselinesFromReport,
   evaluateGate,
   formatBytes,
@@ -411,6 +412,14 @@ function renderReport(report) {
     "",
     renderMarkdownTable(report),
   ];
+  const warm = report.phases.find((phase) => phase.phase === "warm_lifecycle")?.detail;
+  if (warm) {
+    lines.push("", `Warm lifecycle, ${warm.matchedClaudeSessions} matching Claude sessions, `
+      + `${warm.unchanged.samplesMs.length} pairs (p50 / max in ms)`);
+    for (const key of ["unchanged", "desktopRewrite"]) {
+      lines.push(`- ${key} ${warm[key].p50Ms.toFixed(3)} / ${warm[key].maxMs.toFixed(3)}`);
+    }
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -437,7 +446,7 @@ async function main(argv) {
     .split(",")
     .filter(Boolean);
   for (const phase of phases) {
-    if (!PHASE_ORDER.includes(phase)) throw new Error(`unknown phase ${phase}`);
+    if (!Object.hasOwn(PHASE_REQUIREMENTS, phase)) throw new Error(`unknown phase ${phase}`);
   }
   // Refuse what the request alone already rules out, before generating a store
   // for it: a phase whose setup the order cannot provide, a phase listed twice,

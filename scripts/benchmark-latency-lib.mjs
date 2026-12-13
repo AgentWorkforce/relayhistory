@@ -23,19 +23,25 @@ function median(values) {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
+function validSample(m) {
+  return Number.isSafeInteger(m?.n) && m.n > 0 &&
+    [m.p50, m.p99, m.max].every((value) => Number.isFinite(value) && value >= 0);
+}
+
 /**
  * Fold the rounds of one run into one summary per metric.
  *
  * Each round is a separate process with its own nearest-rank percentiles; the
  * reported value of each percentile is the median across rounds, so one
- * noisy round (a runner neighbour, a page-cache miss) cannot move the gate on
- * its own. `worstP99` keeps the largest round so the table still shows it.
+ * noisy round cannot move the median. `worstP99` keeps the largest round
+ * for the table, and `max` preserves even one stall for the hard ceiling.
  */
 export function aggregateRounds(rounds) {
   const metrics = {};
   for (const name of Object.keys(rounds[0]?.metrics ?? {})) {
-    const series = rounds.map((round) => round.metrics[name]).filter((m) => m && m.n > 0);
-    if (series.length === 0) {
+    const series = rounds.map((round) => round.metrics?.[name]);
+    // Dropping a bad round could hide the only slow sample.
+    if (!series.every(validSample)) {
       metrics[name] = { n: 0 };
       continue;
     }
@@ -72,9 +78,12 @@ export function budgetEnforced(budget, platform) {
  * checkpoints that land on whichever samples they land on (the hook ingest's
  * p99 was 257 ms in one job and 31 ms in the next, p50 23-24 ms in both), so
  * a bound on that tail measures luck, while the p50 is the cost the fix for
- * that stage will move.
+ * that stage will move. Absolute tail checks are independent of this rule.
  */
 export function regressionPercentile(budget, platform) {
+  if (budget.regressionPercentile === "p50" || budget.regressionPercentile === "p99") {
+    return budget.regressionPercentile;
+  }
   return budgetEnforced(budget, platform) ? "p99" : "p50";
 }
 
@@ -90,12 +99,19 @@ export function regressionFloor(policy, budget) {
   return Math.max(policy.regressionFloorMs, (policy.regressionFloorBudgetShare ?? 0) * budget.p99Ms);
 }
 
+// Unlisted platforms still have the default hard limits.
+function budgetFor(thresholds, id, platform) {
+  const budget = thresholds.budgets?.[id];
+  return budget && { ...budget, ...budget.platforms?.[platform] };
+}
+
 const round3 = (value) => Math.round(value * 1000) / 1000;
 
 /**
  * Apply the budgets and regression rules to an aggregated report.
  *
- * Only budgeted metrics -- the stages of the 5 ms path -- are gated; the
+ * Only budgeted metrics are gated. Absolute limits apply even to tracked
+ * targets, regardless of CPU, base or stored baselines. The
  * rest of the table is diagnostic. A budgeted metric is either **enforced**
  * on this platform class (see `budgetEnforced`) or **tracked**: a known
  * over-budget stage whose current numbers are recorded in its budget's
@@ -127,7 +143,10 @@ export function evaluateGate(report, thresholds, platform) {
   const cpuKnown = stored?.measuredOn?.cpusSeen?.includes(report.machine?.cpu) ?? false;
   const checks = [];
   const warnings = [];
-  const anyBase = report.runs.some((run) => run.base);
+  const runs = report.runs ?? [];
+  const anyBase = Boolean(report.baseCommit) || runs.some((run) => run.base);
+  const complete = (measurement) => validSample(measurement) &&
+    (measurement.rounds ?? 1) === (report.rounds ?? 1);
   if (!anyBase && !stored) {
     warnings.push(`no base comparison and no stored baselines for ${platform}; only budgets are checked.`);
   } else if (!anyBase && !cpuKnown) {
@@ -140,15 +159,22 @@ export function evaluateGate(report, thresholds, platform) {
     const limit = round3(reference * (1 + factor) + regressionFloor(policy, budget));
     return { limit, over: value > limit };
   };
-  for (const run of report.runs) {
-    for (const [name, measured] of Object.entries(run.result.metrics)) {
+  for (const run of runs) {
+    for (const [name, measured] of Object.entries(run.result?.metrics ?? {})) {
       const id = metricId(run, name);
-      const budget = thresholds.budgets?.[id];
+      const budget = budgetFor(thresholds, id, platform);
       if (!budget) continue;
-      if (!measured || !(measured.n > 0)) {
+      if (!complete(measured)) {
         // A budgeted stage with nothing measured is not a pass.
         checks.push({ id, rule: "samples", value: 0, bound: 1, status: "fail", stage: budget.stage });
         continue;
+      }
+      for (const [field, bound] of Object.entries(budget.absoluteMs ?? {})) {
+        const value = measured[field];
+        checks.push({
+          id, rule: `absolute ${field}`, value, bound, stage: budget.stage,
+          status: Number.isFinite(bound) && value < bound ? "ok" : "fail",
+        });
       }
       const enforced = budgetEnforced(budget, platform);
       const withinBudget = measured.p99 < budget.p99Ms;
@@ -166,7 +192,10 @@ export function evaluateGate(report, thresholds, platform) {
       const percentile = regressionPercentile(budget, platform);
       const value = measured[percentile];
       const base = run.base?.metrics?.[name];
-      const hasBase = base && base.n > 0;
+      const hasBase = complete(base);
+      if (anyBase && !hasBase) {
+        checks.push({ id, rule: "base samples", value: 0, bound: 1, status: "fail", stage: budget.stage });
+      }
       if (enforced) {
         if (hasBase) {
           const vs = over(value, base[percentile], policy.maxRegression, budget);
@@ -198,13 +227,13 @@ export function evaluateGate(report, thresholds, platform) {
       }
     }
   }
-  // A budget whose run was measured but whose metric never appeared -- the
-  // harness stopped emitting it, or a key was renamed -- is a failure, not
-  // a stage nobody checks. Budgets of runs this profile skips are left out.
+  // Include the planned runs so omitting a whole phase cannot hide its
+  // budgets. Smoke uses different store sizes and has no 30/365-day runs.
   const seen = new Set(checks.map((check) => check.id));
-  const measuredRuns = new Set(report.runs.map(runId));
+  const planned = thresholds.profiles?.[report.profile] ?? thresholds.profiles?.gate;
+  const required = new Set([...runs, ...(planned?.runs ?? [])].map(runId));
   for (const [id, budget] of Object.entries(thresholds.budgets ?? {})) {
-    if (seen.has(id) || !measuredRuns.has(id.split(".")[0])) continue;
+    if (seen.has(id) || !required.has(id.split(".")[0])) continue;
     checks.push({ id, rule: "samples", value: 0, bound: 1, status: "fail", stage: budget.stage });
   }
   return {
@@ -283,7 +312,7 @@ export function renderMarkdown(report, gate, thresholds) {
   for (const run of report.runs) {
     for (const [name, measured] of Object.entries(run.result.metrics)) {
       const id = metricId(run, name);
-      const budget = thresholds.budgets?.[id];
+      const budget = budgetFor(thresholds, id, platformClass(m.platform, m.arch));
       const verdict = (byId.get(id) ?? [])
         .map((check) => `${check.status} (${check.rule} ${fmt(check.bound)})`)
         .join(", ");

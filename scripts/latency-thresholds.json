@@ -6,7 +6,13 @@
     "breach is reported but does not fail the gate. The change that brings a stage under",
     "its budget flips it to `enforced: true` in the same pull request. Baselines are",
     "per platform class and are recorded on that class with --update-baselines; see",
-    "docs/benchmarks.md, 'Session-visible latency'."
+    "docs/benchmarks.md, 'Session-visible latency'.",
+    "absoluteMs limits always fail at or above the bound, including max across all rounds.",
+    "Defaults cover macOS and unclassified runners. Linux has tighter limits. On 62490c4a",
+    "macOS/Linux p50 and p99 were 7.853/12.630 and 3.479/3.581 for open_db,",
+    "14.028/38.218 and 8.130/11.481 for retained capture. Visibility p99 was",
+    "76.144/14.636. Allow for Mac tails up to 162 ms visibility and 109 ms retained",
+    "in the #564 measurements, with extra headroom for individual checkpoint stalls."
   ],
   "policy": {
     "maxRegression": 0.1,
@@ -39,6 +45,26 @@
           "p50": 14.999,
           "p99": 19.405
         }
+      }
+    },
+    "stages@30d.open_db": {
+      "stage": "writable SQLite open",
+      "p99Ms": 30,
+      "enforced": true,
+      "regressionPercentile": "p50",
+      "absoluteMs": { "p50": 15, "max": 150 },
+      "platforms": {
+        "linux-x64": { "p99Ms": 10, "absoluteMs": { "p50": 7, "max": 50 } }
+      }
+    },
+    "stages@30d.capture_path_retained": {
+      "stage": "single-path capture on a retained connection",
+      "p99Ms": 150,
+      "enforced": true,
+      "regressionPercentile": "p50",
+      "absoluteMs": { "p50": 25, "max": 500 },
+      "platforms": {
+        "linux-x64": { "p99Ms": 35, "absoluteMs": { "p50": 15, "max": 150 } }
       }
     },
     "stages@30d.ingest_hook": {
@@ -159,6 +185,10 @@
     "e2e@30d.e2e_visible": {
       "stage": "total: write -> visible",
       "p99Ms": 5,
+      "absoluteMs": { "p99": 200, "max": 750 },
+      "platforms": {
+        "linux-x64": { "absoluteMs": { "p99": 50, "max": 250 } }
+      },
       "enforced": false,
       "known": {
         "linux-x64": {
