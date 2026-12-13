@@ -1,6 +1,6 @@
 # Object-storage adapters: one contract over the `object_store` crate, outside the hot path
 
-- **Status:** Proposed
+- **Status:** Implemented in the unpublished `relayhistory-object-store` plugin (filesystem, S3, GCS and Azure Blob). See the real-GCS verification limits below.
 - **Date:** 2026-10-25
 - **Plan:** [009 — local history / cloud boundary](../../plans/009-local-history-cloud-boundary.md)
   (the ObjectStorage destination plugin)

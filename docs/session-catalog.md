@@ -8,7 +8,12 @@ full-text row. That is the right thing for search, and the wrong thing for a
 session picker — it reads every transcript end to end. The **session catalog**
 is the shallow half: it enumerates provider sessions cheaply, extracts only the
 metadata needed to *identify* a session, and caches the result in the `sessions`
-table so the next listing touches no provider file at all.
+table so SDK listings need no provider I/O.
+
+Before listing local history, the npm CLI checks for indexed local prompts. Without them,
+`--local` and `--all` can [bootstrap local history](getting-started.md#discovery-listing-and-sync).
+Pass `--no-bootstrap` to skip indexing. A local-only query can then report an
+unbuilt index. Use `--all --no-bootstrap` to list even a shallow-only catalog.
 
 The two layers coexist. Discovery never blocks or downgrades a full sync, and a
 fully indexed session keeps its richer state when discovery re-reads it.
@@ -124,7 +129,7 @@ or changes on its own still re-hydrates the session. Set
 `includeRelated: false` or use CLI `--no-related` to acquire only the selected
 thread.
 
-| | `ai-hist sessions list` | `ai-hist sessions discover` |
+| | `ai-hist sessions list --no-bootstrap` | `ai-hist sessions discover` |
 |---|---|---|
 | Reads | the cached ledger only | configured provider locations, with bounded reads |
 | Provider I/O | none | head/tail of the newest candidates |
@@ -132,9 +137,8 @@ thread.
 | Output | one JSON object | JSONL session, diagnostic, and summary records |
 | Use it for | every repaint of a session picker | refreshing the catalog |
 
-Use **`list`** whenever you are rendering: it is a single indexed query, it
-cannot contend with a running `sync`, and it still works when the provider
-files have been deleted.
+Use the SDK catalog query for a session picker. It reads the index even
+when the original provider files have been deleted.
 
 Use **`discover`** when the catalog may be stale — on app launch, on a manual
 refresh, or on a timer. It is safe to run beside `ai-hist sync`.
@@ -149,15 +153,15 @@ ai-hist sessions discover --local
 ai-hist sessions discover --all --limit 20
 
 # Read back what the catalog holds — no provider file is opened.
-ai-hist sessions list
+ai-hist sessions list --no-bootstrap
 ai-hist sessions list --remote --limit 100 --source codex --source claude
-ai-hist sessions list --all --limit 100
+ai-hist sessions list --all --no-bootstrap --limit 100
 
 # Page backwards by recency (keyset, not OFFSET).
-ai-hist sessions list --limit 50 --before-ms 1781949900000
+ai-hist sessions list --all --no-bootstrap --limit 50 --before-ms 1781949900000
 
 # Machine-readable forms.
-ai-hist sessions list --json          # one JSON object
+ai-hist sessions list --all --no-bootstrap --json  # one JSON object
 ai-hist sessions discover --json      # JSONL: sessions, diagnostics, summary
 ```
 
@@ -420,19 +424,16 @@ Absent metadata stays `null`. Nothing is ever invented to fill a column.
 
 ### What the catalog deliberately does not have
 
-Except for targeted remote hydration — full Claude teleport evidence or the
-partial Codex cloud diff — these require a full `ai-hist sync` through an
-available provider connector:
+Shallow discovery provides metadata and bounded previews. Use targeted
+hydration or `ai-hist sync` to acquire transcript events, tool calls, file
+edits and recorded usage for search and analysis. Available evidence varies
+by provider. For example, Codex cloud hydration can supply a diff without a
+full transcript. Burn owns pricing and cost calculations.
 
-- per-message events (`session_events`) and tool calls; file edits are partial
-  for a Codex cloud row whose available diff has been hydrated
-- token usage and cost
-- session → commit links
-- full-text search over transcripts
-- the full transcript body, and `last_assistant_text`
-
-`discovery_state` tells you which you have: `"full"` means a full ingest has
-run for that session, `"shallow"` means catalog metadata only. Full ingest
+Typed catalog reads report `"full"` for an explicit full ingest or a legacy
+SQL `NULL`. All other strings, including unknown values, decode as `"shallow"`.
+A delegated child without a catalog row has a separate `"delegated"` state
+on `SessionStore::session` reads. Full ingest
 always wins — a shallow rescan refreshes a `full` row's metadata and stamp but
 never downgrades its state. Local connectors provide full sync today. Claude
 remote rows can become full through targeted teleport-evidence hydration, and
@@ -451,8 +452,7 @@ summarize outcomes.
 
 Scope filtering is consistent across catalog listing, search, recent history,
 statistics, packs, and resume selection: `local` selects sessions with a local presence, `remote` selects those
-with a remote presence, and `all` returns their deduplicated union. These are
-cache-only queries over the same ledger.
+with a remote presence, and `all` returns their deduplicated union. The queries read the same ledger after any CLI bootstrap.
 
 Discovery and sync are acquisition operations. Local adapters are always
 available; remote acquisition runs through provider connectors —
@@ -491,11 +491,8 @@ is the capture matrix in [ADR: relayhistory owns session
 sourcing](decisions/2026-09-19-relayhistory-owns-session-sourcing.md#capture-matrix)
 ([#161](https://github.com/AgentWorkforce/relayhistory/issues/161)), which this
 table must stay consistent with. That per-source matrix is the contract of
-record for what a harness's sessions carry. burn is moving to reading evidence
-only through this crate: from burn 5.0.0
-([burn #562](https://github.com/AgentWorkforce/burn/issues/562)) it parses no
-harness logs of its own, and from then on a record type the matrix does not
-mark captured is missing for every consumer, not just for `ai-hist`.
+record for what a harness's sessions carry. Burn already reads session
+evidence through `ai-hist`. Gaps in capture affect every consumer.
 
 | Source | `session_id` | `cwd` | `git_branch` | `first_activity` | `last_activity` | `first_prompt` | `models` | `originator` | `agent_version` | `repo_url` | `initial_commit` | `workspace_roots` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -3158,8 +3155,11 @@ store that moves without the transcript moving. `sync` reads each in a pass of
 its own after the source's sessions are catalogued, skips a store that has not
 changed, and counts those stores in the fingerprint that decides whether a
 sweep runs at all -- so archiving a thread is picked up by the next `sync` even
-when no transcript changed. The stores are not watch roots: a live watch
-applies the change on its next full sweep rather than on the write.
+when no transcript changed. Watch coverage varies by provider. Codex also watches its
+[SQLite directory](../crates/ai-hist/src/providers/codex/mod.rs) for
+`state_<digits>.sqlite` and `thread_history_<digits>.sqlite` files and their
+`-wal`, `-shm` and `-journal` sidecars. Changes outside a provider's watch
+roots or filters depend on a subsequent sweep.
 
 The Cursor editor rewrites `state.vscdb` for everything it remembers, so the
 fingerprint counts a digest of its `composerHeaders` archive flags rather than

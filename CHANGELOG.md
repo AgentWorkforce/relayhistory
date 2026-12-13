@@ -9,6 +9,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The session catalog now reports the Claude client that opened a fork when its copied history fills the start of the transcript. Previously indexed forks are checked again on discovery.
+- Unknown stored `discovery_state` values now normalize consistently to `"shallow"` in both Rust (`ai-hist`) and TypeScript (`sdk-ts`).
 
 ### Rust API
 

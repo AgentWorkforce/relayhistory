@@ -10,7 +10,7 @@ RelayHistory owns the `antigravity` provider. Discover persisted conversations b
 - CLI: `~/.gemini/antigravity-cli/brain`
 - IDE: `~/.gemini/antigravity-ide/brain`
 
-Each native conversation folder contains `.system_generated/logs/transcript_full.jsonl` and/or `transcript.jsonl`. Prefer the full file, otherwise read the compact file. Do not ingest both. Freeze roots at store creation and namespace conversation IDs by root so variants cannot collide. Explicit provider roots are supported; undocumented environment override precedence is not assumed.
+Each native conversation folder contains `.system_generated/logs/transcript_full.jsonl` and/or `transcript.jsonl`. Prefer the full file, otherwise read the compact file. Do not ingest both. Use the native conversation folder name as the session ID across all roots. Roots locate transcripts. The old `root:<sha256>:<native>` form is used only to [migrate existing rows in place](../../crates/ai-hist/src/providers/antigravity/migrate.rs), preserving evidence even if the original transcript is no longer available. Explicit provider roots are supported.
 
 Shallow discovery uses bounded head/tail reads. A sole oversized step can still be cataloged with unknown preview/activity time; selected hydration validates and reads its complete evidence.
 
@@ -24,10 +24,10 @@ The CLI last-conversation cache is a workspace lookup index, not transcript evid
 
 Five cases come from official SDK 0.1.22 native writer output and its independent reader after process restart: ordinary, tool, resumed, literal tags and long/truncated. The capture uses an isolated HOME and a loopback synthetic model endpoint. See [fixture provenance](fixtures/antigravity/README.md).
 
-Public Rust acceptance covers discover → hydrate → events/search, full preference, compact fallback, root separation, complete rewrites, incomplete/truncated preservation, large first rows, path validation and deletion. Compare normalized messages with the official reader without importing reader-only tool IDs. Disable the message projection to prove the public conformance test fails, then restore it. Verify SDK, CLI and MCP through the same native implementation.
+Public Rust acceptance covers discover → hydrate → events/search, full preference, compact fallback, native identity across roots, complete rewrites, incomplete/truncated preservation, large first rows, path validation and deletion. Compare normalized messages with the official reader without importing reader-only tool IDs. Disable the message projection to prove the public conformance test fails, then restore it. Verify SDK, CLI and MCP through the same native implementation.
 
 The CLI 1.4.3 binary's documented transcript schema matches these timed fields. Actual App/CLI/IDE writer captures remain separate certification work; SDK fixtures do not establish their writer parity. Older untimed schemas are not covered. Keep #431 open for that remaining certification.
 
 ## Work outward
 
-First land the RelayHistory provider and its public evidence contract. Relay Desktop should consume the registered source, discovery and history APIs; it should not parse Antigravity files. Cloud should consume the same normalized evidence and source identity through the existing ingestion contract. Live launch, native resume, authentication, pricing and activity inference are separate capabilities and are not implied by history support.
+Relay Desktop should consume the registered source, discovery and history APIs; it should not parse Antigravity files. Cloud should consume the same normalized evidence and source identity through the existing ingestion contract. Live launch, native resume, authentication, pricing and activity inference are separate capabilities and are not implied by history support.

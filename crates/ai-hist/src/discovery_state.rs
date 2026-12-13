@@ -46,11 +46,10 @@ impl PersistedDiscoveryState {
         }
     }
 
-    /// Interpret a nullable `sessions.discovery_state` column (`NULL` means `full`).
-    #[cfg(any(test, feature = "unstable-internal"))]
+    /// Only explicit `full` and legacy SQL NULL mean fully indexed. Treat
+    /// unrecognized values as shallow so they cannot suppress hydration.
     pub fn from_catalog_column(value: Option<&str>) -> Self {
         match value {
-            Some("shallow") => Self::Shallow,
             Some("full") | None => Self::Full,
             Some(_) => Self::Shallow,
         }

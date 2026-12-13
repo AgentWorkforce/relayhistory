@@ -12,7 +12,17 @@ import {
   hydrateSession, parseStoredJson, search, sessionFileEdits, sessionToolCalls, sync,
   type EvidenceCursor, type SessionFileEdit, type SessionToolCall,
 } from './index.js';
-import { combineHydration, normalizeHydration, sessionEvent } from './normalization.js';
+import { catalogSession, combineHydration, normalizeHydration, sessionEvent } from './normalization.js';
+
+test('catalog discovery state treats legacy NULL as full and unknown values as shallow', () => {
+  for (const [discoveryState, expected] of [
+    [null, 'full'], ['full', 'full'], ['shallow', 'shallow'],
+    ['FULL', 'shallow'], ['', 'shallow'], ['future', 'shallow'], [undefined, 'shallow'],
+  ] as const) {
+    const row = catalogSession({ source: 'codex', sessionId: 's', discoveryState });
+    assert.equal(row.discoveryState, expected, String(discoveryState));
+  }
+});
 
 // Undated tool calls and file edits are legal — both `ts_ms` columns are
 // nullable — but no provider adapter writes one, so the only way to build the

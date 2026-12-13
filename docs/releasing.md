@@ -15,7 +15,7 @@ and `crates/ai-hist-napi/src/lib.rs`).
 | ---------------- | ------- | ------------------------------------------------------------------- |
 | `version`        | `patch` | Bump type computed from the highest published core version on npm.  |
 | `custom_version` | empty   | Exact version; overrides the bump type.                             |
-| `dry_run`        | `false` | Build and validate everything, publish nothing, push nothing.       |
+| `dry_run`        | `false` | When enabled, build and validate without publishing or pushing.       |
 | `plugins`        | `true`  | Also publish the optional history plugins at the same version.      |
 | `skip_core`      | `false` | Re-run only plugins for an already published `custom_version`.      |
 
@@ -186,7 +186,8 @@ and the nightly job on the previous release.
 
 ## Dry runs
 
-Leave `dry_run` enabled to build, verify and stage everything without
+The workflow defaults to `dry_run: false`. Explicitly select `dry_run: true`
+before dispatch to build, verify and stage everything without
 publishing, pushing a commit, creating a Release or attaching assets. The
 plugin job applies the release version to its own checkout and prints the
 staged tarballs. Dry runs never change the checked-in version baseline.

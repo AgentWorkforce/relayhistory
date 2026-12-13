@@ -2,7 +2,7 @@
 
 Search, resume and hand off coding-agent sessions across the tools on your machine. RelayHistory keeps the history local and gives agents a common way to retrieve it.
 
-Local memory for **Claude Code**, **Codex**, **Cursor**, **Grok**, **Muse Code**, **OpenCode**, and **Devin CLI**. Your agent sessions are indexed into one local SQLite database. Search them all at once, jump back into a session with its harness's native resume command, and hand a compact context pack to another agent — or to a teammate's agent — to continue the work.
+The six Tier-1 harnesses are **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **OpenCode**, and **Grok**. The [registry](providers/history-sources/) includes 22 additional sources, including Muse Code and Devin CLI, for **28 total**. Coverage varies by source. [Capy](providers/history-sources/capy.json) is hosted-only.
 
 ```sh
 ai-hist search "auth rewrite"
@@ -20,7 +20,7 @@ ai-hist pack "auth rewrite" --tokens 1500
 - **Never search for an old chat session again.** One local index across every harness. `ai-hist search "the thing I was working on"` finds it, whichever CLI you used.
 - **Hand off work between agents without losing context.** `ai-hist pack "the feature"` produces a compact context pack; `ai-hist resume "the feature"` prints the native resume command. Great for switching from Claude to Codex mid-work, or picking up a teammate's session.
 - **Give your agent access to its own memory via MCP.** Wire `ai-hist-mcp` into Claude Code / Cursor / Codex and the agent can query its own past sessions while it's running — search, session events, tool calls, file edits.
-- **The sourcing layer for [burn](https://github.com/AgentWorkforce/burn).** burn prices and analyzes agent sessions. Today it still ships its own Claude Code, Codex and OpenCode readers; from burn 5.0.0 ([burn #562](https://github.com/AgentWorkforce/burn/issues/562)) it drops them and reads usage, tool calls, file edits and session topology from the same `ai-history.db` through the `ai-hist` crate, so the two tools share one ingest and agree on what a session is. Pricing and cost stay in burn. See the [sourcing ADR](docs/decisions/2026-09-19-relayhistory-owns-session-sourcing.md).
+- **Session evidence for [Burn](https://github.com/AgentWorkforce/burn).** Burn already consumes the `ai-hist` Rust crate through `SessionStore`. RelayHistory captures usage, tool calls, edits and relationships. Burn owns pricing and analytics. See the [sourcing ADR](docs/decisions/2026-09-19-relayhistory-owns-session-sourcing.md).
 
 ## Get Started
 
@@ -30,7 +30,7 @@ ai-hist                                      # first run discovers and indexes y
 ai-hist search "the thing i was working on"
 ```
 
-The bare `ai-hist` command bootstraps a searchable database on first use: it discovers your most recent local sessions and indexes their evidence, then tells you what it found. It leaves an already-populated database alone. Run `ai-hist sync` any time you want a full re-ingest rather than the bounded first-run pass.
+When no local prompts are indexed, `ai-hist` and CLI reads such as `search` discover and index up to 20 recent local sessions. Use `--no-bootstrap` to skip this first-use indexing, or `ai-hist sync` for a full pass. See [getting started](docs/getting-started.md#discovery-listing-and-sync) for scope and cache behavior.
 
 RelayHistory follows each harness's configured state directory. Set `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `GROK_HOME` to relocate Claude Code, Codex, or Grok data; unset or empty values fall back to `~/.claude`, `~/.codex`, and `~/.grok`. Muse Code sessions are read from `$XDG_DATA_HOME/muse/sessions` (`~/.local/share/muse/sessions` when `XDG_DATA_HOME` is unset). OpenCode uses `OPENCODE_DB`, defaulting to `~/.local/share/opencode/opencode.db`. Devin CLI sessions are read from `$XDG_DATA_HOME/devin/cli/sessions.db`, defaulting to `~/.local/share/devin/cli/sessions.db`.
 

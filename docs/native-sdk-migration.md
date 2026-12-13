@@ -1,6 +1,6 @@
-# Migration to ai-hist 1.0
+# Migrating to the native ai-hist SDK
 
-Version 1.0 is deliberately breaking. Remove standalone/curl-installed
+Remove standalone/curl-installed
 `ai-hist` binaries and install the npm package globally if CLI access is
 needed:
 
@@ -26,7 +26,7 @@ const hist = await openAiHist({ fallback: 'jsonl' });
 const rows = hist.search('cursor');
 hist.close();
 
-// 1.0
+// native SDK
 const rows = await search('cursor');
 ```
 
@@ -71,7 +71,7 @@ and export. Cloud auth, sharing, replay and uploads are not part of `ai-hist`;
 team uploads come from the [Agent Relay desktop app](https://agentrelay.com).
 Local Git linkage remains in `ai-hist`.
 
-Native contract 30 requires a matching addon with the current catalog and
+Native contract 31 requires a matching addon with the current catalog and
 source/delivery boundary. Optional source plugins use the
 fixed JSON observation/evidence intake; installing another source does not
 require rebuilding that addon. JavaScript and MCP hosts continue to use public

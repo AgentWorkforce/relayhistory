@@ -241,7 +241,8 @@ export function catalogSession(value: UnknownRecord): CatalogSession {
     workspaceRoots: Array.isArray(value.workspaceRoots) ? value.workspaceRoots.map(String) : [],
     rawPath: nullableString(value.rawPath),
     sourceStamp: nullableString(value.sourceStamp),
-    discoveryState: value.discoveryState === 'shallow' ? 'shallow' : 'full',
+    // Mirror PersistedDiscoveryState::from_catalog_column. Only legacy SQL NULL and full prove indexing.
+    discoveryState: value.discoveryState === null || value.discoveryState === 'full' ? 'full' : 'shallow',
     projectKey: nullableString(value.projectKey),
     projectKeyMethod: projectKeyMethod(value.projectKeyMethod),
     fromCache: value.fromCache === true,

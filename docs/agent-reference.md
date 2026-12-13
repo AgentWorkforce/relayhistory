@@ -2,11 +2,6 @@
 
 Read this only for the task-specific constraints linked from AGENTS.md.
 
-# AGENTS.md — RelayHistory (`ai-hist`)
-
-Entry point for agents and humans working in this repository. Read this, then
-the document your change touches.
-
 ## What this repository is
 
 RelayHistory indexes coding-agent sessions from every harness on a machine into
@@ -43,13 +38,9 @@ section](decisions/2026-09-19-relayhistory-owns-session-sourcing.md#store-shape-
 - [`docs/session-catalog.md` → Adding a
   provider](session-catalog.md#adding-a-provider) — the only place a
   harness is added; the ADR's per-source matrix is the contract of record.
-- burn is becoming a consumer rather than a second parser: it prices and
-  analyzes the evidence this crate captures, and drops its own harness readers
-  in burn 5.0.0 ([burn #562](https://github.com/AgentWorkforce/burn/issues/562)).
-  Two CI checks arm as burn gets there — the `burn-contract-drift` job (burn
-  built against your change, once burn depends on `ai-hist`) and the weekly
-  `burn-reader-tripwire.yml` (burn's parsers must stay gone after its cutover
-  tag); see `scripts/burn-guardrails.mjs`.
+- Burn consumes `ai-hist`. The `burn-contract-drift` job tests the checkout
+  against Burn. The weekly `burn-reader-tripwire.yml` checks for reintroduced
+  parsers after the cutover tag. See `scripts/burn-guardrails.mjs`.
 
 RelayHistory will never own pricing, cost, token estimation, activity
 classification, or similarity-based session linking.
@@ -78,8 +69,7 @@ choice, not the reasoning transcript.
 
 ## Changelog
 
-`CHANGELOG.md` is the one changelog for every package; they all release at one
-version.
+All published packages share `CHANGELOG.md` and one release version.
 
 - Curate the pending section of `CHANGELOG.md` in the same PR as any
   user-visible change.
@@ -105,21 +95,13 @@ version.
 
 ## Before opening a PR
 
-CI (`.github/workflows/ci.yml`) runs, at minimum:
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-cargo build -p ai-hist --no-default-features
-cargo publish --dry-run -p ai-hist --allow-dirty
-```
-
-plus the TypeScript SDK tests, the native binding contract check, the
-optional-plugin jobs, the out-of-tree consumer build (`examples/rust-consumer`
-with `[patch.crates-io]` at this checkout) and the public-API snapshot diff
-(`node scripts/check-public-api.mjs`; a change to the crate's default surface
-updates `crates/ai-hist/public-api.txt` with `--update` and adds a `### Rust
-API` changelog entry in the same PR). The plugin crates are not workspace members, so
+Run the [workspace and SDK checks](../AGENTS.md#validation). CI also runs
+`cargo test -p ai-hist --no-default-features`, the crate publish dry run,
+the native binding check, optional plugin jobs, the out-of-tree consumer
+build (`examples/rust-consumer`) and the public API snapshot diff
+(`node scripts/check-public-api.mjs`). A default-surface change requires
+`--update` and a `### Rust API` changelog entry in the same PR.
+The plugin crates are not workspace members, so
 `cargo test --workspace` does not reach them — run them directly when you touch
 `plugins/`.
 
@@ -136,9 +118,8 @@ For a change under `crates/ai-hist/`, the `burn-contract-drift` job checks out
 variable), rewrites burn's `ai-hist` requirement to a path dependency on this
 checkout — so the question is "does burn pass against this code", whatever
 version burn pins — proves burn resolved it, and runs burn's relayhistory
-parity suite. A failure there means your change moves burn's ledger identity
-(message ids, timestamps, usage dedup): fix it here or document the difference
-as intended — do not work around it in burn. If burn itself is broken, re-run
-the base branch to confirm, and a maintainer can pin `BURN_REF` to a
-known-good burn commit until it is fixed. Until burn depends on `ai-hist`
-(burn #557) the job passes with a notice.
+parity suite. A failure may mean your change moves Burn's ledger identity
+(message IDs, timestamps or usage deduplication). Compare against the base
+branch and consumer evidence. Fix unintended drift here and document deliberate
+changes. If Burn itself is broken, a maintainer can pin `BURN_REF` to a
+known-good burn commit until it is fixed.
