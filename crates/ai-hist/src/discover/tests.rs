@@ -5275,6 +5275,45 @@ fn deep_page_query_budget() -> Result<()> {
             assert!(steps < 10000, "{steps} steps for {options:?}");
         }
     }
+    // Sparse multi-provider pagination amid 14,600 excluded rows must seek per
+    // selected source instead of walking excluded providers' rows.
+    conn.execute_batch(
+        "UPDATE sessions SET last_activity_ms = 20000 - CAST(session_id AS INTEGER);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<27)
+         INSERT INTO sessions(source,session_id,last_activity_ms)
+         SELECT 'codex', printf('c-%02d', i), 20000 - i * 500 FROM n
+         UNION ALL
+         SELECT 'grok', printf('g-%02d', i), 19750 - i * 500 FROM n",
+    )?;
+    let page1 = list_session_catalog_page(
+        &conn,
+        &CatalogListOptions {
+            scope: SessionScope::Local,
+            sources: vec!["codex".into(), "grok".into()],
+            limit: Some(50),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(page1.sessions.len(), 50);
+    let options = CatalogListOptions {
+        scope: SessionScope::Local,
+        sources: vec!["codex".into(), "grok".into()],
+        limit: Some(50),
+        after: page1.next_cursor,
+        ..Default::default()
+    };
+    let (sql, args) = catalog_list_query(&options);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), row_to_session)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+    let sparse_steps = stmt.get_status(StatementStatus::VmStep);
+    assert!(
+        sparse_steps < 5000,
+        "sparse multi-provider continuation scanned {sparse_steps} VM steps"
+    );
     Ok(())
 }
 
