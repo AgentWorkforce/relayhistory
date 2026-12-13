@@ -598,7 +598,7 @@ fn the_cursor_fingerprint_stamp_moves_with_archive_flags_and_nothing_else() {
     let before = store_stamps(&roots);
     assert_eq!(before.len(), 1);
     assert!(
-        !store_paths(&roots).contains(&path),
+        !store_paths(&roots).unwrap().contains(&path),
         "the file is not stamped"
     );
 
@@ -618,4 +618,58 @@ fn the_cursor_fingerprint_stamp_moves_with_archive_flags_and_nothing_else() {
     db.execute("INSERT INTO composerHeaders VALUES ('composer-c', 0)", [])
         .unwrap();
     assert_ne!(store_stamps(&roots), archived);
+}
+
+#[test]
+fn failed_desktop_enumeration_prevents_both_stamps() {
+    let mut home = Home::new();
+    let root = claude_desktop::app_dir(home.path()).join("claude-code-sessions");
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+    // ENOTDIR is deterministic even when running with elevated permissions.
+    std::fs::write(&root, b"blocked").unwrap();
+    assert!(store_paths(&home.roots()).is_none());
+    let plan = claude_desktop::plan(home.path()).unwrap();
+    assert!((plan.read)().unwrap().unread > 0);
+    let pass = home.pass("claude");
+    assert!(pass.unread && !pass.checkpoint);
+    assert!(!home.state.contains_key(STATE_KEY));
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(home.apply("claude"));
+    assert!(!home.apply("claude"));
+}
+
+#[test]
+fn idle_lifecycle_seeks_changes_and_detects_in_place_replacement() {
+    let mut home = Home::new();
+    harness_db(&home.path().join(".codex/state_5.sqlite"), CODEX_THREADS);
+    home.conn
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO sessions(source,session_id) SELECT 'codex',i FROM n;",
+        )
+        .unwrap();
+    assert!(home.apply("codex"));
+    home.catalog("claude", "unrelated");
+    home.conn.progress_handler(5000, Some(|| true));
+    let pass = home.pass("codex");
+    // Unrelated source moved the feed head: stamp advances without re-reading
+    // the Codex store, so subsequent idle checks short-circuit on head equality.
+    assert!(pass.checkpoint && !pass.changed && !pass.unread);
+    let second = home.pass("codex");
+    assert!(!second.checkpoint && !second.changed && !second.unread);
+    home.conn.progress_handler(0, None::<fn() -> bool>);
+    home.conn
+        .execute(
+            "UPDATE sessions SET session_id='thread-old' WHERE session_id='1'",
+            [],
+        )
+        .unwrap();
+    assert!(home.apply("codex"));
+    assert_eq!(home.facts("codex", "thread-old").archived, Some(true));
+    home.conn
+        .execute("DELETE FROM sessions WHERE session_id='thread-old'", [])
+        .unwrap();
+    assert!(home.apply("codex"));
+    assert!(!home.apply("codex"));
 }

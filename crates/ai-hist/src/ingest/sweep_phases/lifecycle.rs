@@ -19,11 +19,11 @@
 //! Adapter-owned providers (`crate::providers`) already hold their session
 //! row when they write the catalog, and set lifecycle there instead.
 
+use crate::change_feed::{catalog_writes_move_the_head, read_head};
 use crate::session_lifecycle::{set_session_lifecycle, SessionLifecycle};
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -128,13 +128,14 @@ pub(super) fn apply_for_source(
 /// app's session files. OpenCode's stores and Grok's session directories are
 /// already inputs of the sweep's fingerprint, and the Cursor editor's
 /// database is counted by [`store_stamps`] instead.
-pub(super) fn store_paths(roots: &crate::ProviderRoots) -> Vec<PathBuf> {
+pub(super) fn store_paths(roots: &crate::ProviderRoots) -> Option<Vec<PathBuf>> {
     let db = codex::state_db(roots);
     let mut wal = db.clone().into_os_string();
     wal.push("-wal");
     let mut paths = vec![db, PathBuf::from(wal)];
-    paths.extend(claude_desktop::session_files(&roots.home));
-    paths
+    let (files, unread) = claude_desktop::session_files(&roots.home);
+    paths.extend(files);
+    (unread == 0).then_some(paths)
 }
 
 /// The stores whose place in the sweep's fingerprint is a stamp of the facts
@@ -177,29 +178,69 @@ struct Applied {
     unread: usize,
 }
 
-/// The catalog rows a source's facts could land on: how many, and a digest
-/// of their ids. A count alone would call one session leaving as another
-/// arrives no change at all.
-fn catalog_stamp(conn: &Connection, source: &str) -> Result<String> {
-    let mut stmt = conn
-        .prepare_cached("SELECT session_id FROM sessions WHERE source = ?1 ORDER BY session_id")?;
-    let mut rows = stmt.query([source])?;
-    let mut digest = Sha256::new();
-    let mut count = 0usize;
-    while let Some(row) = rows.next()? {
-        digest.update(row.get_ref(0)?.as_bytes()?);
-        digest.update([0]);
-        count += 1;
-    }
-    let digest = digest.finalize();
-    Ok(format!(
-        "{count}:{:x}",
-        u64::from_be_bytes(digest[..8].try_into()?)
-    ))
+enum StampFreshness {
+    Stale,
+    Current,
+    Advance(crate::change_feed::Watermark),
 }
 
-/// `Some` when the reader ran; `None` when there was no store or nothing
-/// moved.
+/// An unchanged feed head proves that no session moved. If another source
+/// advanced the clock, seek only the newer catalog rows and tombstones.
+/// A replacement can reuse both the rowid and the old count.
+fn still_current(
+    conn: &Connection,
+    source: &str,
+    store: &str,
+    applied: &str,
+) -> Result<StampFreshness> {
+    let head = read_head(conn)?;
+    let Some(previous) = applied.strip_prefix(&format!("feed:{}:", head.epoch)) else {
+        return Ok(StampFreshness::Stale);
+    };
+    let Some((revision, stamp)) = previous.split_once(':') else {
+        return Ok(StampFreshness::Stale);
+    };
+    let Ok(revision) = revision.parse::<u64>() else {
+        return Ok(StampFreshness::Stale);
+    };
+    if stamp != store || revision > head.revision || !catalog_writes_move_the_head(conn)? {
+        return Ok(StampFreshness::Stale);
+    }
+    if revision == head.revision {
+        return Ok(StampFreshness::Current);
+    }
+    let changed = conn
+        .prepare_cached(
+            "SELECT 1 FROM sessions INDEXED BY idx_sessions_revision
+         WHERE revision>?1 AND source=?2
+         UNION ALL SELECT 1 FROM evidence_tombstones INDEXED BY idx_evidence_tombstones_kind_revision
+         WHERE kind='session' AND revision>?1 AND source=?2 LIMIT 1",
+        )?
+        .exists(rusqlite::params![revision, source])?;
+    if changed {
+        Ok(StampFreshness::Stale)
+    } else {
+        Ok(StampFreshness::Advance(head))
+    }
+}
+
+fn record_stamp(
+    state: &mut Map<String, Value>,
+    source: &str,
+    head: &crate::change_feed::Watermark,
+    store_stamp: &str,
+) {
+    let stamps = state
+        .entry(STATE_KEY)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(stamps) = stamps.as_object_mut() {
+        let stamp = format!("feed:{}:{}:{store_stamp}", head.epoch, head.revision);
+        stamps.insert(source.to_string(), Value::String(stamp));
+    }
+}
+
+/// `Some` when the reader ran or advanced its saved feed revision; `None` when
+/// there was no store or the saved stamp already matches the feed head.
 fn apply(
     conn: &Connection,
     state: &mut Map<String, Value>,
@@ -210,34 +251,35 @@ fn apply(
     let Some(store_stamp) = plan.stamp else {
         return Ok(None);
     };
-    let stamp = format!("{store_stamp}:{}", catalog_stamp(conn, source)?);
     let applied = state
         .get(STATE_KEY)
         .and_then(|stamps| stamps.get(source))
         .and_then(Value::as_str);
-    if applied == Some(stamp.as_str()) {
-        return Ok(None);
+    if let Some(applied) = applied {
+        match still_current(conn, source, &store_stamp, applied)? {
+            StampFreshness::Current => return Ok(None),
+            StampFreshness::Advance(head) => {
+                record_stamp(state, source, &head, &store_stamp);
+                return Ok(Some(Applied {
+                    changed: 0,
+                    unread: 0,
+                }));
+            }
+            StampFreshness::Stale => {}
+        }
     }
     let Reading { facts, unread } = (plan.read)()?;
     // One savepoint for the source: all of its facts land or none do, and
     // the writes are one commit rather than one per session.
-    conn.execute_batch("SAVEPOINT session_lifecycle")?;
-    let changed = match write_facts(conn, source, &facts) {
-        Ok(changed) => changed,
-        Err(error) => {
-            conn.execute_batch("ROLLBACK TO session_lifecycle; RELEASE session_lifecycle")?;
-            return Err(error);
-        }
-    };
-    conn.execute_batch("RELEASE session_lifecycle")?;
+    let (changed, head) = crate::store::with_savepoint(conn, "session_lifecycle", |conn| {
+        let changed = write_facts(conn, source, &facts)?;
+        // Capture our own revisions before releasing the savepoint. A
+        // concurrent write after release must invalidate the next pass.
+        Ok((changed, read_head(conn)?))
+    })?;
     // What was read is kept either way; the stamp says "all of it was".
     if unread == 0 {
-        let stamps = state
-            .entry(STATE_KEY)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(stamps) = stamps.as_object_mut() {
-            stamps.insert(source.to_string(), Value::String(stamp));
-        }
+        record_stamp(state, source, &head, &store_stamp);
     }
     Ok(Some(Applied { changed, unread }))
 }

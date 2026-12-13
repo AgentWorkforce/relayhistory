@@ -176,3 +176,60 @@ pub(super) fn management_allowed(
         && may_inherit(conn, record, prior)?
         && (previously_managed.contains_key(&record.identity()) || !record.exists(conn)?))
 }
+
+pub(super) struct PriorEvidence {
+    pub(super) snapshots: BTreeMap<(u8, String, String), RecordSnapshot>,
+    pub(super) revoked: BTreeSet<String>,
+    pub(super) previously_managed: BTreeMap<String, EvidenceRecord>,
+}
+
+pub(super) fn prior_evidence(tx: &Connection, key: &ObservationKey) -> Result<PriorEvidence> {
+    let mut snapshots = BTreeMap::new();
+    let mut ambiguous_local = false;
+    for observed in observations::list(tx, &key.source, &key.session_id)? {
+        let snapshot = read_snapshot(tx, &observed.key)?;
+        // Direct local parsers and legacy rows do not yet prove per-record
+        // ownership. Preserve canonical rows, even if byte-identical to remote
+        // evidence, while retaining each remote snapshot separately.
+        ambiguous_local |=
+            observed.key.location == SessionLocation::Local && snapshot.covered_kinds.is_empty();
+        let snapshot = restore_management(tx, &observed.key, snapshot)?;
+        snapshots.insert(owner(&observed.key), snapshot);
+    }
+    let revoked = revoke_unproven(tx, key, &snapshots, ambiguous_local)?;
+    let previously_managed = snapshots
+        .values_mut()
+        .flat_map(|snapshot| snapshot.records.iter_mut())
+        .filter_map(|item| {
+            let identity = item.record.identity();
+            // Only the reconciliation view loses management. Other
+            // connectors retain their snapshots and revision fences.
+            if revoked.contains(&identity) {
+                item.managed = false;
+            }
+            item.managed.then(|| (identity, item.record.clone()))
+        })
+        .collect();
+    Ok(PriorEvidence {
+        snapshots,
+        revoked,
+        previously_managed,
+    })
+}
+
+fn revoke_unproven(
+    tx: &Connection,
+    key: &ObservationKey,
+    snapshots: &BTreeMap<(u8, String, String), RecordSnapshot>,
+    ambiguous_local: bool,
+) -> Result<BTreeSet<String>> {
+    let previous_winners = previous_winners(tx, snapshots)?;
+    let mut revoked = observations::protected_canonical_evidence(tx, key)?;
+    for (identity, record) in previous_winners {
+        if (ambiguous_local && record.exists(tx)?) || !record.matches_canonical(tx)? {
+            observations::protect_canonical_evidence(tx, key, &identity)?;
+            revoked.insert(identity);
+        }
+    }
+    Ok(revoked)
+}

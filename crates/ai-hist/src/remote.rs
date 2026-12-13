@@ -1,7 +1,6 @@
 //! Compatibility selectors for the local distribution. Source transports live
 //! in optional packages and are composed through [`crate::sources::SourceRegistry`]
 //! or the generic source intake API. This module never reads credentials.
-use crate::ShallowSessionProvider;
 use crate::SOURCE_CHOICES;
 use anyhow::Result;
 use std::path::Path;
@@ -121,12 +120,4 @@ pub fn ensure_selected_remote_connectors_configured_for_at(
         );
     }
     anyhow::bail!("no remote provider connectors are configured: remote session {operation} requires an installed source plugin and explicitly composed host")
-}
-pub(crate) fn selected_remote_providers(
-    _home: &Path,
-    _limit: Option<usize>,
-    _selection: &SourceConnectorSelection,
-    _sources: &[String],
-) -> Vec<Box<dyn ShallowSessionProvider>> {
-    vec![]
 }

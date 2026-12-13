@@ -1,5 +1,6 @@
 //! Reading composers out of the editor database without writing to it.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -50,10 +51,39 @@ fn with_snapshot<T>(db: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> R
     Ok(out)
 }
 
+type RowsStamp = (i64, i64, i64);
+
+/// Group indexed ranges by composer key. Form both bounds from the full
+/// id: splitting a bubble key on ':' loses composers whose ids contain it.
+/// Separate aggregates avoid a bubbles × headers product.
+fn grouped_stamps(conn: &Connection, prefix: &str) -> Result<HashMap<String, RowsStamp>> {
+    let (low, high) = key_range("composerData:");
+    let mut stmt = conn.prepare(
+        "SELECT c.key, count(*), max(r.rowid), CAST(total(r.rowid) AS INTEGER)
+         FROM cursorDiskKV c CROSS JOIN cursorDiskKV r
+         WHERE c.key >= ?1 AND c.key < ?2
+           AND r.key >= ?3 || substr(c.key, ?4) || ':'
+           AND r.key <  ?3 || substr(c.key, ?4) || ';'
+         GROUP BY c.key",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        low,
+        high,
+        prefix,
+        "composerData:".len() + 1
+    ])?;
+    let mut stamps = HashMap::new();
+    while let Some(row) = rows.next()? {
+        crate::ingest::check_capture_cancelled()?;
+        stamps.insert(row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?));
+    }
+    Ok(stamps)
+}
+
 /// Rows, the highest rowid and the rowid total under one key prefix, from
 /// the key index alone. A rewritten row is a replace with a new rowid, so
 /// any change to the rows moves at least one of the three.
-fn rows_stamp(conn: &Connection, prefix: &str) -> Result<(i64, i64, i64)> {
+fn rows_stamp(conn: &Connection, prefix: &str) -> Result<RowsStamp> {
     let (low, high) = key_range(prefix);
     Ok(conn
         .prepare_cached(
@@ -66,11 +96,9 @@ fn rows_stamp(conn: &Connection, prefix: &str) -> Result<(i64, i64, i64)> {
 }
 
 /// A composer's change stamp, and whether it has any conversation at all.
-fn stamp_of(conn: &Connection, id: &str, rowid: i64, value: &[u8]) -> Result<(String, bool)> {
+fn stamp_of(rowid: i64, value: &[u8], bubbles: RowsStamp, headers: RowsStamp) -> (String, bool) {
     let digest = Sha256::digest(value);
     let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let bubbles = rows_stamp(conn, &format!("bubbleId:{id}:"))?;
-    let headers = rows_stamp(conn, &format!("composerConvHeaders:{id}:"))?;
     let inline = serde_json::from_slice::<Value>(value)
         .ok()
         .and_then(|data| data.get("conversation")?.as_array().map(Vec::len))
@@ -79,7 +107,7 @@ fn stamp_of(conn: &Connection, id: &str, rowid: i64, value: &[u8]) -> Result<(St
         "cursor-editor:{rowid}:{hash}:b{}.{}.{}:h{}.{}.{}",
         bubbles.0, bubbles.1, bubbles.2, headers.0, headers.1, headers.2
     );
-    Ok((stamp, bubbles.0 > 0 || inline > 0))
+    (stamp, bubbles.0 > 0 || inline > 0)
 }
 
 pub(super) fn millis(value: Option<&Value>) -> Option<i64> {
@@ -103,45 +131,53 @@ fn has_store(conn: &Connection) -> Result<bool> {
 
 /// Every composer that has a conversation, with its stamp and recency.
 pub(crate) fn composer_heads(db: &Path) -> Result<Vec<ComposerHead>> {
-    with_snapshot(db, |conn| {
-        if !has_store(conn)? {
-            return Ok(Vec::new());
-        }
-        let (low, high) = key_range("composerData:");
-        let mut stmt = conn.prepare(
-            "SELECT rowid, key, CAST(value AS BLOB) FROM cursorDiskKV \
+    with_snapshot(db, read_heads)
+}
+
+fn read_heads(conn: &Connection) -> Result<Vec<ComposerHead>> {
+    if !has_store(conn)? {
+        return Ok(Vec::new());
+    }
+    let bubbles = grouped_stamps(conn, "bubbleId:")?;
+    let headers = grouped_stamps(conn, "composerConvHeaders:")?;
+    let (low, high) = key_range("composerData:");
+    let mut stmt = conn.prepare(
+        "SELECT rowid, key, CAST(value AS BLOB) FROM cursorDiskKV \
              WHERE key >= ?1 AND key < ?2 ORDER BY key",
-        )?;
-        let rows = stmt
-            .query_map([low, high], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut heads = Vec::new();
-        for (rowid, key, value) in rows {
-            crate::ingest::check_capture_cancelled()?;
-            let id = &key["composerData:".len()..];
-            if id.is_empty() {
-                continue;
-            }
-            let (stamp, has_conversation) = stamp_of(conn, id, rowid, &value)?;
-            if !has_conversation {
-                continue;
-            }
-            let data = serde_json::from_slice::<Value>(&value).unwrap_or(Value::Null);
-            let recency_ms = millis(data.get("lastUpdatedAt")).or(millis(data.get("createdAt")));
-            heads.push(ComposerHead {
-                session_id: id.to_string(),
-                stamp,
-                recency_ms,
-            });
+    )?;
+    let rows = stmt.query_map([low, high], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+        ))
+    })?;
+    let mut heads = Vec::new();
+    for row in rows {
+        let (rowid, key, value) = row?;
+        crate::ingest::check_capture_cancelled()?;
+        let id = &key["composerData:".len()..];
+        if id.is_empty() {
+            continue;
         }
-        Ok(heads)
-    })
+        let (stamp, has_conversation) = stamp_of(
+            rowid,
+            &value,
+            bubbles.get(&key).copied().unwrap_or_default(),
+            headers.get(&key).copied().unwrap_or_default(),
+        );
+        if !has_conversation {
+            continue;
+        }
+        let data = serde_json::from_slice::<Value>(&value).unwrap_or(Value::Null);
+        let recency_ms = millis(data.get("lastUpdatedAt")).or(millis(data.get("createdAt")));
+        heads.push(ComposerHead {
+            session_id: id.to_string(),
+            stamp,
+            recency_ms,
+        });
+    }
+    Ok(heads)
 }
 
 /// One composer's stamp, or `None` when the database no longer holds it or
@@ -151,7 +187,12 @@ pub(crate) fn composer_stamp(db: &Path, id: &str) -> Result<Option<String>> {
         let Some((rowid, value)) = composer_row(conn, id)? else {
             return Ok(None);
         };
-        let (stamp, has_conversation) = stamp_of(conn, id, rowid, &value)?;
+        let (stamp, has_conversation) = stamp_of(
+            rowid,
+            &value,
+            rows_stamp(conn, &format!("bubbleId:{id}:"))?,
+            rows_stamp(conn, &format!("composerConvHeaders:{id}:"))?,
+        );
         Ok(has_conversation.then_some(stamp))
     })
 }
@@ -291,4 +332,54 @@ fn workspace_folder(db: &Path, data: &Value) -> Option<String> {
         .join("workspace.json");
     let json = serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok()?;
     crate::ingest::cursor_store::file_uri_path(json.get("folder")?.as_str()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    thread_local! { static SELECTS: Cell<usize> = const { Cell::new(0) }; }
+    fn count(sql: &str) {
+        if sql.trim_start().starts_with("SELECT") {
+            SELECTS.set(SELECTS.get() + 1);
+        }
+    }
+
+    #[test]
+    fn composer_query_budget() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value TEXT);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            INSERT INTO cursorDiskKV SELECT 'composerData:'||i,'{}' FROM n;
+            INSERT INTO cursorDiskKV SELECT 'bubbleId:'||substr(key,14)||':a','{}' FROM cursorDiskKV;
+            INSERT INTO cursorDiskKV SELECT 'composerConvHeaders:'||substr(key,14)||':b','{}' FROM cursorDiskKV WHERE key LIKE 'composerData:%';")?;
+        conn.execute_batch(
+            r#"INSERT INTO cursorDiskKV VALUES
+            ('composerData:1:nested','{}'),
+            ('bubbleId:1:nested:x','{}'),
+            ('bubbleId:1:nested:y','{}'),
+            ('composerConvHeaders:1:second','{}'),
+            ('composerData:inline','{"conversation":[{}]}'),
+            ('composerData:empty','{}'),
+            ('composerConvHeaders:empty:only','{}');"#,
+        )?;
+        conn.trace(Some(count));
+        let heads = read_heads(&conn)?;
+        conn.trace(None);
+        assert_eq!(heads.len(), 10002);
+        assert_eq!(SELECTS.take(), 4);
+        for head in heads {
+            let id = &head.session_id;
+            let (rowid, value) = composer_row(&conn, id)?.unwrap();
+            let (expected, present) = stamp_of(
+                rowid,
+                &value,
+                rows_stamp(&conn, &format!("bubbleId:{id}:"))?,
+                rows_stamp(&conn, &format!("composerConvHeaders:{id}:"))?,
+            );
+            assert!(present);
+            assert_eq!(head.stamp, expected);
+        }
+        Ok(())
+    }
 }

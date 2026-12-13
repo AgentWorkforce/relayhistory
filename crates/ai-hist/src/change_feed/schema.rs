@@ -5,7 +5,7 @@ use super::{
     feed_identity_exists, reconcile_export_schema, stored_columns, ChangeKind,
     EXPORT_SCHEMA_DIGEST_COLUMN, KINDS_COLUMN, MIGRATION, REVISION_COLUMN,
 };
-use crate::store::{ensure_columns, migration_applied};
+use crate::store::{ensure_columns, migration_applied, Schema};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -149,20 +149,18 @@ pub(crate) fn release_update_guard(conn: &Connection, table: &str) -> Result<()>
 /// delete, an update that changes a column -- moves the database-wide
 /// clock: the clock and the feed's identity exist, and the three `sessions`
 /// triggers that bump it are installed. This is the one guarantee a catalog
-/// digest keyed on the head needs, checked in five schema lookups rather than
-/// the full [`schema_is_current`] walk over every feed table, since it runs
+/// digest keyed on the head needs, checked in one scan of the schema since it runs
 /// on every tick, forced or not.
 pub(crate) fn catalog_writes_move_the_head(conn: &Connection) -> Result<bool> {
-    let mut object = conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE name = ? LIMIT 1")?;
-    for name in ["observation_clock", "change_feed_store"] {
-        if !object.exists([name])? {
-            return Ok(false);
-        }
-    }
-    for trigger in trigger_names(ChangeKind::Session) {
-        if !object.exists([trigger])? {
-            return Ok(false);
-        }
+    let count: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM sqlite_master WHERE
+         (type='table' AND name IN ('observation_clock','change_feed_store'))
+         OR (type='trigger' AND name IN (?1,?2,?3))",
+        )?
+        .query_row(trigger_names(ChangeKind::Session), |row| row.get(0))?;
+    if count != 5 {
+        return Ok(false);
     }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM change_feed_store WHERE singleton = 1)",
@@ -172,35 +170,27 @@ pub(crate) fn catalog_writes_move_the_head(conn: &Connection) -> Result<bool> {
     .map_err(Into::into)
 }
 
-/// Whether every one of `names` is in `sqlite_master`, through `object`
-/// (`SELECT 1 FROM sqlite_master WHERE name = ?`).
-fn all_exist(
-    object: &mut rusqlite::Statement<'_>,
-    names: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Result<bool> {
-    for name in names {
-        if !object.exists([name.as_ref()])? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether this database has everything [`init_schema`] would add.
 pub(crate) fn schema_is_current(conn: &Connection) -> Result<bool> {
-    let mut object = conn.prepare("SELECT 1 FROM sqlite_master WHERE name = ? LIMIT 1")?;
-    if !feed_store_is_current(conn, &mut object)? {
+    Schema::check(conn, |schema| current_in(conn, schema))
+}
+
+pub(crate) fn current_in(conn: &Connection, schema: &Schema) -> Result<bool> {
+    if !feed_store_is_current(conn, schema)? {
         return Ok(false);
     }
     for kind in ChangeKind::ALL {
-        if !kind_feed_is_current(conn, &mut object, *kind)? {
+        if !kind_feed_is_current(conn, schema, *kind)? {
             return Ok(false);
         }
     }
-    if !all_exist(&mut object, PRESENCE_TRIGGERS)? {
+    if !PRESENCE_TRIGGERS
+        .iter()
+        .all(|name| schema.has("trigger", name))
+    {
         return Ok(false);
     }
-    if !update_trigger_is_current(conn, PRESENCE_TRIGGERS[1], PRESENCE_MOVED_GUARD)? {
+    if !schema.trigger_has(PRESENCE_TRIGGERS[1], PRESENCE_MOVED_GUARD) {
         return Ok(false);
     }
     let bound: bool = conn.query_row(
@@ -211,22 +201,22 @@ pub(crate) fn schema_is_current(conn: &Connection) -> Result<bool> {
     if !bound {
         return Ok(false);
     }
-    Ok(migration_applied(conn, MIGRATION)? && migration_applied(conn, "history_feed_identity_v2")?)
+    Ok(schema.migrated(MIGRATION) && schema.migrated("history_feed_identity_v2"))
 }
 
 /// Whether the feed's own tables exist and its identity row carries an
 /// export-schema digest.
-fn feed_store_is_current(conn: &Connection, object: &mut rusqlite::Statement<'_>) -> Result<bool> {
-    if !all_exist(
-        object,
-        [
-            "evidence_tombstones",
-            "consumer_cursors",
-            "idx_evidence_tombstones_kind_revision",
-            "observation_clock",
-            "change_feed_store",
-        ],
-    )? {
+fn feed_store_is_current(conn: &Connection, schema: &Schema) -> Result<bool> {
+    if ![
+        "evidence_tombstones",
+        "consumer_cursors",
+        "observation_clock",
+        "change_feed_store",
+    ]
+    .iter()
+    .all(|name| schema.has("table", name))
+        || !schema.has("index", "idx_evidence_tombstones_kind_revision")
+    {
         return Ok(false);
     }
     let identified: bool = conn.query_row(
@@ -259,23 +249,19 @@ fn feed_store_is_current(conn: &Connection, object: &mut rusqlite::Statement<'_>
 
 /// Whether `kind`'s table is fed: its revision index, its stamping triggers
 /// and its revision column.
-fn kind_feed_is_current(
-    conn: &Connection,
-    object: &mut rusqlite::Statement<'_>,
-    kind: ChangeKind,
-) -> Result<bool> {
+fn kind_feed_is_current(conn: &Connection, schema: &Schema, kind: ChangeKind) -> Result<bool> {
     let table = kind.table();
-    if !object.exists([table.revision_index()])? {
+    if !schema.has("index", &table.revision_index()) {
         return Ok(false);
     }
     let [insert, update, delete] = trigger_names(kind);
-    if !all_exist(object, [insert, delete])? {
+    if !schema.has("trigger", &insert) || !schema.has("trigger", &delete) {
         return Ok(false);
     }
     // The update trigger must also guard on the table's columns as they
     // are now: one built before a column was added would let an update
     // that changes only that column go unreported.
-    if !update_trigger_is_current(conn, &update, &update_guard(conn, table.name)?)? {
+    if !schema.trigger_has(&update, &update_guard(conn, table.name)?) {
         return Ok(false);
     }
     let stamped: bool = conn.query_row(

@@ -379,7 +379,7 @@ fn reopen_claude_responses_without_requests(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const STANDALONE_RECORDS_MIGRATION: &str = "claude_standalone_records_v1";
+pub(crate) const STANDALONE_RECORDS_MIGRATION: &str = "claude_standalone_records_v1";
 
 /// Whether [`reopen_claude_responses_without_requests`] has yet to run.
 pub(crate) fn standalone_records_migration_pending(conn: &Connection) -> Result<bool> {

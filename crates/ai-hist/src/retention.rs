@@ -196,8 +196,8 @@ pub(crate) fn clear_grok_usage_replay(conn: &Connection, session: &str) -> anyho
 pub(crate) fn init_indexes(conn: &Connection) -> anyhow::Result<()> {
     schema::init_indexes(conn)
 }
-pub(crate) fn indexes_current(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(schema::indexes_current(conn)? && changes::present(conn)?)
+pub(crate) fn indexes_current(indexes: &std::collections::HashSet<String>) -> bool {
+    schema::indexes_present(indexes)
 }
 pub(crate) fn init_schema(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS store_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
