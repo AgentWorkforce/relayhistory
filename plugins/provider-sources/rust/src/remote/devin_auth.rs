@@ -16,6 +16,7 @@ use super::devin_cloud::{DevinCloudProvider, UreqDevinTransport};
 
 /// The Devin API coordinates resolved from the Devin CLI's own files and
 /// explicit environment overrides. The bearer is never logged or returned.
+#[derive(Clone)]
 pub(super) struct DevinAuth {
     pub(super) bearer: String,
     pub(super) org_id: String,
@@ -147,12 +148,34 @@ pub(super) fn devin_auth_explicit(
         !org_id.trim().is_empty(),
         "INVALID_ARGUMENT: Devin organization id is empty"
     );
+    // The shared URL guard includes the rejected URL in its diagnostic. A
+    // host-provided URL may contain sensitive material, so keep that detail
+    // out of errors from the explicit credential API.
+    let supplied_url = base_url.unwrap_or("https://api.devin.ai");
+    let invalid_url = || anyhow::anyhow!("INVALID_ARGUMENT: invalid Devin API base URL");
+    let parsed = url::Url::parse(supplied_url).map_err(|_| invalid_url())?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+        _ => false,
+    };
+    anyhow::ensure!(
+        parsed.host().is_some()
+            && (parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback))
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none(),
+        invalid_url()
+    );
     checked_auth(
         bearer.trim().to_string(),
         org_id.trim().to_string(),
-        base_url.unwrap_or("https://api.devin.ai"),
+        parsed.as_str(),
         "INVALID_ARGUMENT",
     )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
 /// The guards every `DevinAuth` passes — from files, env or a host's own

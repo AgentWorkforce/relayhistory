@@ -525,6 +525,12 @@ exist; the escalation triggers above are restated there.
 | --- | --- | --- |
 | amp (hosted TypeScript projection) | Messages and raw evidence | `ai-hist/amp-source` retains native protocol message IDs/revisions, timestamped user/assistant text, raw message JSON, typed tool calls with native IDs/names/inputs, and normalized tool results with call IDs/statuses/outputs/errors, including mixed messages. Each native message keeps an `amp:<session>:<message>` convergence envelope; mixed user prose and tool results also emit a searchable `amp-tool-results:<session>:<message>` tool envelope with the same native ID/revision, preserving exact human prompt text. Other messages emit one envelope. Positional and generic IDs are rejected. A current CLI export established the field mapping. Unknown unions remain markers; user envelopes containing only tool results become tool records. No local Rust source, built-in discovery, pricing or token estimates. Cloud owns transport, selection, credential custody, injection and acknowledged upload state. |
 
+## Devin Cloud connector capture
+
+| Provider | Evidence | Coverage / limitations |
+| --- | --- | --- |
+| devin-cloud | Shallow organization session listing | A host-resolved `RemoteCredential` and Devin CLI file auth use the same v3 listing, session ID, locator, stamp and preview mapping. The explicit path validates its bearer, path-safe organization ID and HTTPS or loopback URL before network access, without reading CLI files or environment credentials. Listing does not hydrate messages or send to sessions. Targeted acquisition remains a separate call; no usage, tool or file-edit evidence is inferred from listing metadata. |
+
 <!-- BEGIN GENERATED PROVIDER CAPTURE -->
 ## Added provider capture matrix
 

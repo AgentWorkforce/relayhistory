@@ -147,7 +147,13 @@ pub(super) fn devin_session_hex(id: &str) -> Option<&str> {
 /// `ViewOrgSessions`, sends need `ManageOrgSessions`. Every 2xx is success:
 /// a POST may answer 201 or 204, and treating an acknowledged send as a
 /// failure would invite a duplicate retry.
-fn ensure_devin_status(what: &str, scope: &str, status: u16, body: &str) -> Result<()> {
+pub(super) fn ensure_devin_status(
+    what: &str,
+    scope: &str,
+    status: u16,
+    body: &str,
+    bearer: &str,
+) -> Result<()> {
     match status {
         200..=299 => Ok(()),
         401 => anyhow::bail!(
@@ -159,13 +165,17 @@ fn ensure_devin_status(what: &str, scope: &str, status: u16, body: &str) -> Resu
         404 => anyhow::bail!("SESSION_NOT_FOUND: {what} was not found"),
         422 => anyhow::bail!(
             "INVALID_ARGUMENT: api.devin.ai rejected {what} (HTTP 422): {}",
-            excerpt_one_line(body)
+            excerpt_one_line(&body.replace(bearer, "[REDACTED]"))
         ),
         status => anyhow::bail!(
             "CONNECTOR_FAILURE: {what} failed (HTTP {status}): {}",
-            excerpt_one_line(body)
+            excerpt_one_line(&body.replace(bearer, "[REDACTED]"))
         ),
     }
+}
+
+fn redact_bearer_error(error: anyhow::Error, bearer: &str) -> anyhow::Error {
+    anyhow::anyhow!(format!("{error:#}").replace(bearer, "[REDACTED]"))
 }
 
 /// `category` values the v3 listing assigns to code-review work. Cognition's
@@ -363,9 +373,10 @@ pub(super) fn acquire_devin_remote_session_at(
     session_id: &str,
     transport: &dyn DevinTransport,
 ) -> Result<RemoteSessionEvidence> {
-    let Some(hex) = devin_session_hex(session_id) else {
-        anyhow::bail!("INVALID_ARGUMENT: remote Devin session id is malformed");
-    };
+    anyhow::ensure!(
+        devin_session_hex(session_id).is_some(),
+        "INVALID_ARGUMENT: remote Devin session id is malformed"
+    );
     let auth = match devin_auth(credentials_path, config_path) {
         Ok(auth) => auth,
         Err(_) => {
@@ -375,6 +386,17 @@ pub(super) fn acquire_devin_remote_session_at(
             })
         }
     };
+    acquire_devin_remote_session(&auth, session_id, transport)
+}
+
+fn acquire_devin_remote_session(
+    auth: &DevinAuth,
+    session_id: &str,
+    transport: &dyn DevinTransport,
+) -> Result<RemoteSessionEvidence> {
+    let Some(hex) = devin_session_hex(session_id) else {
+        anyhow::bail!("INVALID_ARGUMENT: remote Devin session id is malformed");
+    };
     let mut records = Vec::new();
     let mut seen_prompts = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -382,7 +404,7 @@ pub(super) fn acquire_devin_remote_session_at(
     let mut hasher = Sha256::new();
     for _ in 0..MAX_LIST_PAGES {
         let url = devin_page_url(
-            &auth,
+            auth,
             &format!("sessions/devin-{hex}/messages"),
             DEVIN_PAGE_LIMIT,
             cursor.as_deref(),
@@ -393,6 +415,7 @@ pub(super) fn acquire_devin_remote_session_at(
             "ViewOrgSessions",
             response.status,
             &response.body,
+            &auth.bearer,
         )?;
         source_bytes = source_bytes.saturating_add(response.body.len());
         anyhow::ensure!(
@@ -427,6 +450,7 @@ pub(super) fn acquire_devin_remote_session_at(
 pub struct DevinCloudProvider {
     credentials_path: PathBuf,
     config_path: PathBuf,
+    explicit_auth: Option<DevinAuth>,
     transport: Box<dyn DevinTransport>,
     limit: Option<usize>,
     fetched: FetchedRows,
@@ -442,16 +466,35 @@ impl DevinCloudProvider {
         Self {
             credentials_path,
             config_path,
+            explicit_auth: None,
             transport: Box::new(transport),
             limit,
             fetched: FetchedRows::default(),
+        }
+    }
+
+    pub(super) fn new_explicit(auth: DevinAuth, limit: Option<usize>) -> Self {
+        Self {
+            credentials_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            explicit_auth: Some(auth),
+            transport: Box::new(UreqDevinTransport),
+            limit,
+            fetched: FetchedRows::default(),
+        }
+    }
+
+    fn auth(&self) -> Result<DevinAuth> {
+        match &self.explicit_auth {
+            Some(auth) => Ok(auth.clone()),
+            None => devin_auth(&self.credentials_path, &self.config_path),
         }
     }
 }
 
 impl ShallowSessionProvider for DevinCloudProvider {
     fn check_available(&self, _home: &Path) -> Result<()> {
-        devin_auth(&self.credentials_path, &self.config_path)?;
+        self.auth()?;
         Ok(())
     }
 
@@ -460,12 +503,20 @@ impl ShallowSessionProvider for DevinCloudProvider {
         _home: &Path,
         observation: &ai_hist::observations::SessionObservation,
     ) -> Result<RemoteSessionEvidence> {
-        acquire_devin_remote_session_at(
-            &self.credentials_path,
-            &self.config_path,
-            &observation.key.session_id,
-            self.transport.as_ref(),
-        )
+        match &self.explicit_auth {
+            Some(auth) => acquire_devin_remote_session(
+                auth,
+                &observation.key.session_id,
+                self.transport.as_ref(),
+            )
+            .map_err(|error| redact_bearer_error(error, &auth.bearer)),
+            None => acquire_devin_remote_session_at(
+                &self.credentials_path,
+                &self.config_path,
+                &observation.key.session_id,
+                self.transport.as_ref(),
+            ),
+        }
     }
 
     fn connector_id(&self) -> &str {
@@ -484,7 +535,14 @@ impl ShallowSessionProvider for DevinCloudProvider {
         _env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
-        let auth = devin_auth(&self.credentials_path, &self.config_path)?;
+        let auth = self.auth()?;
+        if self.limit == Some(0) {
+            self.fetched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            return Ok(Vec::new());
+        }
         let mut candidates = Vec::new();
         let mut rows = BTreeMap::new();
         let mut cursor: Option<String> = None;
@@ -497,12 +555,19 @@ impl ShallowSessionProvider for DevinCloudProvider {
                 None => DEVIN_PAGE_LIMIT,
             };
             let url = devin_page_url(&auth, "sessions", page_limit, cursor.as_deref());
-            let response = self.transport.get(&url, &auth.bearer)?;
+            let response = self.transport.get(&url, &auth.bearer).map_err(|error| {
+                if self.explicit_auth.is_some() {
+                    redact_bearer_error(error, &auth.bearer)
+                } else {
+                    error
+                }
+            })?;
             ensure_devin_status(
                 "Devin session list",
                 "ViewOrgSessions",
                 response.status,
                 &response.body,
+                &auth.bearer,
             )?;
             let page = parse_devin_page(&response.body, "session list")?;
             let before = candidates.len();
@@ -544,67 +609,4 @@ impl ShallowSessionProvider for DevinCloudProvider {
     ) -> Result<Option<ShallowSession>> {
         Ok(take_fetched(&self.fetched, &candidate.locator))
     }
-}
-
-// ---------------------------------------------------------------------------
-// send — POST .../sessions/{devin_id}/messages (ManageOrgSessions)
-// ---------------------------------------------------------------------------
-
-/// Post one message into a remote Devin session:
-/// `POST /v3/organizations/{org}/sessions/{devin_id}/messages`, the route the
-/// v3 API documents for sending into an active session (a suspended session
-/// is resumed). Needs `ManageOrgSessions` — strictly broader than the read
-/// scope — so a 403 on this path names the missing scope instead of implying
-/// the connector was never configured.
-pub(super) fn send_devin_session_message_at(
-    credentials_path: &Path,
-    config_path: &Path,
-    session_id: &str,
-    message: &str,
-    transport: &dyn DevinTransport,
-) -> Result<()> {
-    // Argument validation stays ahead of the credential lookup: a malformed
-    // request reports INVALID_ARGUMENT even when no sign-in resolves, which
-    // is what the connector's callers learned to expect.
-    validate_send_args(session_id, message)?;
-    let auth = devin_auth(credentials_path, config_path)?;
-    send_devin_session_message(&auth, session_id, message, transport)
-}
-
-/// [`send_devin_session_message_at`] with the credential already resolved:
-/// a host holding its own Devin credential — a workspace credential store,
-/// say — sends as `auth` without the connector's file/env lookup.
-/// The send's argument checks, shared so the file/env path and the
-/// host-credential path refuse malformed input identically. Returns the
-/// session's hex ID.
-fn validate_send_args<'a>(session_id: &'a str, message: &str) -> Result<&'a str> {
-    let hex = devin_session_hex(session_id)
-        .context("INVALID_ARGUMENT: remote Devin session id is malformed")?;
-    anyhow::ensure!(
-        !message.trim().is_empty() && message.len() <= super::MAX_REMOTE_MESSAGE_BYTES,
-        "INVALID_ARGUMENT: message must be non-empty and within {} bytes",
-        super::MAX_REMOTE_MESSAGE_BYTES,
-    );
-    Ok(hex)
-}
-
-pub(super) fn send_devin_session_message(
-    auth: &DevinAuth,
-    session_id: &str,
-    message: &str,
-    transport: &dyn DevinTransport,
-) -> Result<()> {
-    let hex = validate_send_args(session_id, message)?;
-    let url = format!(
-        "{}/v3/organizations/{}/sessions/devin-{hex}/messages",
-        auth.base_url, auth.org_id,
-    );
-    let body = json!({ "message": message });
-    let response = transport.post(&url, &auth.bearer, &body)?;
-    ensure_devin_status(
-        "Devin session message",
-        "ManageOrgSessions",
-        response.status,
-        &response.body,
-    )
 }

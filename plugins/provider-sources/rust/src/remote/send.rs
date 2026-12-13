@@ -10,9 +10,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::devin_auth::{devin_auth_explicit, devin_config_path, devin_credentials_path};
-use super::devin_cloud::{
-    send_devin_session_message, send_devin_session_message_at, UreqDevinTransport,
-};
+use super::devin_cloud::UreqDevinTransport;
+use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
 use super::DEVIN_CLOUD_CONNECTOR;
 
 /// Post `message` into the remote session `session_id` belongs to, through
@@ -50,6 +49,16 @@ pub struct RemoteCredential {
     pub org_id: String,
     /// v3 base URL; `None` — the usual case — is `https://api.devin.ai`.
     pub base_url: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCredential")
+            .field("bearer", &"[REDACTED]")
+            .field("org_id", &"[REDACTED]")
+            .field("base_url", &self.base_url.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// [`send_remote_message_at`] with a host-resolved credential: the send runs

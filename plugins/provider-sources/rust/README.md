@@ -12,6 +12,12 @@ and register the returned `ShallowSessionProvider`. Construction does not read
 credentials or use a transport. Supported connector IDs are `claude-web`,
 `codex-cloud`, `devin-cloud` and `cursor-cloud`; unknown IDs fail before any
 provider activity.
+For a host-resolved Devin credential, call
+`remote::provider_with("devin-cloud", instance, limit, &RemoteCredential)`.
+It validates the bearer, organization id and optional base URL at construction,
+then uses only those coordinates for listing and targeted acquisition. A missing
+base URL defaults to `https://api.devin.ai`; this path does not consult CLI files
+or credential environment variables. Other connector IDs reject explicit auth.
 Instances are non-secret user configuration keys. Provider sign-in remains owned
 by the provider CLIs. `RELAYHISTORY_CLAUDE_CREDENTIALS` and
 `RELAYHISTORY_CLAUDE_API_BASE_URL` retain their original meanings. Devin reads

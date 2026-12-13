@@ -4,7 +4,7 @@
  * deprecation in favour of AgentWorkforce/relayhistory-pipeline (owned by
  * layered-sessions-pipeline); the lead prompt steers new hosted work there.
  *
- * The first Codex lead (module 0.1.27 `lead`): OpenAI GPT-6.2 Astra (Khaliq,
+ * The first Codex lead (module 0.1.27 `lead`): OpenAI GPT-6.3 Astra (Khaliq,
  * 2026-11-17: "it should use openai astra 6.2"). The host signs Codex in from
  * its own OpenAI key parameter, which nothing exports to secrets.env.
  *
@@ -39,12 +39,18 @@ export default defineLayeredAgent({
   laneFiles: ["lead-prompt.md", "setup-lane.sh"],
   // The first repo is the lead's working directory and the ledger's repository.
   repos: ["AgentWorkforce/relayhistory", "AgentWorkforce/relayhistory-cloud"],
-  relayDescription: "relayhistory layered lead: relayhistory and relayhistory-cloud (EC2, Codex GPT-6.2 Astra)",
+  relayDescription: "relayhistory layered lead: relayhistory and relayhistory-cloud (EC2, Codex GPT-6.3 Astra)",
   names: { platformPrefix: `/relaycast-agent-host/${stage}` },
-  lead: { harness: "codex", model: "gpt-6.2-astra", openaiKeyParam: `/relaycast-agent-host/${stage}/openai-api-key-relayhistory` },
+  lead: { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: `/relaycast-agent-host/${stage}/openai-api-key-relayhistory` },
   // The Agent Relay sessions MCP, registered for Codex in ~/.codex/config.toml
   // (and for Claude Code in ~/.claude.json). Read by name only.
-  relaySessions: { tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory` },
+  // Kit 0.1.57: dev runs on the staging Relay. profile "staging" renders the
+  // staging sessions MCP URL and RELAY_PROFILE=staging; prod keeps the kit's
+  // production defaults (no lines).
+  relaySessions: {
+    tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory`,
+    ...(stage === "dev" ? { profile: "staging" as const } : {}),
+  },
   // The A2A card the lead publishes on the relay (set_relay_agent_card).
   card: {
     description:
