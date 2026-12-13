@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-mod claude_desktop;
+pub(crate) mod claude_desktop;
 mod codex;
 mod cursor;
 mod grok;

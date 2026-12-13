@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased - Minor]
 
+### Fixed
+
+- The session catalog now reports the Claude client that opened a fork when its copied history fills the start of the transcript. Previously indexed forks are checked again on discovery.
+
 ### Rust API
 
 - `history_provider_sources::remote::provider_with` constructs a `devin-cloud` provider from a host-resolved `RemoteCredential`. It uses the same shallow listing and identity mapping as file auth, while validating credentials without CLI file or environment lookup.

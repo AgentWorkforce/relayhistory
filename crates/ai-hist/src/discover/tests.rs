@@ -301,6 +301,581 @@ fn claude_discovery_reads_the_entrypoint_as_the_originator() {
 }
 
 #[test]
+fn claude_fork_reads_its_own_entrypoint_after_a_large_inherited_history() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let desktop = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org");
+    write(
+        &desktop.join("local_child.json"),
+        r#"{"sessionId":"local_child","cliSessionId":"fork","forkedFromSessionId":"local_parent"}"#,
+    );
+    // A directory in place of a session file fails to read even as root.
+    let unreadable = desktop.join("local_import.json");
+    fs::create_dir(&unreadable).unwrap();
+    // A fork lookup skips an unrelated payload after reading its leading id.
+    let other = desktop.join("local_other.json");
+    write(&other, &serde_json::json!({
+        "cliSessionId": "other", "padding": "x".repeat(64 * 1024)
+    }).to_string());
+    let parent = r#"{"sessionId":"parent","entrypoint":"cli"}"#;
+    let inherited = format!("{parent}\n").repeat(HEAD_SCAN_MAX_BYTES as usize / parent.len() + 1);
+    let body = format!(
+        "{inherited}{}\n{}\n{}\n",
+        r#"{"sessionId":"fork","entrypoint":"claude-desktop"}"#,
+        r#"{"sessionId":"fork","entrypoint":"cli"}"#,
+        r#"{"sessionId":"parent","entrypoint":"sdk-ts"}"#,
+    );
+    claude_session(home.path(), "fork", &body, 1_750_000_000_000);
+    let unknown = format!(
+        "{inherited}{}\n{}\n",
+        r#"{"entrypoint":"cli"}"#,
+        r#"{"sessionId":"unknown"}"#,
+    );
+    claude_session(home.path(), "unknown", &unknown, 1_750_000_000_000);
+
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(
+        found.row("fork").originator.as_deref(),
+        Some("claude-desktop")
+    );
+    assert_eq!(found.row("unknown").originator, None);
+
+    assert_eq!(crate::ingest::sweep_phases::lifecycle::claude_desktop::fully_read(&other), Some(false));
+
+    // A terminal resume moves the opening messages out of the tail. Both
+    // the existing catalog and a fresh one still identify the desktop fork.
+    let terminal = r#"{"sessionId":"fork","entrypoint":"cli"}"#;
+    let resumed = format!("{body}{}", format!("{terminal}\n").repeat(2_000));
+    claude_session(home.path(), "fork", &resumed, 1_750_000_100_000);
+    let snapshot = Candidate {
+        source: "claude",
+        locator: "fork.jsonl".into(),
+        session_id: None,
+        stamp: String::new(),
+        recency_hint_ms: None,
+    };
+    let captured = claude_shallow_session_from_bytes(&snapshot, resumed.as_bytes(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.originator.as_deref(), Some("claude-desktop"));
+    for db in [&conn, &catalog()] {
+        let after = discover(db, home.path(), &only(&["claude"]));
+        assert_eq!(after.row("fork").originator.as_deref(), Some("claude-desktop"));
+    }
+
+    // Repairing a previously missing native fork marker rechecks just
+    // that session even if its transcript never changes.
+    fs::remove_dir(&unreadable).unwrap();
+    write(
+        &unreadable,
+        r#"{"sessionId":"local_import","cliSessionId":"unknown","forkedFromSessionId":"local_parent"}"#,
+    );
+    let repaired = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(repaired.summary.counters.shallow_reads, 1);
+    assert_eq!(repaired.row("unknown").originator.as_deref(), Some("claude-desktop"));
+
+    // An unchanged fork previously catalogued without an originator is repaired once.
+    conn.execute(
+        "UPDATE sessions SET originator = NULL WHERE source = 'claude' AND session_id = 'fork'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE session_observations SET source_stamp = REPLACE(source_stamp, ?1, 'v18:') \
+         WHERE source = 'claude' AND session_id = 'fork'",
+        [format!("v{SHALLOW_SCANNER_VERSION}:")],
+    )
+    .unwrap();
+    let upgraded = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(upgraded.summary.counters.shallow_reads, 1);
+    assert_eq!(
+        upgraded.row("fork").originator.as_deref(),
+        Some("claude-desktop")
+    );
+    let cached = discover(&conn, home.path(), &only(&["claude"]));
+    assert!(cached.row("fork").from_cache);
+}
+
+#[test]
+fn a_native_fork_with_only_its_own_id_recovers_the_client_from_a_padded_manifest_id() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let path = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_child.json");
+    claude_session(home.path(), "child", "{\"sessionId\":\"child\"}\n", 1_750_000_000_000);
+    let options = only(&["claude"]);
+    assert_eq!(discover(&conn, home.path(), &options).row("child").originator, None);
+    write(&path, r#"{"cliSessionId":" child ","forkedFromSessionId":"parent"}"#);
+    let found = discover(&conn, home.path(), &options);
+    assert_eq!(found.row("child").originator.as_deref(), Some("claude-desktop"));
+}
+
+#[test]
+fn a_limited_claude_listing_does_not_read_native_metadata_for_an_unambiguous_session() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let desktop = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path());
+    let manifest = desktop.join("claude-code-sessions/account/org/local_other.json");
+    write(&manifest, r#"{"cliSessionId":"other","forkedFromSessionId":"parent"}"#);
+    claude_session(home.path(), "term", "{\"sessionId\":\"term\",\"entrypoint\":\"cli\"}\n", 1_750_000_000_000);
+    let mut options = only(&["claude"]);
+    options.limit = Some(1);
+    let found = discover(&conn, home.path(), &options);
+    assert_eq!(found.row("term").originator.as_deref(), Some("cli"));
+    assert_eq!(crate::ingest::sweep_phases::lifecycle::claude_desktop::fully_read(&manifest), None);
+}
+
+#[test]
+fn a_small_unmarked_claude_fork_uses_its_first_owned_client_past_the_line_cap() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let prefix = "{\"sessionId\":\"parent\",\"entrypoint\":\"sdk-ts\"}\n".repeat(HEAD_SCAN_MAX_LINES + 1);
+    for (id, opening, resume) in [("app", "claude-desktop", "cli"), ("term", "cli", "claude-desktop")] {
+        let entry = |client: &str| serde_json::json!({"sessionId": id, "entrypoint": client});
+        let body = format!("{prefix}{}\n{}\n", entry(opening), entry(resume));
+        assert!(body.len() < HEAD_SCAN_MAX_BYTES as usize);
+        claude_session(home.path(), id, &body, 1_750_000_000_000);
+    }
+
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(found.row("app").originator.as_deref(), Some("claude-desktop"));
+    assert_eq!(found.row("term").originator.as_deref(), Some("cli"));
+}
+
+#[test]
+fn a_late_native_fork_record_retires_the_parents_observation_at_the_child_path() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let parent = "{\"sessionId\":\"a-parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let child = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop","uuid":"child-turn","type":"user","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":"Fork message"}}"#;
+    let body = format!("{parent}{child}\n{parent}");
+    claude_session(home.path(), "z-fork", &body, 1_750_000_000_000);
+    let options = only(&["claude"]);
+    assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:a-parent"]);
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_child.json");
+    write(&manifest, r#"{"cliSessionId":"z-fork","forkedFromSessionId":"local_parent"}"#);
+    assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:z-fork"]);
+    fs::remove_file(manifest).unwrap();
+    let cached = discover(&conn, home.path(), &options);
+    assert_eq!(cached.ids(), ["claude:z-fork"]);
+    assert_eq!(cached.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+    assert!(cached.row("z-fork").from_cache);
+    let retained = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
+    assert_eq!(retained.raw_path, None);
+    assert_eq!(retained.originator.as_deref(), Some("cli"));
+    let hydrate = |id: &str| crate::ingest::hydrate_session_at_with_home(&db,
+        &crate::ingest::HydrateSessionOptions {
+            source: "claude".into(), session_id: id.into(),
+            scope: SessionScope::Local, include_related: false,
+        }, home.path());
+    let error = hydrate("a-parent").unwrap_err().to_string();
+    assert!(error.starts_with("SESSION_SOURCE_UNAVAILABLE"), "{error}");
+    assert!(hydrate("z-fork").unwrap().evidence.events > 0);
+}
+
+#[test]
+fn a_changed_claude_candidate_defers_its_provisional_parent_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let inherited = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n";
+    let path = claude_session(home.path(), "fork", inherited, 1_750_000_000_000);
+    let env = env_at(&conn, home.path());
+    let candidate = claude_shallow::candidates(&env).unwrap().remove(0);
+    write(&path, &inherited.repeat(2));
+    assert!(claude_shallow::read_file(&env.scan(), &candidate).is_err());
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_fork.json");
+    write(&manifest, r#"{"cliSessionId":"fork","forkedFromSessionId":"local_parent"}"#);
+    let found = discover(&conn, home.path(), &only(&["claude"]));
+    assert_eq!(found.ids(), ["claude:fork"]);
+    assert_eq!(found.row("fork").originator.as_deref(), Some("claude-desktop"));
+    assert!(fetch_catalog_row(&conn, "claude", "parent").unwrap().is_none());
+}
+
+#[test]
+fn shared_claude_locators_require_a_generation_in_both_session_id_orders() {
+    let record = |id: &str| format!("{{\"sessionId\":\"{id}\",\"entrypoint\":\"cli\"}}\n");
+    let mtime = 1_750_000_000_000;
+    for alias in ["a-prev", "z-prev"] {
+        for limit in [None, Some(1)] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = catalog();
+            let mut options = only(&["claude"]);
+            options.limit = limit;
+            claude_session(home.path(), "sibling", &record("sibling"), mtime - 10_000);
+            let path = claude_session(home.path(), "m-fork", &record(alias), mtime - 5_000);
+            assert_eq!(discover(&conn, home.path(), &options).row(alias).raw_path.as_deref(), path.to_str());
+
+            fs::rename(&path, path.with_extension("old")).unwrap();
+            write(&path, &record("m-fork"));
+            set_mtime(&path, mtime);
+            let found = discover(&conn, home.path(), &options);
+            assert_eq!(found.row("m-fork").raw_path.as_deref(), path.to_str());
+            // Older scanners stored just this basis on a shared filename owner.
+            let stamp = found.row("m-fork").source_stamp.as_deref().unwrap();
+            let (legacy, _) = stamp.split_once(":claude-shared-owner:").unwrap();
+            conn.execute("UPDATE session_observations SET source_stamp=?1
+                          WHERE source='claude' AND session_id='m-fork'", [legacy]).unwrap();
+
+            fs::rename(&path, path.with_extension("previous")).unwrap();
+            write(&path, &record("third3"));
+            set_mtime(&path, mtime);
+            for _ in 0..2 {
+                let pass = discover(&conn, home.path(), &options);
+                assert_eq!(pass.row("third3").raw_path.as_deref(), path.to_str());
+                assert!(!pass.rows.iter().any(|row| row.session_id == "m-fork"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_shared_claude_filename_owner_gets_a_retry_stamp() {
+    use crate::ingest::transcript_cursor::set_before_prefix_read_for_test;
+    use std::io::Write;
+
+    for during_cursor_read in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let conn = catalog();
+        let parent = r#"{"sessionId":"z-parent","entrypoint":"cli"}"#;
+        let path = claude_session(home.path(), "m-fork", &format!("{parent}\n"), 1_750_000_000_000);
+        assert_eq!(discover(&conn, home.path(), &only(&["claude"])).ids(), ["claude:z-parent"]);
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        let owner = r#"{"sessionId":"m-fork","entrypoint":"claude-desktop"}"#;
+        write(&path, &format!("{owner}\n"));
+        let env = env_at(&conn, home.path());
+        let candidate = claude_shallow::candidates(&env).unwrap().remove(0);
+        let row = claude_shallow::read_file(&env.scan(), &candidate).unwrap().unwrap();
+        let expected = stored_stamp(&candidate.stamp);
+        let append = move || {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{owner}").unwrap();
+        };
+        if during_cursor_read {
+            set_before_prefix_read_for_test(Some(Box::new(append)));
+        } else {
+            append();
+        }
+        let stamp = claude_shallow::stamp_for_row(&env, &ClaudeProvider, &row, &expected).unwrap();
+        set_before_prefix_read_for_test(None);
+        assert!(!observed_stamps::matches(false, Some(&stamp), &expected, &ClaudeProvider, &candidate),
+                "during_cursor_read={during_cursor_read}, stamp={stamp}");
+    }
+}
+
+#[test]
+fn a_growing_claude_fork_retires_only_a_parent_binding_from_the_same_transcript() {
+    // The child's first turn is outside the bounded scan, between inherited
+    // records. A second, visible child turn arrives before the native marker.
+    let inherited = "{\"sessionId\":\"a-parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let hidden = r#"{"sessionId":"z-fork","entrypoint":"claude-desktop"}"#;
+    let first = format!("{inherited}{hidden}\n{inherited}");
+    let turn = r#"{"sessionId":"z-fork","uuid":"child-turn","type":"user","message":{"role":"user","content":"next"}}"#;
+    for (operation, intermediate) in [
+        ("append", false), ("append", true), ("replace", false), ("rewrite", false),
+        ("legacy", false),
+    ] {
+        let replacement = operation != "append";
+        let home = tempfile::tempdir().unwrap();
+        let conn = catalog();
+        let path = claude_session(home.path(), "z-fork", &first, 1_750_000_000_000);
+        let options = only(&["claude"]);
+        assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:a-parent"]);
+        assert!(discover(&conn, home.path(), &options).row("a-parent").from_cache);
+
+        if operation == "legacy" {
+            let old = format!("v19:{}", crate::file_stamp_and_modified(&path).unwrap().0);
+            conn.execute("UPDATE session_observations SET source_stamp=?1", [old]).unwrap();
+        }
+        if replacement {
+            // Replace the file or rewrite it in place. Preserve its mtime and
+            // length, so a plain stat cannot distinguish it from the original.
+            if operation != "rewrite" {
+                fs::rename(&path, path.with_extension("old")).unwrap();
+            }
+            let mut other = first.replace("cli", "sdk");
+            let last = other[..other.len() - turn.len() - 2].rfind('\n').unwrap();
+            other.truncate(last + 1);
+            other.push_str(turn);
+            other.push_str(&" ".repeat(first.len() - other.len() - 1));
+            other.push('\n');
+            write(&path, &other);
+            set_mtime(&path, 1_750_000_000_000);
+        } else {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "{turn}").unwrap();
+        }
+        if intermediate {
+            assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:z-fork"]);
+        }
+
+        let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+            .join("claude-code-sessions/account/org/local_child.json");
+        write(&manifest, r#"{"cliSessionId":"z-fork","forkedFromSessionId":"local_parent"}"#);
+        let found = discover(&conn, home.path(), &options);
+        assert_eq!(found.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+        fs::remove_file(manifest).unwrap();
+        for _ in 0..2 {
+            let after = discover(&conn, home.path(), &options);
+            assert_eq!(after.row("z-fork").originator.as_deref(), Some("claude-desktop"));
+            let available: Vec<String> = conn.prepare(
+                "SELECT session_id FROM session_observations WHERE source='claude'
+                 AND location='local' AND access_state='available' AND raw_locator=?1 ORDER BY session_id",
+            ).unwrap().query_map([path.to_str().unwrap()], |r| r.get(0))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            if replacement {
+                assert_eq!(available, ["a-parent", "z-fork"]);
+            } else {
+                assert_eq!(available, ["z-fork"]);
+                assert!(after.row("z-fork").from_cache);
+            }
+        }
+        let parent = fetch_catalog_row(&conn, "claude", "a-parent").unwrap().unwrap();
+        assert_eq!(parent.originator.as_deref(), Some("cli"));
+        assert_eq!(parent.raw_path.as_deref(), replacement.then(|| path.to_str().unwrap()));
+        let local_path = |id| fetch_catalog_row_at_location(&conn, "claude", id, SessionLocation::Local)
+            .unwrap().unwrap().raw_path;
+        assert_eq!(local_path("a-parent"), parent.raw_path);
+        assert_eq!(local_path("z-fork").as_deref(), path.to_str());
+        if replacement {
+            // Both the filename owner and a historical alias are already
+            // available. Another same-stat replacement must be read again.
+            let line = r#"{"sessionId":"third","entrypoint":"cli","type":"user"}"#;
+            let next = format!("{line}{}", "\n".repeat(first.len() - line.len()));
+            fs::rename(&path, path.with_extension("previous")).unwrap();
+            write(&path, &next);
+            set_mtime(&path, 1_750_000_000_000);
+            for _ in 0..2 {
+                assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:third"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hook_proves_a_hidden_claude_fork_even_without_an_entrypoint() {
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let options = only(&["claude"]);
+    let parent = r#"{"sessionId":"z-parent","entrypoint":"cli","type":"user","timestamp":"2026-01-01T00:00:00Z","uuid":"p","message":{"role":"user","content":"parent"}}"#;
+    let inherited = format!("{parent}\n").repeat(3_000);
+    let child = r#"{"sessionId":"a-fork","type":"user","timestamp":"2026-01-02T00:00:00Z","uuid":"c","message":{"role":"user","content":"child"}}"#;
+    let body = format!("{inherited}{child}\n{inherited}");
+    let mtime = 1_750_000_000_000;
+    let path = claude_session(home.path(), "a-fork", &body, mtime);
+    let first = discover(&conn, home.path(), &options);
+    assert_eq!(first.ids(), ["claude:z-parent"]);
+    let provisional = first.row("z-parent").source_stamp.as_deref().unwrap();
+    let hook = crate::ingest_transcript_at_with_home(&db, home.path(), "claude", &path, Some("a-fork"), false).unwrap();
+    assert_eq!(hook.status, crate::TranscriptStatus::Ingested);
+    for _ in 0..2 {
+        let found = discover(&conn, home.path(), &options);
+        assert_eq!(found.ids(), ["claude:a-fork"]);
+        assert_eq!(found.row("a-fork").originator, None);
+    }
+    assert_eq!(fetch_catalog_row(&conn, "claude", "z-parent").unwrap().unwrap().raw_path, None);
+
+    // A pre-upgrade hook could leave a plain stamp for this same fork. A
+    // fresh hook must consume its captured proof even when that stat matches.
+    let raw = stored_stamp(&crate::file_stamp_and_modified(&path).unwrap().0);
+    conn.execute("UPDATE session_observations SET source_stamp=?1 WHERE session_id='a-fork'", [raw]).unwrap();
+    conn.execute("UPDATE session_observations SET raw_locator=?1, source_stamp=?2, access_state='available'
+                  WHERE session_id='z-parent'", rusqlite::params![path.to_str().unwrap(), provisional]).unwrap();
+    crate::ingest_transcript_at_with_home(&db, home.path(), "claude", &path, Some("a-fork"), false).unwrap();
+    let repaired = discover(&conn, home.path(), &options);
+    assert_eq!(repaired.ids(), ["claude:a-fork"]);
+    assert!(repaired.row("a-fork").from_cache);
+
+    let manifests = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org");
+    write(&manifests.join("local_other.json"), r#"{"cliSessionId":"other","forkedFromSessionId":"parent"}"#);
+    assert_eq!(discover(&conn, home.path(), &options).row("a-fork").originator, None);
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{parent}").unwrap();
+    set_mtime(&path, mtime + 10_000);
+    assert_eq!(discover(&conn, home.path(), &options).row("a-fork").originator, None);
+    write(&manifests.join("local_child.json"), r#"{"cliSessionId":"a-fork","forkedFromSessionId":"parent"}"#);
+    assert_eq!(discover(&conn, home.path(), &options).row("a-fork").originator.as_deref(), Some("claude-desktop"));
+
+    fs::remove_file(manifests.join("local_child.json")).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    let third = r#"{"sessionId":"third","entrypoint":"cli"}"#;
+    write(&path, &format!("{third}{}", "\n".repeat(metadata.len() as usize - third.len())));
+    set_mtime(&path, mtime + 10_000);
+    for _ in 0..2 {
+        assert_eq!(discover(&conn, home.path(), &options).ids(), ["claude:third"]);
+    }
+}
+
+#[test]
+fn a_missing_hook_recovery_file_does_not_roll_back_its_discovery_window() {
+    struct RemoveAfterRead(PathBuf);
+    impl ShallowSessionProvider for RemoveAfterRead {
+        fn source(&self) -> &'static str {
+            "claude"
+        }
+
+        fn enumerate(
+            &self,
+            env: &DiscoveryEnv<'_>,
+            limit: Option<usize>,
+        ) -> Result<Vec<Candidate>> {
+            ClaudeProvider.enumerate(env, limit)
+        }
+
+        fn read_shallow(
+            &self,
+            scan: &ScanEnv<'_>,
+            catalog: Option<&Connection>,
+            candidate: &Candidate,
+        ) -> Result<Option<ShallowSession>> {
+            let read = ClaudeProvider.read_shallow(scan, catalog, candidate)?;
+            if Path::new(&candidate.locator) == self.0 {
+                assert!(
+                    catalog.is_none(),
+                    "the initial read must run on a filesystem worker"
+                );
+                assert_eq!(read.as_ref().unwrap().session_id, "parent");
+                fs::rename(&self.0, self.0.with_extension("moved"))?;
+            }
+            Ok(read)
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let options = only(&["claude"]);
+    let mtime = 1_750_000_000_000;
+    let parent = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let fork = claude_session(
+        home.path(),
+        "fork",
+        &format!("{parent}{{\"sessionId\":\"fork\"}}\n{parent}"),
+        mtime,
+    );
+    let hook = crate::ingest_transcript_at_with_home(
+        &db,
+        home.path(),
+        "claude",
+        &fork,
+        Some("fork"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(hook.session_id.as_deref(), Some("fork"));
+
+    // Change the stamp to trigger bounded discovery of the already-proven fork.
+    set_mtime(&fork, mtime + 2_000);
+    for (name, offset) in [("first", 3_000), ("last", 1_000)] {
+        claude_session(
+            home.path(),
+            name,
+            &format!("{{\"sessionId\":\"{name}\"}}\n"),
+            mtime + offset,
+        );
+    }
+    let env = env_at(&conn, home.path());
+    let mut emitted = Vec::new();
+    let summary = discover_sessions_with_worker_limit(
+        &env,
+        &options,
+        &[&RemoveAfterRead(fork.clone())],
+        |row| emitted.push(row.session_id.clone()),
+        2,
+        IdentityRefresh::Streamed,
+    )
+    .unwrap();
+    assert_eq!(emitted, ["first", "last"]);
+    assert_eq!(summary.discovered, 2);
+    assert_eq!(summary.diagnostics.len(), 1);
+    let diagnostic = &summary.diagnostics[0];
+    assert_eq!(diagnostic.locator.as_deref(), fork.to_str());
+    assert_eq!(diagnostic.source, "claude");
+    assert!(diagnostic.error.contains("opening"), "{}", diagnostic.error);
+    for name in ["first", "last"] {
+        assert!(fetch_catalog_row(&conn, "claude", name).unwrap().is_some());
+    }
+    assert!(fetch_catalog_row(&conn, "claude", "parent")
+        .unwrap()
+        .is_none());
+
+    fs::rename(fork.with_extension("moved"), &fork).unwrap();
+    let retried = discover(&conn, home.path(), &options);
+    assert_eq!(
+        retried.ids(),
+        ["claude:first", "claude:fork", "claude:last"]
+    );
+    assert!(retried.summary.diagnostics.is_empty());
+}
+
+#[test]
+fn a_hook_snapshot_cannot_confirm_a_replacement_at_the_same_stat() {
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let parent = "{\"sessionId\":\"parent\",\"entrypoint\":\"cli\"}\n".repeat(7_000);
+    let body = format!("{parent}{{\"sessionId\":\"fork\"}}\n{parent}");
+    let mtime = 1_750_000_000_000;
+    let path = claude_session(home.path(), "fork", &body, mtime);
+    assert_eq!(discover(&conn, home.path(), &only(&["claude"])).ids(), ["claude:parent"]);
+
+    let snapshot = crate::ingest::ClaudeTranscriptSnapshot::open(&path).unwrap();
+    let mut candidate = claude_shallow::transcripts(&env).unwrap().remove(0);
+    candidate.session_id = snapshot.session_id();
+    assert_eq!(candidate.session_id.as_deref(), Some("fork"));
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    write(&path, &body.replace("fork", "next").replace("cli", "sdk"));
+    set_mtime(&path, mtime);
+    let row = claude_shallow_session_from_bytes(&candidate, snapshot.text.as_bytes(), Some(&snapshot.metadata))
+        .unwrap().unwrap();
+    let expected = stored_stamp(&candidate.stamp);
+    let stamp = claude_shallow::stamp_for_row(&env, &ClaudeProvider, &row, &expected).unwrap();
+    assert!(stamp.ends_with(":claude-retry"));
+    assert_eq!(fetch_catalog_row(&conn, "claude", "parent").unwrap().unwrap().raw_path.as_deref(), path.to_str());
+}
+
+#[test]
+fn a_hook_captured_claude_fork_keeps_its_own_path_when_discovery_sees_only_its_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let db = home.path().join("history.db");
+    let conn = crate::open_db(&db).unwrap();
+    let parent_turn = r#"{"sessionId":"parent","entrypoint":"cli","timestamp":"2026-01-01T00:00:00Z","type":"user","uuid":"p","message":{"role":"user","content":"parent turn"}}"#;
+    let child_turn = r#"{"sessionId":"middle","entrypoint":"claude-desktop","timestamp":"2026-01-02T00:00:00Z","type":"user","uuid":"c","message":{"role":"user","content":"fork turn"}}"#;
+    let parent = claude_session(home.path(), "parent", &format!("{parent_turn}\n"), 1_750_000_000_000);
+    let inherited = format!("{parent_turn}\n").repeat(2_500);
+    let body = format!("{inherited}{child_turn}\n{inherited}");
+    let child = claude_session(home.path(), "middle", &body, 1_750_000_100_000);
+    let hook = crate::ingest_transcript_at_with_home(&db, home.path(), "claude", &child, Some("middle"), false).unwrap();
+    assert_eq!(hook.status, crate::TranscriptStatus::Ingested);
+    let captured = fetch_catalog_row(&conn, "claude", "middle").unwrap().unwrap();
+    assert_eq!(captured.originator.as_deref(), Some("claude-desktop"));
+
+    let manifest = crate::ingest::sweep_phases::lifecycle::claude_desktop::app_dir(home.path())
+        .join("claude-code-sessions/account/org/local_middle.json");
+    write(&manifest, r#"{"cliSessionId":"middle","forkedFromSessionId":"local_parent"}"#);
+    for pass in 0..3 {
+        if pass == 2 {
+            fs::remove_file(&manifest).unwrap();
+        }
+        let found = discover(&conn, home.path(), &only(&["claude"]));
+        assert_eq!(found.row("parent").raw_path.as_deref(), parent.to_str());
+        assert_eq!(found.row("middle").raw_path.as_deref(), child.to_str());
+        assert_eq!(found.row("parent").originator.as_deref(), Some("cli"));
+        assert_eq!(found.row("middle").originator.as_deref(), Some("claude-desktop"));
+    }
+}
+
+#[test]
 fn claude_cold_discovery_extracts_identity_and_skips_non_human_turns() {
     let conn = catalog();
     let home = tempfile::tempdir().unwrap();
@@ -4483,7 +5058,7 @@ fn a_long_claude_title_record_is_read() {
         recency_hint_ms: None,
         stamp: "stamp".into(),
     };
-    let session = claude_shallow_session_from_bytes(&candidate, bytes.as_bytes())
+    let session = claude_shallow_session_from_bytes(&candidate, bytes.as_bytes(), None)
         .unwrap()
         .unwrap();
     assert_eq!(session.title.as_deref(), Some(title.as_str()));
