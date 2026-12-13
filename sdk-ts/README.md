@@ -9,6 +9,11 @@ commercial dependency is required by this package.
 npm install ai-hist
 ```
 
+Run the stdio MCP server with `npx -y ai-hist-mcp`. The wrapper owns the
+`ai-hist-mcp` executable and installs its runtime. For direct imports of
+`ai-hist/mcp-server`, install the optional peers in your project with
+`npm install @modelcontextprotocol/sdk@^1.32.2 zod@^4.6.7`.
+
 ```ts
 import {
   CATALOG_SOURCES,
@@ -64,6 +69,37 @@ the exported `Source` and `CatalogSource` types. Use `isSource(value)` or
 `isCatalogSource(value)` to validate untyped input without maintaining a copied
 provider list. `CATALOG_SOURCES` is the same list as `SOURCES`: every source
 can identify a catalog entry.
+
+## Bounded search
+
+```ts
+import { searchPage } from 'ai-hist';
+
+const page = await searchPage('migration', {
+  snippetOnly: true, maxContentChars: 160, maxTotalContentChars: 4096,
+});
+```
+
+`search()` keeps full prompts by default. `snippetOnly` leaves `prompt` empty
+and returns text once in `snippet`. The window defaults to 320 codepoints.
+An explicit `maxContentChars` (40–2,000) also suppresses longer prompts.
+The Node CLI accepts `--snippet-only`, `--max-content-chars` and
+`--max-total-content-chars` on `ai-hist search`.
+
+`maxTotalContentChars` (500–200,000) bounds the compact JSON array or page,
+including escaped text, punctuation and the page envelope. `searchPage()`
+defaults to 20,000. `search()` applies a total only when requested.
+`totalContentCharsUsed` counts just the serialized matches. When a page
+would overflow, `truncated` is true. Pass `nextCursor` as `after` to continue.
+An oversized first match keeps only a fitting snippet and its metadata.
+The metadata and cursor can exceed the limit on their own, in which case
+both text fields are empty.
+
+Use the match's `source` and `eventRef.sessionId` to read the session with
+`getSessionEventsPage()` for events or `getSession()` for prompts. Match
+`eventRef.id` to the returned row. Legacy prompts can lack a session ID.
+
+## Scope
 
 Session discovery, listing, search, recent history, statistics, and sync accept
 `scope: 'local' | 'remote' | 'all'`. Scope defaults to `local`, preserving

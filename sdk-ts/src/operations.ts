@@ -1,3 +1,4 @@
+import { applySearchBudget } from './search-budget.js';
 import { normalizeHydration } from './normalization.js';
 import {
   discoverSourcePlugins,
@@ -93,7 +94,6 @@ export * from './maintenance.js';
 
 export * from './contracts.js';
 import type {
-  HistoryCursor,
   HistoryEntry,
   HistoryPage,
   SearchMatch,
@@ -216,33 +216,18 @@ function validateSearchBudget(options: SearchOptions): void {
   }
 }
 
-/**
- * Apply the total budget to normalized matches: account each match's final
- * serialized JSON length in order and stop before exceeding the budget,
- * always keeping at least one match. This lives here, not in the native
- * layer, because the accounted length is the JSON a caller receives.
- */
-function applySearchBudget(
-  matches: SearchMatch[],
-  budget: number,
-  nextCursor: HistoryCursor | null,
-): SearchPage {
-  const kept: SearchMatch[] = [];
-  let used = 0;
-  for (const match of matches) {
-    const length = JSON.stringify(match).length;
-    if (kept.length > 0 && used + length > budget) break;
-    kept.push(match);
-    used += length;
+function nativeSearchOptions(options: SearchOptions) {
+  const { maxTotalContentChars: _budget, snippetOnly: _snippetOnly, ...nativeOptions } = options;
+  return { ...nativeOptions, scope: options.scope ?? 'local', after: nativeHistoryCursor(options.after) };
+}
+
+/** Keep the string-valued prompt field for existing HistoryEntry consumers. */
+function presentSearchMatch(row: UnknownRecord, options: SearchOptions): SearchMatch {
+  const match = searchMatch(row);
+  if (options.snippetOnly || (options.maxContentChars !== undefined && match.contentTruncated)) {
+    match.prompt = '';
   }
-  const truncated = kept.length < matches.length
-    || (kept.length === 1 && used > budget);
-  let cursor = nextCursor;
-  if (kept.length < matches.length && kept.length > 0) {
-    const last = kept[kept.length - 1];
-    cursor = { timestampMs: last.timestampMs, id: last.id, matchSource: last.matchSource };
-  }
-  return { matches: kept, nextCursor: cursor, truncated, totalContentCharsUsed: used };
+  return match;
 }
 
 /**
@@ -254,13 +239,11 @@ function applySearchBudget(
  */
 export async function search(query: string, options: SearchOptions = {}): Promise<SearchMatch[]> {
   validateSearchBudget(options);
-  const scope = options.scope ?? 'local';
   return nativeCall(async (native) => {
-    const { maxTotalContentChars: _budget, ...nativeOptions } = options;
-    const rows = await native.search(query, { ...nativeOptions, scope, after: nativeHistoryCursor(options.after) });
-    const matches = rows.map(searchMatch);
+    const rows = await native.search(query, nativeSearchOptions(options));
+    const matches = rows.map((row) => presentSearchMatch(row, options));
     if (options.maxTotalContentChars === undefined) return matches;
-    return applySearchBudget(matches, options.maxTotalContentChars, null).matches;
+    return applySearchBudget(matches, options.maxTotalContentChars).matches;
   });
 }
 
@@ -271,18 +254,15 @@ export async function search(query: string, options: SearchOptions = {}): Promis
  * meanwhile appear wherever their `(timestampMs, id)` places them. Unlike
  * `search`, a page is bounded by the total budget
  * (`maxTotalContentChars`, default 20000) and reports it in the envelope.
- * The first match is the exception: it is returned in full even when it
- * alone exceeds the budget, and `truncated` is then `true`. This is the
- * read MCP `search_history` passes through.
+ * An oversized first match falls back to a bounded snippet, retaining
+ * its eventRef even if metadata alone exceeds the budget.
  */
 export async function searchPage(query: string, options: SearchOptions = {}): Promise<SearchPage> {
   validateSearchBudget(options);
   const budget = options.maxTotalContentChars ?? DEFAULT_MAX_TOTAL_CONTENT_CHARS;
-  const scope = options.scope ?? 'local';
   return nativeCall(async (native) => {
-    const { maxTotalContentChars: _budget, ...nativeOptions } = options;
-    const page = await native.searchPage(query, { ...nativeOptions, scope, after: nativeHistoryCursor(options.after) });
-    const matches = Array.isArray(page.matches) ? page.matches.map(searchMatch) : [];
+    const page = await native.searchPage(query, nativeSearchOptions(options));
+    const matches = Array.isArray(page.matches) ? page.matches.map((row) => presentSearchMatch(row, options)) : [];
     return applySearchBudget(matches, budget, historyCursor(page.nextCursor));
   });
 }

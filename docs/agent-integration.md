@@ -28,17 +28,19 @@ Use these public operations:
   counted by `groupSize`/`echoCount` (provisional when `groupTruncated`
   is set); pages return primaries only, and two identical-wording prompts
   at different timestamps both stay primaries.
-  `prompt` keeps the full text; `snippet` is a match-centered window of it
+  By default `prompt` keeps the full text when it fits. Use `snippetOnly`
+  (MCP `snippet_only`) to leave `prompt` empty. An explicit `maxContentChars`
+  also suppresses longer prompts. `snippet` is a match-centered window
   (`maxContentChars`, default 320 codepoints), with `contentTruncated` and
   `snippetStartOffset`, plus `origin` and an `eventRef` for re-reading the
   full row. Page them with `searchPage()` / `recentPage()` and the returned
   `nextCursor` (MCP: pass `nextCursor` back unchanged as `after`; it is a
   search position only), and bound them with inclusive `sinceMs` / `untilMs`.
-  The serialized-size budget `maxTotalContentChars` (MCP:
-  `max_total_content_chars`) bounds search pages only — `searchPage()` and
-  MCP `search_history` (default 20000); `recentPage()` does not accept it,
-  and `search()` returns every match up to `limit` unless a budget is
-  explicitly given. For a `session_event` match, `eventRef` names the event
+  `maxTotalContentChars` (MCP `max_total_content_chars`) bounds compact JSON,
+  including the envelope. It defaults to 20,000 for `searchPage()` and
+  `search_history`, and is opt-in for `search()`. An oversized first match
+  falls back to a fitting snippet. Only metadata can exceed the limit.
+  For a `session_event` match, `eventRef` names the event
   `getSessionEvents` can re-read; for a `history` match it identifies the
   history row itself, which may have no session id. MCP `search_history` returns an
   envelope `{matches, nextCursor, truncated, totalContentCharsUsed}` and

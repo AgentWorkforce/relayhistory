@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { validateMcpManifests } from './history-package-contract.mjs';
 
 import {
   coreSmokeManifest,
@@ -8,6 +10,22 @@ import {
   waitForRegistryPackages,
 } from './registry-clean-install-smoke.mjs';
 import { hostInstallArgs } from './npm-host-install.mjs';
+
+test('the version-pinned MCP wrapper owns the optional SDK peers and executable', () => {
+  const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
+  const sdk = read('../sdk-ts/package.json');
+  const wrapper = read('../mcp-package/package.json');
+  validateMcpManifests(sdk, wrapper);
+  const { packages } = read('../sdk-ts/package-lock.json');
+  for (const name of Object.keys(sdk.peerDependencies)) {
+    assert.equal(packages[`node_modules/${name}`].dev, true);
+  }
+  sdk.dependencies.zod = wrapper.dependencies.zod;
+  assert.throws(() => validateMcpManifests(sdk, wrapper), /must not require zod/);
+  delete sdk.dependencies.zod;
+  delete wrapper.dependencies.zod;
+  assert.throws(() => validateMcpManifests(sdk, wrapper), /must install zod/);
+});
 
 test('core smoke project depends on ai-hist and ai-hist-mcp at the release version', () => {
   assert.deepEqual(coreSmokeManifest('0.21.1').dependencies, {
