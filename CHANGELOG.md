@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased - Minor]
 
+### Fixed
+
+- Unknown stored `discovery_state` values now normalize consistently to `"shallow"` in both Rust (`ai-hist`) and TypeScript (`sdk-ts`).
+
 ### Rust API
 
 - `history_provider_sources::remote::provider_with` constructs a `devin-cloud` provider from a host-resolved `RemoteCredential`. It uses the same shallow listing and identity mapping as file auth, while validating credentials without CLI file or environment lookup.
