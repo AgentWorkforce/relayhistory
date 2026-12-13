@@ -14,6 +14,8 @@ import {
   type SessionFileEditsPage, type SessionMarkersPage, type SessionRelationship, type SessionScope,
   type SessionToolCallsPage, type SessionUsage, type SearchRole, type HistoryCursor, type Source,
 } from './index.js';
+import { validateSearchBudget } from './operations.js';
+import { applySearchBudget } from './search-budget.js';
 import { runHistoryExportCommand, loadHistoryApplicationConfig } from './delivery-cli.js';
 
 type Parsed = { positional: string[]; flags: Map<string, Array<string | true>> };
@@ -48,9 +50,9 @@ class CliExit extends Error {
 
 type PackageMetadata = { version?: string };
 
-export const BOOLEAN_FLAGS = new Set(['apply', 'allow-unuploaded', 'all', 'by-cwd', 'fts', 'help', 'json', 'local', 'no-bootstrap', 'no-related', 'no-source-connectors', 'no-warning', 'pretty', 'remote', 'version']);
+export const BOOLEAN_FLAGS = new Set(['apply', 'allow-unuploaded', 'all', 'by-cwd', 'fts', 'help', 'json', 'local', 'no-bootstrap', 'no-related', 'no-source-connectors', 'no-warning', 'pretty', 'remote', 'snippet-only', 'version']);
 export const VALUE_FLAGS = new Set([
-  'days', 'max-rows',
+  'days', 'max-rows', 'max-content-chars', 'max-total-content-chars',
   'config', 'selection', 'out', 'after', 'after-ms', 'after-session-id', 'after-source', 'before-ms', 'db', 'limit',
   'max-depth', 'max-nodes', 'source-connector', 'project', 'role', 'since-ms', 'source', 'tag', 'tokens', 'until-ms',
   // Documented in the usage text and read by `sessions discover`, `sessions
@@ -394,7 +396,7 @@ const USAGE_TEXT = `Usage:
   ai-hist sessions edits SOURCE SESSION_ID [--limit N] [--after JSON] [--db PATH] [--json]
   ai-hist sessions markers SOURCE SESSION_ID [--limit N] [--after JSON] [--db PATH] [--json]
   ai-hist sessions usage SOURCE SESSION_ID [--db PATH] [--json]
-  ai-hist search QUERY... [--local | --remote | --all] [--source SOURCE] [--project PATH] [--role all|user|assistant|prompt] [--fts] [--since-ms MS] [--until-ms MS] [--after JSON] [--limit N] [--tag TAG] [--db PATH] [--json]
+  ai-hist search QUERY... [--local | --remote | --all] [--source SOURCE] [--project PATH] [--role all|user|assistant|prompt] [--fts] [--snippet-only] [--max-content-chars N] [--max-total-content-chars N] [--since-ms MS] [--until-ms MS] [--after JSON] [--limit N] [--tag TAG] [--db PATH] [--json]
   ai-hist recent [N] [--local | --remote | --all] [--source SOURCE] [--project PATH] [--since-ms MS] [--until-ms MS] [--after JSON] [--json]
   ai-hist session SESSION_ID [--source SOURCE] [--json]
   ai-hist events SESSION_ID [--source SOURCE] [--limit N] [--after JSON] [--json]
@@ -865,6 +867,9 @@ export const FLAG_SPECS: Record<string, { flags: string; description: string }> 
   'before-ms': { flags: '--before-ms <ms>', description: 'Deprecated: only entries older than this timestamp; skips ties. Use --after.' },
   config: { flags: '--config <file>', description: 'History application config file.' },
   db: { flags: '--db <path>', description: 'History database to read or write.' },
+  'snippet-only': { flags: '--snippet-only', description: 'Return matched text only in the snippet, leaving prompt empty.' },
+  'max-content-chars': { flags: '--max-content-chars <n>', description: 'Limit each snippet to 40..2000 codepoints and suppress longer prompts.' },
+  'max-total-content-chars': { flags: '--max-total-content-chars <n>', description: 'Bound the search JSON array to 500..200000 characters, except first-row metadata.' },
   fts: { flags: '--fts', description: 'Treat the query as raw SQLite full-text syntax.' },
   json: { flags: '--json', description: 'Emit JSON instead of human-readable text.' },
   limit: { flags: '--limit <n>', description: 'Maximum rows to return.' },
@@ -943,7 +948,7 @@ export const COMMANDS = new Map<string, CommandSpec>([
   ['search', { name: 'search', description: 'Search indexed prompts and session events.', surface: ['search'],
     positionals: [1, null], args: [{ name: 'query', description: 'Search terms.', required: true, variadic: true }],
     requires: 'search requires a query', readsLocalStore: true,
-    allowed: ['after', 'all', 'before-ms', 'db', 'fts', 'json', 'limit', 'local', 'project', 'remote', 'role', 'since-ms', 'source', 'tag', 'until-ms'] }],
+    allowed: ['after', 'all', 'before-ms', 'db', 'fts', 'json', 'limit', 'local', 'max-content-chars', 'max-total-content-chars', 'snippet-only', 'project', 'remote', 'role', 'since-ms', 'source', 'tag', 'until-ms'] }],
   ['recent', { name: 'recent', description: 'Show the most recent prompts.', surface: ['recent'],
     positionals: [0, 1], args: [{ name: 'count', description: 'How many to show.', required: false }],
     readsLocalStore: true,
@@ -1231,10 +1236,25 @@ async function dispatch(argv: readonly string[], io: CliIo, options: RunCliOptio
     return 0;
   }
   if (command === 'search') {
-    output(io, await search([subcommand, ...rest].join(' '), {
+    const query = [subcommand, ...rest].join(' ');
+    const maxTotalContentChars = numberFlag(args, 'max-total-content-chars');
+    const searchOptions = {
       ...common(args), rawFts: args.flags.has('fts'), role: textFlag(args, 'role') as SearchRole | undefined,
-      after: historyCursorFlag(args),
-    }), json);
+      after: historyCursorFlag(args), snippetOnly: args.flags.has('snippet-only'),
+      maxContentChars: numberFlag(args, 'max-content-chars'),
+    };
+    if (json && maxTotalContentChars !== undefined) {
+      validateSearchBudget({ maxTotalContentChars });
+      const rows = await search(query, searchOptions);
+      // Charge the CLI's snake-case keys and final newline in one pass so a
+      // genuine leading ellipsis is never trimmed twice.
+      const result = applySearchBudget(
+        rows, maxTotalContentChars - 1, undefined, (row) => JSON.stringify(wireValue(row)), query,
+      ).matches;
+      output(io, result, json);
+      return 0;
+    }
+    output(io, await search(query, { ...searchOptions, maxTotalContentChars }), json);
     return 0;
   }
   if (command === 'recent') {

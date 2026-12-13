@@ -65,7 +65,7 @@ export interface SearchPage {
   matches: SearchMatch[];
   /** Present only when a further match exists. */
   nextCursor: HistoryCursor | null;
-  /** True when the `maxTotalContentChars` budget stopped the page early. */
+  /** True when the `maxTotalContentChars` budget shortened the first match or stopped the page early. */
   truncated: boolean;
   /** Sum of `JSON.stringify(match).length` over the returned matches. */
   totalContentCharsUsed: number;
@@ -105,13 +105,15 @@ export interface SearchOptions extends ListOptions {
   kinds?: string[];
   /** Restrict to one origin. */
   origin?: SearchOrigin;
-  /** Snippet window in codepoints, 40..2000 (default 320). */
+  /** Return text only in `snippet`, leaving `prompt` empty. Preserve `eventRef` for a full read. */
+  snippetOnly?: boolean;
+  /** Snippet window in codepoints, 40..2000 (default 320). An explicit limit also suppresses longer prompts. */
   maxContentChars?: number;
   /**
-   * Total budget in serialized JSON characters across the page's matches,
+   * Maximum compact JSON length of the returned array or page,
    * 500..200000. `searchPage` (and MCP `search_history` through it) applies
    * a 20000 default; `search` applies no budget unless this is explicitly
-   * provided. At least one match is always returned.
+   * provided. Only the first row's metadata and envelope may exceed the limit.
    */
   maxTotalContentChars?: number;
 }
@@ -120,8 +122,8 @@ export interface SearchOptions extends ListOptions {
 export type SearchMatchSource = 'history' | 'session_event';
 
 /**
- * One `search` result. It is a `HistoryEntry` (the matched text is in
- * `prompt`) plus its provenance. `id` is unique only within `matchSource`.
+ * One `search` result. `prompt` is empty in snippet-only mode or when
+ * a limit suppresses the full text. `id` is unique only within `matchSource`.
  */
 export interface SearchMatch extends HistoryEntry {
   matchSource: SearchMatchSource;
@@ -129,7 +131,7 @@ export interface SearchMatch extends HistoryEntry {
   role: string;
   /** `history` for a prompt; the event's kind (for example `text`, `tool_result`) otherwise. */
   kind: string;
-  /** Match-centered snippet of `prompt`; `prompt` keeps the full text. */
+  /** Match-centered window of the original text, shortened further if needed to fit. */
   snippet: string;
   /** True when `snippet` is a window of a longer text. */
   contentTruncated: boolean;
