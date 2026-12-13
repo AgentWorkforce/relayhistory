@@ -4,7 +4,6 @@
   "variant": "Devin",
   "order": 6,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "devin",
@@ -26,6 +25,12 @@
       "files": [
         "devin/malformed-and-hidden.sql"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "SQLite sessions",
+      "coverage": "Visible sessions retain messages, tool states and summary markers. Hidden sessions and malformed messages are skipped. Usage accounting is unavailable."
     }
   ],
   "population": {

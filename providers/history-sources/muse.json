@@ -4,7 +4,6 @@
   "variant": "Muse",
   "order": 5,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "muse",
@@ -25,6 +24,12 @@
       "files": [
         "muse/tools-session"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Runs and delegation",
+      "coverage": "Resumed runs retain tool outcomes and per-step usage. Nested subagent logs link to their parents without creating standalone catalog entries."
     }
   ],
   "population": {

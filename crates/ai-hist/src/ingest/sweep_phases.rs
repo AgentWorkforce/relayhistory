@@ -15,6 +15,7 @@
 //! last sweep that ran them left it.
 
 use super::*;
+use crate::providers::{sweep_adapter, SweepContext};
 
 pub(crate) mod lifecycle;
 
@@ -173,7 +174,6 @@ pub(super) fn discover_for_sweep(
     }
 }
 
-/// The sources with a local sweep phase, in the order the sweep runs them.
 /// Count history only when its total will actually be printed.
 pub(super) fn note_total(conn: &Connection) -> Result<()> {
     sync_note!(
@@ -185,9 +185,7 @@ pub(super) fn note_total(conn: &Connection) -> Result<()> {
 }
 
 #[cfg(test)]
-const SWEEP_PHASE_SOURCES: &[&str] = &[
-    "claude", "codex", "cursor", "grok", "muse", "opencode", "devin",
-];
+const SWEEP_PHASE_SOURCES: &[&str] = &["claude", "codex", "cursor", "opencode"];
 
 /// One sweep's per-source phases and the state they share. Each phase
 /// reports its own outcome through `report`, checkpoints `state` when it
@@ -235,35 +233,31 @@ impl SweepPhases<'_, '_> {
 
     fn run_source(&mut self, source: &'static str, scope: &SweepScope) -> Result<()> {
         match source {
-            "claude" => self.claude(scope),
-            "codex" => self.codex(scope),
-            "cursor" => self.cursor(scope),
-            "grok" => self.grok(scope),
-            "opencode" => self.opencode(),
-            "muse" => self.muse(scope),
-            "devin" => self.devin(),
-            source => {
-                let Some(adapter) = crate::providers::adapter(source) else {
-                    return Ok(());
-                };
-                check_capture_cancelled()?;
-                let result = (adapter.sweep)(crate::providers::SweepContext {
-                    conn: self.conn,
-                    state: self.state,
-                    roots: self.roots,
-                    repairs: self.repairs,
-                    paths: scope.paths(),
-                });
-                if let Some(result) = self.report.capture(source, result) {
-                    self.inserted += result.inserted;
-                    if result.unread > 0 {
-                        self.coverage.note_unread();
-                    }
-                    self.checkpoints.save(self.state);
-                }
-                Ok(())
-            }
+            "claude" => return self.claude(scope),
+            "codex" => return self.codex(scope),
+            "cursor" => return self.cursor(scope),
+            "opencode" => return self.opencode(),
+            _ => {}
         }
+        let Some(adapter) = sweep_adapter(source) else {
+            return Ok(());
+        };
+        if adapter.uses_catalog_parser() {
+            capture_progress(source, 0, None);
+        }
+        check_capture_cancelled()?;
+        let result = (adapter.sweep)(SweepContext {
+            conn: self.conn,
+            state: self.state,
+            roots: self.roots,
+            repairs: self.repairs,
+            paths: scope.paths(),
+        });
+        if result.as_ref().is_ok_and(|pass| pass.unread > 0) {
+            self.coverage.note_unread();
+        }
+        self.counted(source, result.map(|pass| pass.inserted));
+        Ok(())
     }
 
     /// Count a phase that returns rows inserted, checkpointing its state.
@@ -370,61 +364,12 @@ impl SweepPhases<'_, '_> {
         Ok(())
     }
 
-    fn grok(&mut self, scope: &SweepScope) -> Result<()> {
-        capture_progress("grok", 0, None);
-        check_capture_cancelled()?;
-        let result = sync_grok_home_in(
-            self.conn,
-            self.state,
-            &self.roots.grok,
-            self.coverage,
-            scope.paths(),
-        );
-        self.counted("grok", result);
-        Ok(())
-    }
-
-    fn muse(&mut self, scope: &SweepScope) -> Result<()> {
-        capture_progress("muse", 0, None);
-        check_capture_cancelled()?;
-        let result = sync_muse_in(
-            self.conn,
-            self.state,
-            &self.roots.muse,
-            self.repairs,
-            self.coverage,
-            scope.paths(),
-        );
-        self.counted("muse", result);
-        Ok(())
-    }
-
     fn opencode(&mut self) -> Result<()> {
         capture_progress("opencode", 0, None);
         check_capture_cancelled()?;
         let result =
             opencode_sweep::sync_opencode_sources(self.conn, self.state, self.roots, self.repairs);
         self.counted("opencode", result);
-        Ok(())
-    }
-
-    fn devin(&mut self) -> Result<()> {
-        capture_progress("devin", 0, None);
-        check_capture_cancelled()?;
-        let result = devin::sync_devin_db(
-            self.conn,
-            self.state,
-            &self.roots.devin,
-            self.repairs,
-            self.coverage,
-        );
-        if let Some(inserted) = self.report.capture("devin", result) {
-            self.inserted += inserted;
-            self.checkpoints.save(self.state);
-            if inserted > 0 {
-                sync_note!("  [devin] +{inserted} rows");
-            }
-        }
         Ok(())
     }
 }
@@ -434,22 +379,13 @@ fn source_order(conn: &Connection, scope: &SweepScope) -> Result<Vec<&'static st
         .prepare("SELECT DISTINCT source FROM sessions")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let selected: Vec<_> = crate::store::SOURCE_CHOICES
+    let (mut fresh, known): (Vec<_>, Vec<_>) = crate::store::SOURCE_CHOICES
         .iter()
         .copied()
         .filter(|source| scope.includes(source))
-        .collect();
-    Ok(selected
-        .iter()
-        .copied()
-        .filter(|source| !occupied.contains(*source))
-        .chain(
-            selected
-                .iter()
-                .copied()
-                .filter(|source| occupied.contains(*source)),
-        )
-        .collect())
+        .partition(|source| !occupied.contains(*source));
+    fresh.extend(known);
+    Ok(fresh)
 }
 
 #[cfg(test)]
@@ -468,16 +404,17 @@ mod tests {
     }
 
     #[test]
-    fn every_local_source_has_a_phase() {
+    fn every_local_source_has_exactly_one_phase() {
         for source in crate::store::SOURCE_CHOICES {
             // Capy transcripts are uploaded to hosted History. This computer
             // has no files for a sweep to read.
             if *source == "capy" {
                 continue;
             }
-            assert!(
-                SWEEP_PHASE_SOURCES.contains(source) || crate::providers::adapter(source).is_some(),
-                "{source} has no sweep phase, so a scoped sweep could never read it"
+            assert_ne!(
+                SWEEP_PHASE_SOURCES.contains(source),
+                sweep_adapter(source).is_some(),
+                "{source} must have exactly one sweep phase"
             );
         }
     }
