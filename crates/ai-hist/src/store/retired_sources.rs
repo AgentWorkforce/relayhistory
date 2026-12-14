@@ -59,7 +59,6 @@ const EVIDENCE_TABLES: &[&str] = &[
     "session_hydration_checkpoints",
     "session_identity_correlations",
     "transcript_cursors",
-    "discovery_skips",
     "session_observations",
     "observation_evidence",
     "observation_versions",

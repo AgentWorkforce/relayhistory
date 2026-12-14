@@ -127,8 +127,8 @@ pub const SHALLOW_SCANNER_VERSION: u32 = 20;
 
 /// Version 2 shipped the classification that hid standalone guardians (see
 /// [`crate::codex_is_subagent`]). Their rollouts never change on disk, so the
-/// only thing that can invalidate an upgraded install's stored `discovery_skips`
-/// is this version, and reusing 2 would leave those catalogs permanently missing
+/// only thing that can invalidate a cached skip is the scanner version.
+/// Reusing 2 would leave upgraded catalogs permanently missing
 /// the sessions. Kept as a compile-time guard so the pair cannot drift apart.
 const _: () = assert!(SHALLOW_SCANNER_VERSION > 2);
 
@@ -187,7 +187,7 @@ const _: () = assert!(SHALLOW_SCANNER_VERSION > 8);
 /// alone, so a primary `<sessionId>.jsonl` made only of `isSidechain` rows was
 /// recorded as a known non-session. Version 10 also requires the sidecar
 /// layout (`agent-*.jsonl`). Such a transcript never changes on disk, so only
-/// this bump clears its stored `discovery_skips` row and moves the sweep
+/// this bump invalidates its cached skip and moves the sweep
 /// generation, sending the first `sync` after the upgrade through the walk
 /// that catalogs it.
 ///
@@ -195,7 +195,7 @@ const _: () = assert!(SHALLOW_SCANNER_VERSION > 8);
 /// child thread, including a standalone guardian that names no parent, and
 /// recorded it as a known non-session. Version 11 catalogs such a rollout
 /// under its own id ([`crate::codex_is_subagent`]). Its bytes never change, so
-/// only this bump clears its stored `discovery_skips` row and moves the sweep
+/// only this bump invalidates its cached skip and moves the sweep
 /// generation, sending the first `sync` after the upgrade through the walk
 /// that catalogs it.
 const _: () = assert!(SHALLOW_SCANNER_VERSION > 10);

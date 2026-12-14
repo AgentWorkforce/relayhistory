@@ -608,7 +608,6 @@ const REQUIRED_TABLES: &[&str] = &[
     "session_relationships",
     "session_continuity_evidence",
     "schema_migrations",
-    "discovery_skips",
 ];
 const REQUIRED_HISTORY_COLUMNS: &[&str] = &["prompt_hash", "git_branch", "event_uid"];
 /// What a provider's parser reported about the session, kept with the
@@ -1005,11 +1004,12 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     init_db_once(conn)
 }
 
-/// Whether [`init_db`] has migration work to do on this database. A leftover
-/// retired index counts as outstanding work: its DROP is a real write.
+/// Whether [`init_db`] has migration work to do on this database. Retired
+/// tables and indexes are harmless to readers but need a writable open to drop.
 fn needs_migration(conn: &Connection) -> Result<bool> {
     Schema::check(conn, |schema| {
         Ok(!schema.writable_current(conn)?
+            || schema.has("table", "discovery_skips")
             || retired_indexes_present(schema)
             || retired_capture_objects()
                 .iter()
@@ -1221,14 +1221,7 @@ fn init_db_locked(conn: &Connection) -> Result<()> {
 CREATE TABLE IF NOT EXISTS schema_migrations (
     name TEXT PRIMARY KEY
 );
-CREATE TABLE IF NOT EXISTS discovery_skips (
-    source TEXT NOT NULL,
-    locator TEXT NOT NULL,
-    stamp TEXT NOT NULL,
-    reason TEXT,
-    updated_ms INTEGER,
-    PRIMARY KEY (source, locator)
-);
+DROP TABLE IF EXISTS discovery_skips;
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT NOT NULL,
     source TEXT NOT NULL,
