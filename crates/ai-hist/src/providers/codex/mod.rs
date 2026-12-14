@@ -1,6 +1,8 @@
 //! Existing codex registration; parser behavior is unchanged.
+use super::{ProviderAdapter, Sweep};
 use crate::discover::CodexProvider;
 use crate::hydrate;
+use crate::ingest::{codex_thread_names, sync_codex_with_repairs_and_coverage};
 use crate::sources::catalog::*;
 pub(crate) mod sqlite;
 
@@ -56,4 +58,25 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
         splits_requests: false,
     }),
 };
-pub(crate) const ADAPTER: Option<super::ProviderAdapter> = None;
+pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
+    Sweep::Parser(|ctx, coverage| {
+        sync_codex_with_repairs_and_coverage(
+            ctx.conn,
+            ctx.state,
+            ctx.roots,
+            ctx.repairs,
+            coverage,
+            ctx.paths,
+        )
+    }),
+    |roots| {
+        use crate::discover::WatchRoot;
+        let mut watches = watch_roots(&roots.codex, roots.codex_sqlite_root());
+        watches.push(WatchRoot::file(roots.codex.join("history.jsonl")));
+        // A rename moves only the thread-name index.
+        watches.push(WatchRoot::file(codex_thread_names::session_index_path(
+            &roots.codex,
+        )));
+        watches
+    },
+));

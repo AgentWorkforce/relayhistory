@@ -41,7 +41,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "antigravity_transcript_v5",
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: roots::resolve,
     watch_roots: |r| {
         let mut out = Vec::new();

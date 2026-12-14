@@ -25,7 +25,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "replace_me_v1",
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots,
     watch_roots: |roots| roots.for_provider(ID).iter().cloned().map(crate::discover::WatchRoot::tree).collect(),
 });

@@ -36,7 +36,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "qwen_code_transcript_v1",
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: roots::resolve,
     watch_roots: |r| {
         r.for_provider(ID)

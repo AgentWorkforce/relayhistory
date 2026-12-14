@@ -4,7 +4,6 @@
   "variant": "Cursor",
   "order": 2,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "cursor",
@@ -66,6 +65,12 @@
       "files": [
         "cursor/extended-unverified.jsonl"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Transcripts and chat stores",
+      "coverage": "Transcripts capture prompts, assistant messages and tool calls. Subagent paths identify parent sessions. Chat stores supply conversations without transcripts. Usage accounting is unavailable."
     }
   ],
   "population": {

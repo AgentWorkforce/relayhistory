@@ -82,12 +82,11 @@ export function outputs(root = ROOT) {
   out.set('sdk-ts/src/sdk-common.ts', markedSection(common, '// BEGIN GENERATED PROVIDER SOURCES', '// END GENERATED PROVIDER SOURCES', 'export const SOURCES = Object.freeze([\n'+live.map(i => `  '${i.id}',`).join('\n')+'\n] as const);'));
   const fixtures = live.flatMap(i => i.fixtures);
   out.set('crates/ai-hist/tests/generated/provider_corpus.rs', banner+'const CORPUS: &[Fixture] = &[\n'+fixtures.map(f => `    Fixture { source: ${quote(f.source)}, name: ${quote(f.name)}, layout: Layout::${f.layout}${['Sqlite','SqliteProviderDefault'].includes(f.layout)?`(${quote(f.target)})`:''}, origin: Origin::${f.origin}, files: &[${f.files.map(quote).join(', ')}], quirk: ${quote(f.quirk)} },`).join('\n')+'\n];\n');
-  const added = live.filter(i=>!i.legacy);
-  for (const item of added) if (!item.capture?.length) throw new Error(`Missing capture matrix for ${item.id}`);
+  for (const item of live) if (!item.capture?.length) throw new Error(`Missing capture matrix for ${item.id}`);
   const readmePath='crates/ai-hist/tests/fixtures/README.md';
-  out.set(readmePath,section(fs.readFileSync(path.join(root,readmePath),'utf8'),'PROVIDER FIXTURES', ['## Added provider fixtures', '', '| Fixture | Recorded behavior |','| --- | --- |',...added.flatMap(i=>i.fixtures.map(f=>`| ${i.id}/${f.name} | ${f.quirk.replaceAll('|','\\|')} |`))].join('\n')));
+  out.set(readmePath,section(fs.readFileSync(path.join(root,readmePath),'utf8'),'PROVIDER FIXTURES', ['## Added provider fixtures', '', '| Fixture | Recorded behavior |','| --- | --- |',...live.flatMap(i=>i.fixtures.map(f=>`| ${i.id}/${f.name} | ${f.quirk.replaceAll('|','\\|')} |`))].join('\n')));
   const adr='docs/decisions/2026-09-19-relayhistory-owns-session-sourcing.md';
-  out.set(adr,section(fs.readFileSync(path.join(root,adr),'utf8'),'PROVIDER CAPTURE', ['## Added provider capture matrix', '', 'Generated from provider-owned acquisition records; these cells describe fixture-proven capture.', '', '| Provider | Evidence | Coverage / limitations |', '| --- | --- | --- |',...added.flatMap(i=>i.capture.map(c=>`| ${i.id} | ${c.evidence.replaceAll('|','\\|')} | ${c.coverage.replaceAll('|','\\|')} |`))].join('\n')));
+  out.set(adr,section(fs.readFileSync(path.join(root,adr),'utf8'),'PROVIDER CAPTURE', ['## Added provider capture matrix', '', 'Generated from provider-owned acquisition records; these cells describe fixture-proven capture.', '', '| Provider | Evidence | Coverage / limitations |', '| --- | --- | --- |',...live.flatMap(i=>i.capture.map(c=>`| ${i.id} | ${c.evidence.replaceAll('|','\\|')} | ${c.coverage.replaceAll('|','\\|')} |`))].join('\n')));
   const guide = 'docs/sourcing-sdk.md';
   const columns = ['history', 'session_event', 'tool_call', 'file_edit', 'relationship'];
   const population = ['| Source | '+columns.join(' | ')+' | usage accounting |', '| --- | --- | --- | --- | --- | --- | --- |', ...[...live].sort((a,b)=>a.id.localeCompare(b.id)).map(item => `| ${item.id} | ${columns.map(kind=>item.population.evidence.includes(kind)?'✓':'—').join(' | ')} | ${item.population.usage_accounting} |`)].join('\n');

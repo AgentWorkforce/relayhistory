@@ -31,7 +31,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "kilo_sqlite_7_8_15_v1",
     acquire: |options, path, context| storage::capture(context, path, &options.session_id),
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: |home, use_env| roots::resolve_with(home, use_env, |key| std::env::var_os(key)),
     watch_roots: roots::watch_roots,
 });

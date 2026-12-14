@@ -40,7 +40,7 @@ const GENERATION: &str = "copilot_v1_1";
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: |home, use_env| vec![resolve_roots(home, use_env)].into(),
     watch_roots: |r| {
         r.for_provider(ID)

@@ -1,4 +1,4 @@
-use super::{with_coverage, ProviderAdapter};
+use super::{ProviderAdapter, Sweep};
 use crate::discover::GrokProvider;
 use crate::hydrate;
 use crate::ingest::sync_grok_home_in;
@@ -37,6 +37,14 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
     }),
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
-    |ctx| with_coverage(|c| sync_grok_home_in(ctx.conn, ctx.state, &ctx.roots.grok, c, ctx.paths)),
-    |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
+    Sweep::Parser(|ctx, coverage| {
+        sync_grok_home_in(ctx.conn, ctx.state, &ctx.roots.grok, coverage, ctx.paths)
+    }),
+    |roots| {
+        let mut watches = super::discovery_watch_roots(&LOCAL_SOURCE, roots);
+        watches.push(crate::discover::WatchRoot::file(
+            crate::ingest::grok_unified_log_path(&roots.grok),
+        ));
+        watches
+    },
 ));

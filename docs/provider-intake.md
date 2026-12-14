@@ -83,7 +83,8 @@ to `HOOK_HARNESSES` merely because their history lives in files.
 - `watch_roots(roots)`: includes every evidence file the sweep reads. Tree roots
   cover future session files; SQLite watches include the database and WAL/journal
   sidecars, with a narrow file filter. Avoid credentials/configuration roots.
-- `sweep(SweepContext)`: shares the hydration normalizer, writes one session
+- Register `sweep(SweepContext)` with `Sweep::Snapshot(sweep)`. It shares the
+  hydration normalizer, writes one session
   atomically through existing store functions, honors repair requests and state
   generations, returns `SweepResult { inserted, unread }`. Any absorbed per-file
   read failure increments `unread`, preventing a false complete fingerprint.
@@ -151,8 +152,6 @@ The existing legacy layouts remain available. `capture` is an array of
 `{ "evidence": "...", "coverage": "..." }` cells describing what these
 fixtures actually prove and what is unavailable. New providers must supply it.
 `population` is required for production descriptors: `{ "evidence": ["history", "session_event", "tool_call", "session_marker"], "usage_accounting": "per-message" }`. Evidence contains exactly the canonical kinds the provider declares; accounting is `none`, `per-request`, `per-message` or `cumulative-delta`. The generator renders the SDK population table, and the Rust documentation gate verifies those cells against the actual runtime declarations.
-Do not set `legacy: true` on new admissions: it is reserved for the seven
-pre-existing handwritten ADR columns.
 
 For a first fixture, create its target snapshot path with temporary `{}` content
 so the generator can admit its manifest, then run:

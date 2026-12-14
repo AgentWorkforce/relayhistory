@@ -4,7 +4,6 @@
   "variant": "Claude",
   "order": 0,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "claude",
@@ -390,6 +389,12 @@
       "files": [
         "claude/nested-sidecars"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Requests and subagents",
+      "coverage": "Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available."
     }
   ],
   "population": {

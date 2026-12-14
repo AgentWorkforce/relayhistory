@@ -1,4 +1,4 @@
-use super::{with_coverage, ProviderAdapter};
+use super::{ProviderAdapter, Sweep};
 use crate::discover::MuseProvider;
 use crate::hydrate;
 use crate::ingest::sync_muse_in;
@@ -38,9 +38,15 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
     }),
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
-    |ctx| {
-        let root = &ctx.roots.muse;
-        with_coverage(|c| sync_muse_in(ctx.conn, ctx.state, root, ctx.repairs, c, ctx.paths))
-    },
+    Sweep::Parser(|ctx, coverage| {
+        sync_muse_in(
+            ctx.conn,
+            ctx.state,
+            &ctx.roots.muse,
+            ctx.repairs,
+            coverage,
+            ctx.paths,
+        )
+    }),
     |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
 ));

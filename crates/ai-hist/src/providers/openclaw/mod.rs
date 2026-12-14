@@ -46,7 +46,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
     acquire: |options, path, context| storage::capture(context, path, &options.session_id),
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: roots::resolve,
     watch_roots: stores::watch_roots,
 });

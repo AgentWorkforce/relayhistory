@@ -3159,8 +3159,6 @@ pub(crate) fn catalog_row_by_path(
         .optional()?)
 }
 
-pub(crate) use crate::providers::legacy_watch_roots as provider_watch_roots;
-
 #[cfg(test)]
 fn fetch_catalog_row_at_location(
     conn: &Connection,
