@@ -1071,3 +1071,16 @@ test("the harness the driver runs is the file this repository ships", async () =
   }
   assert.ok(fileURLToPath(harness).endsWith("sync_bench.rs"));
 });
+
+test("warm lifecycle requires a populated Claude fixture and runs after the gated phases", () => {
+  const plan = planStore({ sources: ["claude"], lifecycleRows: 64 });
+  const pair = ["cold_sync", "warm_lifecycle"];
+  assert.deepEqual(unsupportedPhases(pair, { plan }), []);
+  assert.deepEqual(unsupportedPhases([...PHASE_ORDER, "warm_lifecycle"], { plan }), []);
+  assert.match(unsupportedPhases(["warm_lifecycle"], { plan })[0].reason, /cold_sync/);
+  assert.match(unsupportedPhases([...pair, "unchanged_sync"], { plan })[0].reason, /last/);
+  assert.match(unsupportedPhases(pair, { plan: planStore({}) })[0].reason, /lifecycle-rows/);
+  const codex = planStore({ sources: ["codex"], lifecycleRows: 64 });
+  assert.match(unsupportedPhases(pair, { plan: codex })[0].reason, /claude/);
+  assert.match(unsupportedPhases(pair, { manifest: { incrementalTarget: null } })[0].reason, /Claude/);
+});

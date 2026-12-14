@@ -1,9 +1,8 @@
 # Agent integration
 
-RelayHistory 1.0 has one production path: the TypeScript SDK, CLI, and MCP
-server call the mandatory Rust Node-API engine. Reads are cache-only; provider
-I/O happens only when an integration explicitly requests shallow discovery or
-full sync.
+The TypeScript SDK, CLI and MCP server use the Rust Node-API engine.
+SDK queries read the cache. Discovery, hydration, sync and first-use
+indexing can read provider data.
 
 All collection operations use the same session ledger and a shared scope enum:
 `local`, `remote`, or `all`. `local` is the default. Local and remote are
@@ -28,17 +27,19 @@ Use these public operations:
   counted by `groupSize`/`echoCount` (provisional when `groupTruncated`
   is set); pages return primaries only, and two identical-wording prompts
   at different timestamps both stay primaries.
-  `prompt` keeps the full text; `snippet` is a match-centered window of it
+  By default `prompt` keeps the full text when it fits. Use `snippetOnly`
+  (MCP `snippet_only`) to leave `prompt` empty. An explicit `maxContentChars`
+  also suppresses longer prompts. `snippet` is a match-centered window
   (`maxContentChars`, default 320 codepoints), with `contentTruncated` and
   `snippetStartOffset`, plus `origin` and an `eventRef` for re-reading the
   full row. Page them with `searchPage()` / `recentPage()` and the returned
   `nextCursor` (MCP: pass `nextCursor` back unchanged as `after`; it is a
   search position only), and bound them with inclusive `sinceMs` / `untilMs`.
-  The serialized-size budget `maxTotalContentChars` (MCP:
-  `max_total_content_chars`) bounds search pages only — `searchPage()` and
-  MCP `search_history` (default 20000); `recentPage()` does not accept it,
-  and `search()` returns every match up to `limit` unless a budget is
-  explicitly given. For a `session_event` match, `eventRef` names the event
+  `maxTotalContentChars` (MCP `max_total_content_chars`) bounds compact JSON,
+  including the envelope. It defaults to 20,000 for `searchPage()` and
+  `search_history`, and is opt-in for `search()`. An oversized first match
+  falls back to a fitting snippet. Only metadata can exceed the limit.
+  For a `session_event` match, `eventRef` names the event
   `getSessionEvents` can re-read; for a `history` match it identifies the
   history row itself, which may have no session id. MCP `search_history` returns an
   envelope `{matches, nextCursor, truncated, totalContentCharsUsed}` and
@@ -69,8 +70,9 @@ Use these public operations:
 
 Pass `scope` to collection operations when the default local view is not
 enough. The CLI spelling is the mutually exclusive `--local`, `--remote`, and
-`--all` flags. `sessions list`, `search`, `recent`, and `stats` always query the
-cached ledger and never contact a provider. Direct `getSession()` and event-page
+`--all` flags. CLI reads that include local history can [bootstrap the index
+on first use](getting-started.md#discovery-listing-and-sync). Pass
+`--no-bootstrap` for cached reads. Direct `getSession()` and event-page
 lookups are identity-based and scope-independent.
 
 Remote discovery and remote sync run through provider connectors
@@ -79,10 +81,10 @@ Remote discovery and remote sync run through provider connectors
 machine with no connector configured fails explicitly, and integrations must
 surface that error rather than retrying locally; an `all` request runs
 whatever is configured and skips remote quietly on absence — `locationsRun`
-says what executed. Local sync performs full ingestion; remote sync
-refreshes shallow connector rows and `remote` presences, because the remote
-listings carry no transcripts. `all` runs local adapters plus every configured
-connector. Acquisition result `scope` echoes the request and `locationsRun`
+says what executed. Local sync ingests local provider files.
+Remote sync discovers observations and acquires the normalized evidence each
+selected adapter supports. A listing alone provides metadata. `all` runs
+local adapters and selected connectors. Acquisition result `scope` echoes the request and `locationsRun`
 reports which connector locations executed; use session `locations` for
 observed presences.
 
@@ -95,7 +97,7 @@ The CLI equivalents are `sessions list`, `sessions discover`,
 and [Architecture](architecture.md) for the process boundary.
 
 The old cloud push, login, Pair, hook installer, tag, and trajectory convenience
-commands were removed in 1.0. They are not available through subprocess or
+commands were removed from the npm CLI. They are not available through subprocess or
 JavaScript fallbacks; see the [migration guide](native-sdk-migration.md).
 
 ## Agent handoffs

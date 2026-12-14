@@ -1,6 +1,7 @@
 //! Internal admission seam for provider-owned acquisition. No runtime loading.
 use crate::discover::WatchRoot;
 use crate::hydrate::HydrateSessionOptions;
+use crate::sources::catalog::{local_source, Discovery, LocalSource};
 use crate::{MessageIdOrigin, NormalizedUsage, ProviderRoots, UsageAccounting, UsageError};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -49,8 +50,7 @@ pub(crate) struct UsageRegistration {
     pub splits_requests: bool,
 }
 
-/// Additional intake hooks for new providers. Existing parsers retain their
-/// existing paths; adding a new source never grows those legacy switches.
+/// All registered sweeps share one dispatch and checkpoint contract.
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderAdapter {
     /// Must change when normalization changes on unchanged provider bytes.
@@ -66,6 +66,27 @@ pub(crate) struct ProviderAdapter {
     pub watch_roots: fn(&ProviderRoots) -> Vec<WatchRoot>,
 }
 
+impl ProviderAdapter {
+    pub(crate) fn uses_catalog_parser(&self) -> bool {
+        self.generation.is_empty()
+    }
+
+    /// An empty generation keeps the catalog parser's native snapshots, frozen
+    /// root fields and repair policy. Only adapter-owned snapshots use acquire.
+    const fn with_parser(
+        sweep: fn(SweepContext<'_>) -> Result<SweepResult>,
+        watch_roots: fn(&ProviderRoots) -> Vec<WatchRoot>,
+    ) -> Self {
+        Self {
+            generation: "",
+            acquire: |_, _, _| anyhow::bail!("session uses its catalog parser"),
+            resolve_roots: |_, _| ResolvedProviderRoots::default(),
+            sweep,
+            watch_roots,
+        }
+    }
+}
+
 /// Paths and identity provenance frozen together by one resolver invocation.
 #[derive(Default)]
 pub(crate) struct ResolvedProviderRoots {
@@ -78,8 +99,7 @@ impl From<Vec<PathBuf>> for ResolvedProviderRoots {
     fn from(paths: Vec<PathBuf>) -> Self {
         Self {
             paths,
-            default_root: None,
-            error: None,
+            ..Self::default()
         }
     }
 }
@@ -103,6 +123,17 @@ pub(crate) struct SweepResult {
     /// Partial per-file failure forbids caching a complete-source fingerprint.
     pub unread: u64,
 }
+// Keep the private ingest coverage tracker behind the adapter boundary.
+fn with_coverage(
+    read: impl FnOnce(&mut super::SweepCoverage) -> Result<usize>,
+) -> Result<SweepResult> {
+    let mut coverage = super::SweepCoverage::default();
+    Ok(SweepResult {
+        inserted: read(&mut coverage)?,
+        unread: coverage.unread,
+    })
+}
+
 struct Registration {
     id: &'static str,
     metadata: ProviderMetadata,
@@ -111,90 +142,54 @@ struct Registration {
 include!("generated_registry.rs");
 
 pub(crate) fn metadata(id: &str) -> Option<&'static ProviderMetadata> {
-    REGISTRATIONS
-        .iter()
-        .find(|r| r.id == id)
-        .map(|r| &r.metadata)
+    Some(&REGISTRATIONS.iter().find(|r| r.id == id)?.metadata)
 }
-pub(crate) fn adapter(id: &str) -> Option<&'static ProviderAdapter> {
+pub(crate) fn sweep_adapter(id: &str) -> Option<&'static ProviderAdapter> {
     REGISTRATIONS.iter().find(|r| r.id == id)?.adapter.as_ref()
+}
+/// Snapshot adapters also own root resolution and normalization generations.
+pub(crate) fn adapter(id: &str) -> Option<&'static ProviderAdapter> {
+    sweep_adapter(id).filter(|a| !a.uses_catalog_parser())
 }
 pub(crate) fn adapters() -> impl Iterator<Item = (&'static str, &'static ProviderAdapter)> {
     REGISTRATIONS
         .iter()
-        .filter_map(|r| r.adapter.as_ref().map(|adapter| (r.id, adapter)))
+        .filter_map(|r| Some((r.id, r.adapter.as_ref()?)))
+        .filter(|(_, a)| !a.uses_catalog_parser())
 }
 
-/// The sources whose events, tool calls, file edits and catalog row a *sweep*
-/// can put back.
-///
-/// The marker is a repair guard, so it may only promise what the sweep can
-/// honour. Codex rollouts and Claude transcripts are re-read and re-ingested
-/// by this sweep, so a loss in one is repairable and belongs in the marker.
-/// Adding a source here means adding its repair path in the same change.
-///
-/// Muse Code joined with its parser: every session is a whole-transcript
-/// read, and a sweep re-reads a session this marker names short, or the
-/// parent whose tree holds a short subagent.
-pub(crate) const REPAIRABLE_EVENT_SOURCES: &[&str] =
-    &["claude", "codex", "opencode", "muse", "devin"];
-
-/// The sources whose `history` and `session_markers` rows a sweep can replay.
-///
-/// Cursor-backed flat logs (`~/.claude/history.jsonl`, `~/.codex/history.jsonl`)
-/// sit at EOF and cannot be safely rewound, so counting them would disarm the
-/// fast path forever over a loss it could not undo. Store-backed providers
-/// re-read their own database on each sync, so their history and markers are
-/// as repairable as their events.
-pub(crate) const REPLAYABLE_HISTORY_SOURCES: &[&str] = &["devin", "opencode"];
-
-/// `REPAIRABLE_EVENT_SOURCES` as a bound parameter, so the grouped reads and
-/// the shortfall scan cannot drift apart.
 pub(crate) fn repairable_event_sources() -> rusqlite::types::Value {
-    rusqlite::types::Value::Text(
-        serde_json::to_string(&crate::providers::repairable_sources(
-            REPAIRABLE_EVENT_SOURCES,
-            false,
-        ))
-        .unwrap_or_else(|_| "[]".to_string()),
-    )
+    repairable_json(false)
 }
 
 pub(crate) fn replayable_history_sources() -> rusqlite::types::Value {
-    rusqlite::types::Value::Text(
-        serde_json::to_string(&crate::providers::repairable_sources(
-            REPLAYABLE_HISTORY_SOURCES,
-            true,
-        ))
-        .unwrap_or_else(|_| "[]".to_string()),
-    )
+    repairable_json(true)
 }
 
-pub(crate) fn can_repair_source(source: &str, history: bool) -> bool {
-    repairable_sources(
-        if history {
-            REPLAYABLE_HISTORY_SOURCES
-        } else {
-            REPAIRABLE_EVENT_SOURCES
-        },
-        history,
-    )
-    .contains(&source)
+fn repairable_json(history: bool) -> rusqlite::types::Value {
+    let ids: Vec<_> = REGISTRATIONS
+        .iter()
+        .map(|r| r.id)
+        .filter(|id| can_repair_source(id, history))
+        .collect();
+    rusqlite::types::Value::Text(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()))
 }
-pub(crate) fn repairable_sources(legacy: &[&'static str], history: bool) -> Vec<&'static str> {
-    let mut sources = legacy.to_vec();
-    sources.extend(crate::providers::adapters().filter_map(|(id, _)| {
-        let kinds = crate::declared_evidence_kinds(id);
-        let capable = if history {
-            kinds.contains(&crate::EvidenceKind::History)
-                || kinds.contains(&crate::EvidenceKind::SessionMarker)
-        } else {
-            // Every adapter can restore its catalog, even one without events.
-            true
-        };
-        capable.then_some(id)
-    }));
-    sources
+
+/// The destination marker can only guard rows a sweep can put back. Muse
+/// rereads whole transcript trees for short events, including subagents.
+/// Only the store readers can also replay native history and markers.
+pub(crate) fn can_repair_source(source: &str, history: bool) -> bool {
+    const EVENTS: &[&str] = &["claude", "codex", "opencode", "muse", "devin"];
+    const HISTORY: &[&str] = &["devin", "opencode"];
+    if adapter(source).is_none() {
+        return (if history { HISTORY } else { EVENTS }).contains(&source);
+    }
+    if !history {
+        return true;
+    }
+    let kinds = crate::declared_evidence_kinds(source);
+    kinds.contains(&crate::EvidenceKind::History)
+        || kinds.contains(&crate::EvidenceKind::SessionMarker)
 }
 
 const USAGE_COUNT: usize = {
@@ -258,15 +253,16 @@ pub(crate) fn legacy_watch_roots(source: &str, roots: &ProviderRoots) -> Vec<Wat
     if source == "codex" {
         return codex::watch_roots(&roots.codex, roots.codex_sqlite_root());
     }
-    let providers = crate::sources::catalog::shallow_providers();
-    let Some(provider) = providers
-        .iter()
-        .find(|provider| provider.source() == source)
-    else {
-        return Vec::new();
-    };
+    if let Some(adapter) = sweep_adapter(source) {
+        return (adapter.watch_roots)(roots);
+    }
+    local_source(source).map_or_else(Vec::new, |local| discovery_watch_roots(local, roots))
+}
+
+fn discovery_watch_roots(local: &LocalSource, roots: &ProviderRoots) -> Vec<WatchRoot> {
+    let Discovery::Provider(build) = local.discovery;
     crate::discover::watch_roots(
-        std::slice::from_ref(provider),
+        &[build()],
         &crate::discover::ProviderRoots {
             home: &roots.home,
             claude: &roots.claude,
@@ -286,4 +282,17 @@ pub(crate) fn generation_changed(source: &str, previous: Option<&str>) -> bool {
     adapter(source).is_some_and(|a| {
         previous.is_some_and(|stamp| !stamp.starts_with(&format!("{}:", a.generation)))
     })
+}
+
+#[test]
+fn catalog_parser_sweeps_watch_the_frozen_roots_and_sidecars() {
+    use super::source_watch_roots;
+    let r = ProviderRoots::from_home("home".into(), "db".into());
+    let watches = |id| source_watch_roots(id, &r);
+    let log = WatchRoot::file(r.grok.join("logs/unified.jsonl"));
+    let sessions = WatchRoot::tree(r.grok.join("sessions"));
+    let exports = WatchRoot::directory(r.devin.join("transcripts"));
+    assert_eq!(watches("grok"), [log, sessions]);
+    assert_eq!(watches("muse"), [WatchRoot::tree(&r.muse)]);
+    assert_eq!(watches("devin"), [WatchRoot::directory(&r.devin), exports]);
 }

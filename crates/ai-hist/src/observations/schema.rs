@@ -2,26 +2,26 @@ use anyhow::{ensure, Result};
 use rusqlite::Connection;
 
 pub(crate) fn schema_is_current(conn: &Connection) -> Result<bool> {
-    for name in [
-        "session_observations",
-        "observation_hydration_checkpoints",
-        "observation_discovery_skips",
-        "observation_evidence",
-        "canonical_evidence_protection",
-        "local_retirement_support",
-        "delete_local_retirement_support",
-        "delete_canonical_evidence_protection",
-        "idx_observation_locator",
-        "delete_session_observations",
-        "observation_versions",
-        "observation_clock",
-        "delete_observation_version",
+    crate::store::Schema::check(conn, |schema| schema_current_in(conn, schema))
+}
+
+pub(crate) fn schema_current_in(conn: &Connection, schema: &crate::store::Schema) -> Result<bool> {
+    for (kind, name) in [
+        ("table", "session_observations"),
+        ("table", "observation_hydration_checkpoints"),
+        ("table", "observation_discovery_skips"),
+        ("table", "observation_evidence"),
+        ("table", "canonical_evidence_protection"),
+        ("table", "local_retirement_support"),
+        ("table", "observation_versions"),
+        ("table", "observation_clock"),
+        ("trigger", "delete_local_retirement_support"),
+        ("trigger", "delete_canonical_evidence_protection"),
+        ("trigger", "delete_session_observations"),
+        ("trigger", "delete_observation_version"),
+        ("index", "idx_observation_locator"),
     ] {
-        if !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?)",
-            [name],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if !schema.has(kind, name) {
             return Ok(false);
         }
     }
@@ -36,11 +36,7 @@ pub(crate) fn schema_is_current(conn: &Connection) -> Result<bool> {
         let columns=conn.prepare(&format!("PRAGMA table_info({table})"))?.query_map([], |row| row.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if required.split(',').any(|column| !columns.iter().any(|present|present==column)) { return Ok(false); }
     }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name='connector_observations_v1')",
-        [],
-        |r| r.get(0),
-    )?)
+    Ok(schema.migrated("connector_observations_v1"))
 }
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<()> {

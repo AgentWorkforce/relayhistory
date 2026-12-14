@@ -14,8 +14,7 @@
 - Category: architecture, migration, correctness, packaging.
 - Planned at: `3155117`, 2026-09-13, after fetching and fast-forwarding main.
 - Depends on: characterization baseline in stage 1, then the order below.
-- Existing plans 006–008 describe native execution, hydration, and relationship
-  behavior that must survive. Their completion status was not audited here.
+- Archived historical plans 006–008 (preserved in git history before commit `bf5db744`; see [plans/README.md](README.md)) described native execution, hydration, and relationship behavior that survived this work. Their completion status was not audited here.
 - In scope: root Cargo manifests/lockfile; `crates/ai-hist-core`,
   `crates/ai-hist`, `crates/ai-hist-napi`; new Rust cloud/connector/CLI crates;
   `sdk-ts`; optional destination/source plugin packages; `mcp-package`; affected
@@ -645,4 +644,5 @@ GitHub CI remains responsible for Windows runtime and Linux release-platform
 execution. Publishing is deliberately gated on a compatible released core and
 updated plugin peer minimum; the currently published core is incompatible.
 The companion server migration and non-production Neon validation are release
-steps, not actions performed by this implementation. See 009-execution.md.
+steps, not actions performed by this implementation. Historical execution notes
+(`009-execution.md`) are archived in git history (see [plans/README.md](README.md)).

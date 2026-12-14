@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { validateMcpManifests } from './history-package-contract.mjs';
 import { installWithRegistryRetry } from './npm-install-with-registry-retry.mjs';
 import { hostInstallArgs, hostLibc, publicRegistryEnv } from './npm-host-install.mjs';
 
@@ -119,22 +120,44 @@ function runOrThrow(command, args, options = {}) {
   return result;
 }
 
-function assertMcpStartup(mcpBin) {
-  const result = spawnSync('timeout', ['2', mcpBin], {
-    encoding: 'utf8',
-    input: '',
-    env: process.env,
-  });
-  const code = result.status ?? 1;
-  // MCP should either block on stdio (124) or exit cleanly when stdin closes (0).
-  if (code !== 0 && code !== 124) {
-    const error = new Error(
-      `unexpected ai-hist-mcp exit ${code}:\n${result.stdout ?? ''}${result.stderr ?? ''}`,
-    );
-    error.exitCode = code;
-    throw error;
+export function validateInstalledMcpLayout(sdk, wrapper) {
+  if (sdk.dependencies?.['@modelcontextprotocol/sdk']) {
+    if (wrapper.version !== sdk.version || wrapper.dependencies?.['ai-hist'] !== sdk.version) {
+      throw new Error(`legacy ai-hist-mcp@${wrapper.version} does not match ai-hist@${sdk.version}`);
+    }
+    return 'legacy';
   }
-  console.error(`PASS: ai-hist-mcp startup (exit ${code})`);
+  validateMcpManifests(sdk, wrapper);
+  return 'wrapper-owned';
+}
+
+function assertMcpStartup(directory) {
+  const manifest = (name) => JSON.parse(readFileSync(join(directory, 'node_modules', name, 'package.json'), 'utf8'));
+  const layout = validateInstalledMcpLayout(manifest('ai-hist'), manifest('ai-hist-mcp'));
+  const request = {
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'registry-smoke', version: '1' } },
+  };
+  const { stdout } = runOrThrow(join(directory, 'node_modules/.bin/ai-hist-mcp'), [], {
+    cwd: directory, input: JSON.stringify(request) + '\n', timeout: 10_000,
+  });
+  if (JSON.parse(stdout).result?.serverInfo?.name !== 'ai-hist') {
+    throw new Error(`ai-hist-mcp failed to initialize: ${stdout}`);
+  }
+  console.error(`PASS: ai-hist-mcp initialized over stdio (${layout} layout)`);
+  return layout;
+}
+
+function assertNoMcpRuntime(cwd) {
+  runOrThrow(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import 'ai-hist';
+    for (const entry of ['@modelcontextprotocol/sdk/server/mcp.js', 'zod']) {
+      await assert.rejects(import(entry), { code: 'ERR_MODULE_NOT_FOUND' });
+    }
+    await assert.rejects(import('ai-hist/mcp-server'), /npx -y ai-hist-mcp.*npm install @modelcontextprotocol\\/sdk.*zod/);
+  `], { cwd, timeout: 10_000 });
+  console.error('PASS: standalone ai-hist has no MCP runtime and explains how to install it');
 }
 
 export function coreSmokeManifest(version) {
@@ -200,6 +223,7 @@ export async function registryCleanInstallSmoke(options) {
 
   const libc = hostLibc();
   const publicEnv = publicRegistryEnv();
+  let layout = 'wrapper-owned';
   const smoke = mkdtempSync(join(tmpdir(), 'ai-hist-registry-smoke-'));
   try {
     writeManifest(smoke, coreSmokeManifest(version));
@@ -221,7 +245,7 @@ export async function registryCleanInstallSmoke(options) {
       join(smoke, 'node_modules/ai-hist/dist/cli.js'),
       '--prove-rejection',
     ], { stdio: 'inherit', cwd: smoke });
-    assertMcpStartup(join(smoke, 'node_modules/.bin/ai-hist-mcp'));
+    layout = assertMcpStartup(smoke);
   } finally {
     rmSync(smoke, { recursive: true, force: true });
   }
@@ -244,6 +268,7 @@ export async function registryCleanInstallSmoke(options) {
       reset: options.reset,
       log: options.log,
     });
+    if (layout === 'wrapper-owned') assertNoMcpRuntime(noOptional);
     assertNativePackageMissing(version, noOptional);
   } finally {
     rmSync(noOptional, { recursive: true, force: true });

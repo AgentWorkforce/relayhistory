@@ -2,9 +2,6 @@
 
 /** Thin MCP adapters over the public `ai-hist` TypeScript SDK. */
 import { readFileSync } from 'node:fs';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { z } from 'zod';
 import {
   discoverSessions, getSession, getSessionEventsPage, getSessionFileEditsPage,
   getSessionMarkersPage, getSessionRelationships, getSessionRequestsPage, getSessionToolCallsPage,
@@ -16,6 +13,29 @@ import {
 import type { CatalogSource, HistoryCursor, HistoryPluginRegistry } from './index.js';
 import { loadHistoryApplicationConfig } from './delivery-cli.js';
 import { joinRelay, leaveRelay, listRelayAgents, relayStatus } from './relay-agents.js';
+
+const { version, devDependencies } = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+) as { version: string; devDependencies?: Record<string, string> };
+
+// Only this subpath loads the MCP server runtime. Preserve unrelated startup errors.
+const [{ McpServer }, { StdioServerTransport }, { z }] = await Promise.all([
+  import('@modelcontextprotocol/sdk/server/mcp.js'),
+  import('@modelcontextprotocol/sdk/server/stdio.js'),
+  import('zod'),
+]).catch((cause: unknown) => {
+  if (cause instanceof Error && 'code' in cause && cause.code === 'ERR_MODULE_NOT_FOUND'
+    && /Cannot find package ['"](@modelcontextprotocol\/sdk|zod)['"]/.test(cause.message)) {
+    const mcpRange = devDependencies?.['@modelcontextprotocol/sdk'] ?? '^1.32.2';
+    const zodRange = devDependencies?.zod ?? '^4.6.7';
+    throw new Error(
+      'ai-hist/mcp-server requires the MCP runtime packages. Run "npx -y ai-hist-mcp" or install them with '
+      + `"npm install @modelcontextprotocol/sdk@${mcpRange} zod@${zodRange}".`,
+      { cause },
+    );
+  }
+  throw cause;
+});
 
 const READ = { readOnlyHint: true, idempotentHint: true, openWorldHint: false } as const;
 // Acquisition can reach provider services when a remote scope is requested
@@ -41,22 +61,19 @@ const HISTORY_AFTER = z.object({
   // surface, instead of a schema error.
   .transform((after) => after as HistoryCursor | undefined);
 const SOURCE_CONNECTORS = z.array(z.string().min(1)).optional().describe('Explicit configured source-plugin IDs; [] disables remote acquisition.');
-const packageVersion = JSON.parse(
-  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-).version as string;
 
 let configuredSources: HistoryPluginRegistry | undefined;
 const server = new McpServer(
-  { name: 'ai-hist', version: packageVersion },
+  { name: 'ai-hist', version },
   { capabilities: { tools: {} } },
 );
 
-function result(value: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }] };
+function result(value: unknown, format: 'compact' | 'pretty') {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(value, null, format === 'compact' ? undefined : 2) }] };
 }
 
-async function call(operation: () => Promise<unknown>) {
-  try { return result(await operation()); }
+async function call(operation: () => Promise<unknown>, format: 'compact' | 'pretty' = 'pretty') {
+  try { return result(await operation(), format); }
   catch (error) {
     const value = error as { code?: string; message?: string };
     return { content: [{ type: 'text' as const, text: `${value.code ?? 'ERROR'}: ${value.message ?? String(error)}` }], isError: true };
@@ -70,13 +87,11 @@ server.registerTool('search_history', {
   + 'passed to SQLite FTS5 as written, and raw_fts: true always does so. Each match carries matchSource '
   + '(history or session_event), role and kind; id is unique only within matchSource. Matches are grouped: an '
   + 'assistant or tool row that repeats a prompt verbatim collapses into that prompt as an '
-  + 'echo, counted by groupSize/echoCount under the primary\'s groupId; pages return primaries only. prompt keeps '
-  + 'the full text and snippet is a match-centered window of it (see snippetStartOffset and contentTruncated). '
-  + 'Each match also carries origin and eventRef for re-reading the full row. Budget arguments are '
-  + 'max_content_chars (per-match snippet window, 40..2000, default 320) and max_total_content_chars (total '
-  + 'serialized page budget, 500..200000, default 20000); legacy names such as max_content, max_chars, budget or '
-  + 'token_budget are not accepted. The first match on a page is always returned in full even when its snippet '
-  + 'alone would exceed max_total_content_chars, with truncated: true; later matches wait for the next page. '
+  + 'echo, counted by groupSize/echoCount under the primary\'s groupId. Use snippet_only for match-centered '
+  + 'snippets with an empty prompt. To read full text, use source and eventRef.sessionId with get_session_events '
+  + '(session_event) or get_session (history), matching eventRef.id. An explicit max_content_chars also '
+  + 'suppresses longer prompts. If the first row exceeds max_total_content_chars, only a fitting snippet and '
+  + 'metadata are returned with truncated: true. Only metadata can exceed the budget. '
   + 'The result is an envelope {matches, nextCursor, truncated, '
   + 'totalContentCharsUsed}; nextCursor is a search position only: pass it back unchanged as after to continue.',
   inputSchema: z.strictObject({
@@ -94,16 +109,18 @@ server.registerTool('search_history', {
     .describe('Restrict to these kinds; history names prompt rows.'),
   origin: z.enum(['human', 'peer', 'system', 'synthetic', 'unknown']).optional()
     .describe('Restrict to one origin, derived from the stored row.'),
+  snippet_only: z.boolean().optional().describe('Return text only in snippet, with an empty prompt and an eventRef.'),
   max_content_chars: z.number().int().min(40).max(2000).optional()
-    .describe('Snippet window in codepoints (default 320).'),
+    .describe('Snippet window in codepoints (default 320). An explicit limit suppresses longer prompts.'),
   max_total_content_chars: z.number().int().min(500).max(200000).optional()
-    .describe('Total serialized JSON budget across the page matches (default 20000).'),
+    .describe('Compact JSON character budget including the page envelope (default 20000).'),
   }),
   annotations: READ,
-}, ({ query, source, project, tag, scope, role, raw_fts, before_ms, since_ms, until_ms, after, limit, session_id, kinds, origin, max_content_chars, max_total_content_chars }) => call(() => searchPage(query, {
+}, ({ query, source, project, tag, scope, role, raw_fts, before_ms, since_ms, until_ms, after, limit, session_id, kinds, origin, snippet_only, max_content_chars, max_total_content_chars }) => call(() => searchPage(query, {
   source, project, tag, scope, role, rawFts: raw_fts, beforeMs: before_ms, sinceMs: since_ms, untilMs: until_ms, after, limit,
-  sessionId: session_id, kinds, origin, maxContentChars: max_content_chars, maxTotalContentChars: max_total_content_chars,
-})));
+  sessionId: session_id, kinds, origin, snippetOnly: snippet_only,
+  maxContentChars: max_content_chars, maxTotalContentChars: max_total_content_chars,
+}), 'compact'));
 
 server.tool('recent_history', 'List recent already-indexed prompts, newest first by (timestampMs, id). '
   + 'To page, pass the last row\'s timestampMs and id as after.', {

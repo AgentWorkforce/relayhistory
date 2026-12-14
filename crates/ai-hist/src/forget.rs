@@ -381,6 +381,12 @@ struct Target {
 
 use recovery::Family;
 
+struct Selection {
+    family: Family,
+    catalog: HashSet<Key>,
+    scope: BTreeSet<Key>,
+}
+
 /// The sessions to forget, in key order, and how many in scope holding
 /// evidence were skipped as unrecoverable.
 fn plan(
@@ -390,12 +396,11 @@ fn plan(
     keep_only: bool,
     include_unrecoverable: bool,
 ) -> anyhow::Result<(Vec<Target>, u64)> {
-    let family = Family::load(conn)?;
-    let catalog: HashSet<Key> = conn
-        .prepare("SELECT source, session_id FROM sessions")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let scope = scope(conn, &family, &catalog, named, keep_only)?;
+    let Selection {
+        family,
+        catalog,
+        scope,
+    } = select_scope(conn, named, keep_only)?;
     let mut recovery = Recovery::new(conn, roots, &family, &catalog)?;
     let (forget, skipped) = recovery.select(&scope, include_unrecoverable)?;
     let mut targets = Vec::with_capacity(forget.len());
@@ -427,21 +432,29 @@ fn plan(
 /// The sessions `named` puts in scope: with `keep_only`, every evidence
 /// holder outside the named sessions and all their delegated descendants;
 /// otherwise the named sessions and their catalog-less delegated descendants.
-fn scope(
+fn select_scope(
     conn: &Connection,
-    family: &Family,
-    catalog: &HashSet<Key>,
     named: BTreeSet<Key>,
     keep_only: bool,
-) -> anyhow::Result<BTreeSet<Key>> {
+) -> anyhow::Result<Selection> {
     if !keep_only {
-        return Ok(family.closure(named, |child| !catalog.contains(child)));
+        return Family::named(conn, named);
     }
-    let keep = family.closure(named, |_| true);
-    Ok(evidence_holders(conn)?
+    let family = Family::load(conn)?;
+    let catalog = conn
+        .prepare("SELECT source, session_id FROM sessions")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let keep = family.closure(named);
+    let scope = evidence_holders(conn)?
         .into_iter()
         .filter(|key| !keep.contains(key))
-        .collect())
+        .collect();
+    Ok(Selection {
+        family,
+        catalog,
+        scope,
+    })
 }
 
 /// Forget sessions from `pending` in one write transaction until it has

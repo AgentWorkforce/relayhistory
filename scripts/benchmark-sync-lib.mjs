@@ -268,13 +268,9 @@ export function grokSession(plan, sessionId, rng, { turns = plan.turns, baseMs }
  * `cold_sync` itself insists on a database that does not exist yet, so a list
  * is not a set: order is part of whether it can run at all.
  *
- * `target` names the manifest field the phase is pointed at. `source` is the
- * provider that field can only come from — `append_one_record` writes a
- * Claude-shaped record and no other provider has an equivalent yet, which is
- * why `incremental_sync` alone carries one. Letting a Claude transcript be
- * smuggled into a store that did not ask for one is not the alternative: that
- * would put a whole provider into the ingested byte count while the report
- * still called the run codex-only.
+ * `target` requires a populated manifest field. Both the append and
+ * Desktop rewrite need Claude. The generator sets `incrementalTarget` only
+ * when it actually wrote a Claude transcript.
  */
 export const PHASE_REQUIREMENTS = {
   cold_sync: { needs: [] },
@@ -285,6 +281,12 @@ export const PHASE_REQUIREMENTS = {
     reason: "the harness appends a Claude-shaped record and no other provider has an equivalent",
   },
   unchanged_sync: { needs: ["cold_sync"] },
+  warm_lifecycle: {
+    needs: ["cold_sync"],
+    target: "incrementalTarget",
+    source: "claude",
+    reason: "the warm phase rewrites a Claude Desktop session",
+  },
   hydrate_cold: { needs: ["cold_sync"], target: "hydrationTarget" },
   hydrate_unchanged: { needs: ["cold_sync"], target: "hydrationTarget" },
 };
@@ -321,6 +323,10 @@ export function unsupportedPhases(phases, { plan, manifest } = {}) {
       add(`needs ${missing.map((name) => `\`${name}\``).join(" and ")} to run before it `
         + "in this invocation, and the requested order does not");
       continue;
+    }
+    if (phase === "warm_lifecycle") {
+      if (phase !== list.at(-1)) add("must run last because it expands the Claude fixture");
+      if (plan && !plan.lifecycleRows) add("needs --lifecycle-rows greater than zero");
     }
     // The manifest is the ground truth; the plan is only a cheap early guess.
     if (manifest) {

@@ -34,6 +34,23 @@ export function nativeContractVersion(half = "sdk", root = repositoryRoot) {
   return Number(match[1]);
 }
 
+/** The wrapper supplies the server runtime. A standalone SDK install stays lean. */
+export function validateMcpManifests(sdk, wrapper) {
+  assert.equal(wrapper.version, sdk.version);
+  assert.equal(wrapper.dependencies?.["ai-hist"], sdk.version);
+  assert.ok(wrapper.bin?.["ai-hist-mcp"], "The wrapper must own the ai-hist-mcp command");
+  assert.equal(sdk.bin?.["ai-hist-mcp"], undefined, "The SDK must not shadow the wrapper bin");
+  assert.ok(sdk.exports?.["./mcp-server"], "The wrapper needs ai-hist/mcp-server");
+  for (const name of ["@modelcontextprotocol/sdk", "zod"]) {
+    const range = wrapper.dependencies?.[name];
+    assert.ok(range, `ai-hist-mcp must install ${name}`);
+    assert.equal(sdk.dependencies?.[name], undefined, `ai-hist must not require ${name}`);
+    assert.equal(sdk.optionalDependencies?.[name], undefined, `npm installs optionalDependencies by default: ${name}`);
+    assert.equal(sdk.peerDependencies?.[name], undefined, `peerDependencies can trigger ERESOLVE for non-MCP projects: ${name}`);
+    assert.equal(sdk.devDependencies?.[name], range);
+  }
+}
+
 /**
  * npm scope for the optional history plugins.
  *

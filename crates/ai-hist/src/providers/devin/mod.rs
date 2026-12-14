@@ -1,6 +1,7 @@
-//! Existing devin registration; parser behavior is unchanged.
+use super::{with_coverage, ProviderAdapter};
 use crate::discover::DevinProvider;
 use crate::hydrate;
+use crate::ingest::{devin::sync_devin_db, output};
 use crate::sources::catalog::*;
 
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
@@ -21,4 +22,14 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
     message_ids: crate::MessageIdOrigin::Mixed,
     usage: None,
 };
-pub(crate) const ADAPTER: Option<super::ProviderAdapter> = None;
+pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
+    |ctx| {
+        let root = &ctx.roots.devin;
+        let pass = with_coverage(|c| sync_devin_db(ctx.conn, ctx.state, root, ctx.repairs, c))?;
+        if pass.inserted > 0 {
+            output::note(format_args!("  [devin] +{} rows", pass.inserted));
+        }
+        Ok(pass)
+    },
+    |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
+));

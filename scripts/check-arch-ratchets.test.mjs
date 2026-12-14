@@ -14,11 +14,28 @@ import {
 } from './check-arch-ratchets.mjs';
 
 test('all architectural ratchets pass on the current repository', () => {
-  assert.deepEqual(checkDiscoveryStateOwner(), []);
-  assert.deepEqual(checkExplicitTransactions(), []);
-  assert.deepEqual(checkRustTsContractSync(), []);
-  assert.deepEqual(checkTypeScriptTypingRatchet(), []);
   assert.deepEqual(runAllRatchets(), []);
+});
+
+test('discovery_state ownership follows SQL write targets, not SELECT inputs', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'arch-ratchet-sql-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const src = join(root, 'crates', 'ai-hist', 'src');
+  mkdirSync(src, { recursive: true });
+  for (const [sql, expected] of [
+    ['UPDATE sessions SET discovery_state=?', 1],
+    ['UPDATE sessions SET "discovery_state"=?', 1],
+    ['INSERT INTO sessions(source,session_id,discovery_state) VALUES(?,?,?)', 1],
+    ['INSERT OR REPLACE INTO audit(txt) SELECT discovery_state FROM sessions', 0],
+    ['UPDATE sessions SET title=? WHERE "discovery_state"=?', 0],
+    ['INSERT OR IGNORE INTO sessions(discovery_state) SELECT state FROM old', 1],
+    ['INSERT INTO sessions(discovery_state) VALUES(?) ON CONFLICT DO UPDATE SET {}', 1],
+    ['INSERT INTO "sessions"(source, "discovery_state") SELECT source, ? FROM old', 1],
+    ["UPDATE sessions SET title='INSERT INTO sessions(discovery_state) VALUES(?)'", 0],
+  ]) {
+    writeFileSync(join(src, 'query.rs'), `const QUERY: &str = r#"${sql}"#;`);
+    assert.equal(checkDiscoveryStateOwner(root).length, expected, sql);
+  }
 });
 
 test('stripRustTestTail handles braces in literals, block comments, single-line cfg(test), array types, cfg(all(test, ...)), and astral Unicode', () => {

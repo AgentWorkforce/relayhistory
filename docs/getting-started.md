@@ -5,7 +5,7 @@ Install Node.js 20 or 22, then install RelayHistory from npm:
 ```bash
 npm install --global ai-hist
 ai-hist sessions discover --limit 100
-ai-hist sessions list --limit 100
+ai-hist sessions list --all --no-bootstrap --limit 100
 ```
 
 npm selects the matching prebuilt `ai-hist-native-*` package. Rust, Cargo, a
@@ -19,7 +19,7 @@ The default database is
 
 These are intentionally different:
 
-- `sessions list` is cache-only and never reads provider files.
+- `sessions list` queries the catalog after the first-use check below.
 - `sessions discover` performs bounded shallow reads and refreshes catalog
   metadata.
 - `sync` performs full ingestion for search and event history from local
@@ -47,11 +47,17 @@ ai-hist recent --remote --limit 20
 ai-hist events SESSION_ID --limit 200
 ```
 
-`sessions list`, `search`, and `recent` only query cached rows in the unified
-ledger, regardless of scope. A missing database produces an empty result.
-Reads do not trigger hidden provider work. `session` and `events` address an
-already-known session directly, so they are scope-independent and do not
-accept a location flag.
+On first use, CLI reads such as `sessions list`, `search` and `recent` check
+for indexed local prompts. If there are none, `--local` (the default) and
+`--all` run local discovery and try to hydrate up to 20 recent sessions before
+querying the ledger. This can create the database and read provider files.
+A shallow catalog alone does not prevent bootstrap. `--remote` skips it.
+
+Pass `--no-bootstrap` to prevent first-use indexing, for example
+`ai-hist search "authentication" --no-bootstrap`. With no local prompts,
+a local query reports that the index is unbuilt. The three commands above
+can still return cached remote results with `--all`. Direct `session` and
+`events` lookups take no location flag.
 
 Remote acquisition requires an installed and explicitly configured source plugin.
 `@relayhistory/provider-sources` supplies `claude-web` and `codex-cloud`,
@@ -62,12 +68,14 @@ plugin configured, `sessions discover --remote` and `sync --remote` fail before
 opening the database. `--all` runs local acquisition plus selected plugins.
 Cached remote/all queries remain available without those packages or credentials.
 
-Discovery results keep those two facts separate: the summary `scope` is the
-scope requested by the caller, while row `locations` are the presences actually
-observed. Thus a current `--all` discovery summary says `all` even though its
-connector-location work is local-only.
+In discovery results, `scope` reports what was requested, `locationsRun`
+reports which connector locations ran, and each row's `locations` reports
+where that session was observed.
 
 ## SDK
+
+SDK catalog and search reads query the cache directly. Call `bootstrapLocal()`,
+`discoverSessions()` or `sync()` explicitly to populate it.
 
 ```bash
 npm install ai-hist

@@ -4,7 +4,6 @@
   "variant": "Grok",
   "order": 3,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "grok",
@@ -35,6 +34,12 @@
       "files": [
         "grok/unified-usage"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Sessions and usage",
+      "coverage": "Transcripts and updates capture tools, file changes and delegation. The unified log supplies per-inference usage for covered sessions and deduplicates repeated rows."
     }
   ],
   "population": {

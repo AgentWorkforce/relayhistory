@@ -6,10 +6,20 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased - Minor]
 
+### Added
+
+- Search supports `snippetOnly` in the TypeScript SDK, `snippet_only` in MCP `search_history`, and `--snippet-only` in the CLI to omit full prompt bodies while preserving match-centered snippets and event references.
+
+### Changed
+
+- Moved `@modelcontextprotocol/sdk` and `zod` from mandatory `ai-hist` dependencies into `ai-hist-mcp` (and removed them from `ai-hist` peer dependencies to avoid `npm ERESOLVE` conflicts in non-MCP projects), cutting `ai-hist` production lockfile dependencies from 94 to 1. Direct imports of `ai-hist/mcp-server` without those packages now return actionable install instructions.
+
 ### Fixed
 
 - OpenCode session usage normalization now deduplicates per-message token payloads across multi-event assistant turns instead of overcounting repeated event rows, while preserving raw per-event `usage_json`.
+- `maxTotalContentChars` is now enforced as a hard response budget across SDK array search, SDK paged search, and MCP `search_history`, including single oversized matches (truncating match text to stay within budget with `contentTruncated: true`).
 - The session catalog now reports the Claude client that opened a fork when its copied history fills the start of the transcript. Previously indexed forks are checked again on discovery.
+- Unknown stored `discovery_state` values now normalize consistently to `"shallow"` in both Rust (`ai-hist`) and TypeScript (`sdk-ts`).
 
 ### Rust API
 

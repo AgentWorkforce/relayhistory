@@ -1,19 +1,14 @@
 # Production architecture
 
-The local history packages have this production call graph. burn, a separate
-repository, is shown beside them because it consumes the published crate rather
-than the Node packages. That edge is the target of burn 5.0.0
-([burn #562](https://github.com/AgentWorkforce/burn/issues/562)); until then
-burn still reads harness logs with its own readers, as the ADR's context
-describes:
+Burn consumes the published `ai-hist` Rust crate in process. It reads
+`SessionEvidence` through `SessionStore` and owns pricing and analytics.
 
 ```text
 provider files / SQLite
         │
         ▼
 ai-hist (published Rust crate) ──── SessionStore facade ───▶ burn (cost)
-        │ typed Rust functions         (in-process crates.io
-        │                               dependency, from burn 5.0.0)
+        │ typed Rust functions
         ▼
 ai-hist-native (Node-API, async worker tasks)
         │ typed native objects, plus one JSON dispatcher
@@ -32,7 +27,7 @@ Rust owns provider discovery/parsing, schema creation and migration, direct
 SQLite connections, catalog queries, history/event queries, search,
 statistics, and sync. Blocking filesystem and SQLite work is dispatched away
 from Node's event loop. TypeScript validates inputs, validates native contract
-version 30, catalog contract version 7, hydration contract version 3,
+version 31, catalog contract version 8, hydration contract version 3,
 session-relationship contract version 2, and session evidence contract version
 5 and session usage contract version 3, normalizes nullable fields, maps native
 errors, and supplies pagination
@@ -102,18 +97,12 @@ decision, the rejected alternatives and the per-source capture matrix, and
 [`sourcing-contract.md`](sourcing-contract.md) for the record types the Rust SDK
 must expose.
 
-Two CI checks will hold the boundary; both are armed by burn's side of the
-migration, not by anything here. The `burn-contract-drift` job in `ci.yml`
-builds burn (main, or the `BURN_REF` repository variable) with its `ai-hist`
-requirement rewritten to a path dependency on the pull request's crate, and
-runs burn's relayhistory parity suite, because the effect of a change to
-message ids, timestamps or usage dedup lives in burn's ledger fingerprints,
-not in this workspace's tests. It runs only for changes under
-`crates/ai-hist/` (and the workspace manifest and the check itself), and is a
-notice until burn depends on `ai-hist` (burn #557). The weekly
-`burn-reader-tripwire.yml` fails if burn's harness-parser symbols reappear, or
-its parity suite is missing, after its cutover release tag
-(`relayburn-sdk-v5.0.0`). Both are driven by `scripts/burn-guardrails.mjs`.
+Two CI checks guard this boundary. For changes to the core crate,
+`burn-contract-drift` builds Burn against the checkout and runs its parity
+suite. Changes to message IDs, timestamps or usage deduplication can affect
+Burn's ledger fingerprints. The weekly `burn-reader-tripwire.yml` checks
+for returning harness parsers and a missing parity suite after the cutover
+tag. See [the guardrail script](../scripts/burn-guardrails.mjs).
 
 ## Optional services and package boundaries
 
@@ -228,7 +217,7 @@ archive relocation.
 | `getSessionRequestsPage`, `getSessionUsage` | none | bounded keyset page / streamed rollup over the derived request view | empty page / summary with no requests |
 | `getSourceCapabilities` | none | none: answered from the provider capability tables | the same answer |
 | `getChangesPage`, `changesSince`, `SessionStore::changes_since` | none | one bounded page per call: indexed revision-range reads per kind, plus tombstones; a session filter seeks that session's index | SDK: empty, finished feed; the file is not created. `SessionStore`: not reached, since `SessionStore::open` created the database (writable) or already failed (read-only); a read-only store over a database older than the change-feed schema is refused, naming the remedy |
-| `commitChanges`, `Changes::commit` | named consumer cursor in `consumer_cursors` (forward-only, bound to its kind set) | none | `WATERMARK_AHEAD_OF_STORE`: the position names no store |
+| `commitChanges`, `Changes::commit` | none | named consumer cursor in `consumer_cursors` (forward-only, bound to its kind set) | `WATERMARK_AHEAD_OF_STORE`: the position names no store |
 | `sync` (`local`, default) | full explicit scan | migrations + ingestion | creates DB |
 | `sync` (`remote`) | explicitly selected source plugins (error when none) | observations, normalized evidence, checkpoints | creates DB |
 | `sync` (`all`) | full local scan + explicitly selected source plugins | migrations + ingestion | creates DB |
@@ -270,9 +259,10 @@ uuid that established a continuity edge) — plus whatever the provider recorded
 about the child: agent type, agent name, model, spawn depth, and the
 provider's own spawn time.
 
-There are two kinds of relationship, and they answer different questions.
-**Delegation** (`delegated`, `materialized_local`) is one session starting a
-different thread of work. **Continuity** (`continuation`, `fork`, `resume`) is
+The ledger records five relationship values.
+**Delegation** (`delegated`) links a session to a child thread of work.
+`materialized_local` links a remote session to its local copy.
+**Continuity** (`continuation`, `fork`, `resume`) is
 one conversation carrying on as another: a `/resume`d session, a branch taken
 from a shared origin, a transcript that opens by answering a record it does not
 contain. Continuity rows also carry `origin_session_id`: the conversation a
@@ -284,11 +274,11 @@ names the child: `child_session_id` is the provider's own identity for it, and
 `child_has_events` says whether that child is independently addressable
 through `getSessionEventsPage`. An `unlinked` row means the provider recorded
 a delegation but no stable child identity, so `child_session_id` is null and
-the child's output stays attributed to the parent. A child id is never
-synthesized, never derived from a file name, and never inferred.
+the child's output stays attributed to the parent. Only provider evidence can establish a child ID. For example,
+Cursor's `<parent>/subagents/<child>.jsonl` path names both sessions even
+when the parent's `Task` call omits the child ID.
 
-What a provider can record is a property of the provider, not of a database,
-so every result reports it:
+The table shows selected providers. `Source::capabilities()` reports the full set.
 
 | Source | Stable child identity | Agent type | Spawn time | Evidence locator |
 |---|---|---|---|---|
@@ -297,7 +287,8 @@ so every result reports it:
 | `grok` | sometimes (only `subagents/` entries carrying a session id) | yes | yes | yes |
 | `opencode` | always | no | yes | yes |
 | `muse` | always | yes | yes | yes |
-| `cursor`, `devin` | never | no | no | no |
+| `cursor` | always | no | no | yes |
+| `devin` | never | no | no | no |
 
 A linked child's events are stored under the child's own session id and are
 never flattened into the parent. The delegated instruction that started a
@@ -492,8 +483,11 @@ shallow writer only fills a missing value. The cleanup is one pass, run by
 `sync` only: an older build still writing to the same database can put the
 duplicates back.
 
-Events use `(ts_ms, id)` keyset pagination. Tool calls and file edits use the
-same keyset shape over `(ts_ms IS NULL, ts_ms, id)`: both tables allow a null
+Events use `(ts_ms, COALESCE(source_order, id), id)` for ordering and
+keyset pagination. Within a timestamp, the native ordinal takes precedence
+when known. Otherwise the local row ID supplies a deterministic fallback.
+The final ID breaks ties. Tool calls and file edits page over
+`(ts_ms IS NULL, ts_ms, id)`. Both tables allow a null
 timestamp, so undated rows sort last and the cursor carries a nullable
 `ts_ms`. Those two pages require a source as well as a session id, because a
 session id alone can name one session per provider. Catalog ordering is
@@ -509,13 +503,11 @@ loop — reads "what changed since my last tick" through
 `SessionStore::changes_since` rather than rescanning the catalog or watching
 provider files itself.
 
-Every row of `sessions`, `session_events`, `tool_calls`, `file_edits`,
-`session_markers` and `session_relationships` carries a `revision`: one value
-per row write, drawn from the database-wide `observation_clock`, stamped by
-`change_feed_<table>_{insert,update,delete}` triggers. Stamping lives in
-triggers rather than in each writer because the ledger has well over a hundred
-write sites, and a write site that forgot the stamp would be a row the feed
-silently never reports. A deleted row — a sidechain heal moving records onto
+Each row in a [fed table](../crates/ai-hist/src/change_feed.rs) carries
+a `revision` from the database-wide `observation_clock`. Triggers stamp
+inserts and updates that change a tracked column. Rewriting a row with its
+own values leaves its revision and the feed head unchanged.
+A deleted row — a sidechain heal moving records onto
 the child, a session leaving the catalog and the cascade under it — leaves a
 tombstone in `evidence_tombstones(kind, source, session_id, record_key,
 revision)`; a later insert of the same key clears it. Every fed table has a
@@ -552,13 +544,12 @@ so timestamp/text edits do not change its identity. The drain is bounded to the 
 open and pages in `batch`-sized reads, at most 10,000. `ChangeKind` is not
 `EvidenceKind`: the catalog row is fed and is not adapter evidence.
 
-Three rules a consumer must hold:
+Consumers follow four rules.
 
-- **A re-seen key is a replace.** Every upsert re-stamps, so a parser-version
-  re-parse re-reports every row of that session at a new revision. Applying
-  the feed in order onto a keyed map reconstructs the tables (modulo rows
-  whose tombstones it also applied); `crates/ai-hist/tests/change_feed.rs`
-  pins that over the fixture corpus after each of a sequence of syncs.
+- **Replace a re-seen key.** Apply upserts and tombstones in order to a
+  keyed map. An unchanged upsert emits nothing, so a reparse need not
+  redeliver every row. The [feed tests](../crates/ai-hist/tests/change_feed.rs)
+  check reconstruction after successive syncs.
 - **The cursor moves only on commit, and only forward.** With
   `ChangeQuery::consumer` set, `Watermark::CONSUMER` resumes from that
   consumer's last committed position (`consumer_cursors`, inside the store, so

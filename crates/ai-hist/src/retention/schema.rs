@@ -34,11 +34,16 @@ pub(super) fn init_indexes(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn indexes_current(conn: &Connection) -> anyhow::Result<bool> {
     let found = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(indexes_present(&found))
+}
+
+pub(super) fn indexes_present(found: &HashSet<String>) -> bool {
     let expected = REVISION_SEEKS
         .iter()
         .map(|(table, session)| revision_index(table, session))
@@ -48,7 +53,7 @@ pub(super) fn indexes_current(conn: &Connection) -> anyhow::Result<bool> {
             "idx_sessions_identity".into(),
             "idx_session_presences_location".into(),
         ]);
-    Ok(expected.into_iter().all(|index| found.contains(&index)))
+    expected.into_iter().all(|index| found.contains(&index))
 }
 
 pub(super) fn upload_queries() -> Vec<String> {

@@ -16,7 +16,9 @@
 use crate::store::SessionToolCall;
 use crate::usage::{normalize_usage_str, NormalizedUsage, UsageAccounting};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
+#[cfg(test)]
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -122,7 +124,8 @@ GROUP BY e.source, e.session_id, CASE
 /// splitting one Claude turn into a request per content block — silently,
 /// reporting a well-formed total several times too large. So a stale view is
 /// outstanding migration work, not a cosmetic difference.
-pub(crate) fn session_requests_view_is_current(conn: &Connection) -> Result<bool> {
+#[cfg(test)]
+fn session_requests_view_is_current(conn: &Connection) -> Result<bool> {
     let stored: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'session_requests'",
@@ -1756,32 +1759,27 @@ mod tests {
     /// each its own record uuid with the same usage copy, and a tool call.
     fn seed_requests(conn: &Connection, exchanges: usize) {
         let tx = conn.unchecked_transaction().unwrap();
-        for exchange in 0..exchanges {
-            for block in 0..3 {
-                let n = exchange * 3 + block;
-                tx.execute(
-                    "INSERT INTO session_events \
-                     (source, session_id, message_id, request_id, ts_ms, role, kind, text, \
-                      model, token_json, event_uid) \
-                     VALUES ('claude', 'big', ?1, ?2, ?3, 'assistant', 'tool_use', 'x', \
-                      'model-a', ?4, ?5)",
-                    rusqlite::params![
-                        format!("m{n}"),
-                        format!("req{exchange}"),
-                        n as i64,
-                        CLAUDE_USAGE,
-                        format!("e{n}")
-                    ],
-                )
-                .unwrap();
-                tx.execute(
-                    "INSERT INTO tool_calls (source, session_id, message_id, tool_use_id, name, ts_ms) \
-                     VALUES ('claude', 'big', ?1, ?2, 'Bash', ?3)",
-                    rusqlite::params![format!("m{n}"), format!("tu{n}"), n as i64],
-                )
-                .unwrap();
-            }
-        }
+        // Two bulk statements compile the insert triggers once per table.
+        // Preserve the three distinct messages and matching tools per request.
+        tx.execute(
+            "WITH RECURSIVE blocks(n) AS (
+                VALUES (0) UNION ALL SELECT n + 1 FROM blocks WHERE n + 1 < ?1
+             )
+             INSERT INTO session_events
+               (source, session_id, message_id, request_id, ts_ms, role, kind, text,
+                model, token_json, event_uid)
+             SELECT 'claude', 'big', 'm' || n, 'req' || (n / 3), n, 'assistant',
+                    'tool_use', 'x', 'model-a', ?2, 'e' || n FROM blocks",
+            rusqlite::params![exchanges * 3, CLAUDE_USAGE],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tool_calls (source, session_id, message_id, tool_use_id, name, ts_ms)
+             SELECT source, session_id, message_id, 'tu' || ts_ms, 'Bash', ts_ms
+             FROM session_events WHERE source = 'claude' AND session_id = 'big' ORDER BY ts_ms",
+            [],
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
 
@@ -1792,7 +1790,7 @@ mod tests {
     #[test]
     fn reading_every_request_scales_with_the_session_not_pages_times_events() {
         let mut costs = Vec::new();
-        for exchanges in [500, 10_000] {
+        for exchanges in [120, 2_400] {
             let conn = db();
             seed_requests(&conn, exchanges);
             let (steps, (requests, summary)) = vm_steps(&conn, || {
@@ -1804,9 +1802,10 @@ mod tests {
             costs.push(steps);
         }
         eprintln!("session requests whole-session steps={costs:?}");
-        // 20x the requests; one regrouping per page would be ~200x here.
+        // 20x the requests cross three 1,000-request pages. Even including
+        // a separate summary, regrouping per page costs ~20 * (3+1)/(1+1) = 40x.
         assert!(
-            costs[1] < costs[0] * 30,
+            costs[1] < costs[0] * 25,
             "20x the requests cost {}x the work",
             costs[1] / costs[0].max(1)
         );

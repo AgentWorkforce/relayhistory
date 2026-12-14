@@ -70,6 +70,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod catalog_query;
+#[cfg(test)]
+use catalog_query::catalog_list_query;
+pub use catalog_query::{
+    list_session_catalog, list_session_catalog_page, CatalogCursor, CatalogListOptions,
+    SessionCatalogPage,
+};
 mod claude_shallow;
 pub(crate) use claude_shallow::{claude_shallow_session_from_bytes, hook_needs_catalog_write};
 mod engine;
@@ -3087,185 +3094,7 @@ mod catalog_row;
 pub(crate) use {catalog_columns::SESSION_COLUMNS, catalog_row::row_to_session};
 use catalog_columns::{SESSION_COLUMNS_NO_TEXT, UPSERT_SESSION_SQL};
 
-/// A precise continuation point in the catalog's total order.
-///
-/// The catalog is ordered `(last_activity_ms DESC, source ASC, session_id ASC)`.
-/// Recency alone is not a key: a single discovery pass can stamp dozens of
-/// sessions with the same mtime-derived millisecond, and a cursor that carries
-/// only a timestamp silently drops every row tied with the page boundary. The
-/// identity columns make the cursor total.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CatalogCursor {
-    /// Last activity of the final row on the previous page; `None` for a row
-    /// whose recency is unknown (those sort last, after every dated row).
-    pub last_activity_ms: Option<i64>,
-    /// Source of the final row on the previous page.
-    pub source: String,
-    /// Session id of the final row on the previous page.
-    pub session_id: String,
-}
 
-/// Options for the cache-only catalog listing.
-#[derive(Debug, Clone, Default)]
-pub struct CatalogListOptions {
-    /// Which presences to include. Defaults to local for compatibility.
-    pub scope: SessionScope,
-    /// Restrict to these sources. Empty means every discoverable source.
-    pub sources: Vec<String>,
-    /// Row cap; defaults to [`DEFAULT_CATALOG_LIMIT`].
-    pub limit: Option<i64>,
-    /// Coarse cutoff: only sessions strictly older than this millisecond.
-    /// Convenient for "show me anything before last Tuesday", but it cannot
-    /// separate rows that share a millisecond — use [`CatalogListOptions::after`]
-    /// to walk pages. Ignored when `after` is set.
-    pub before_ms: Option<i64>,
-    /// Precise continuation from the previous page's `next_cursor`.
-    pub after: Option<CatalogCursor>,
-    /// Restrict to one canonical project identity, as
-    /// [`ShallowSession::project_key`] spells it (`host/owner/repo`, or the
-    /// working directory for a checkout with no remote). Exact match, not a
-    /// prefix: `github.com/org/repo` and `github.com/org/repo-fork` are
-    /// different projects.
-    pub project_key: Option<String>,
-    /// Leave out delegated children: sessions another session delegated
-    /// work to, which are part of that session rather than conversations of
-    /// their own.
-    pub exclude_delegated: bool,
-}
-
-/// One page of the catalog plus the cursor that continues it.
-#[derive(Debug, Clone, Default)]
-pub struct SessionCatalogPage {
-    /// Scope applied to this cache-only page.
-    pub scope: SessionScope,
-    /// The rows, newest first.
-    pub sessions: Vec<ShallowSession>,
-    /// Pass as [`CatalogListOptions::after`] for the next page. `None` when
-    /// this page did not fill its limit, i.e. the catalog is exhausted.
-    pub next_cursor: Option<CatalogCursor>,
-}
-
-/// The catalog listing query and its bound arguments.
-///
-/// Built in one place so the query-plan test asserts the plan of the statement
-/// that actually runs.
-fn catalog_list_query(options: &CatalogListOptions) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
-    // Every filter below is appended as ` AND …`.
-    let mut sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE 1 = 1");
-    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    match options.scope {
-        SessionScope::Local => sql.push_str(
-            " AND (EXISTS (SELECT 1 FROM session_presences p WHERE p.source = sessions.source AND p.session_id = sessions.session_id AND p.location = 'local') \
-               OR NOT EXISTS (SELECT 1 FROM session_presences p WHERE p.source = sessions.source AND p.session_id = sessions.session_id))",
-        ),
-        SessionScope::Remote => sql.push_str(
-            " AND EXISTS (SELECT 1 FROM session_presences p WHERE p.source = sessions.source AND p.session_id = sessions.session_id AND p.location = 'remote')",
-        ),
-        SessionScope::All => {}
-    }
-    if !options.sources.is_empty() {
-        let placeholders = vec!["?"; options.sources.len()].join(", ");
-        sql.push_str(&format!(" AND source IN ({placeholders})"));
-        for source in &options.sources {
-            args.push(Box::new(source.clone()));
-        }
-    }
-    if let Some(project_key) = options.project_key.as_ref() {
-        sql.push_str(" AND project_key = ?");
-        args.push(Box::new(project_key.clone()));
-    }
-    if options.exclude_delegated {
-        sql.push_str(" AND COALESCE(sessions.session_kind <> 'subagent' OR sessions.source <> 'grok', 1)");
-        sql.push_str(&format!(
-            " AND NOT {}",
-            crate::relationships::delegated_child_sql("sessions.source", "sessions.session_id")
-        ));
-    }
-    match options.after.as_ref() {
-        // Everything strictly after the cursor in the catalog's total order.
-        // Undated rows sort last, so a dated cursor must still reach them.
-        Some(cursor) => match cursor.last_activity_ms {
-            Some(ms) => {
-                sql.push_str(
-                    " AND (last_activity_ms IS NULL OR last_activity_ms < ? \
-                       OR (last_activity_ms = ? \
-                           AND (source > ? OR (source = ? AND session_id > ?))))",
-                );
-                args.push(Box::new(ms));
-                args.push(Box::new(ms));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.session_id.clone()));
-            }
-            None => {
-                sql.push_str(
-                    " AND last_activity_ms IS NULL \
-                       AND (source > ? OR (source = ? AND session_id > ?))",
-                );
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.source.clone()));
-                args.push(Box::new(cursor.session_id.clone()));
-            }
-        },
-        None => {
-            if let Some(before_ms) = options.before_ms {
-                sql.push_str(" AND last_activity_ms < ?");
-                args.push(Box::new(before_ms));
-            }
-        }
-    }
-    sql.push_str(" ORDER BY last_activity_ms DESC, source ASC, session_id ASC LIMIT ?");
-    args.push(Box::new(options.limit.unwrap_or(DEFAULT_CATALOG_LIMIT)));
-    (sql, args)
-}
-
-/// List the session catalog straight out of the database.
-///
-/// Pure SQL over `sessions`: no filesystem access, no provider I/O, and no
-/// scan of `history` / `session_events` / `tool_calls`.
-///
-/// Rows come back in the catalog's total order:
-/// `(last_activity_ms DESC, source ASC, session_id ASC)`, with rows of unknown
-/// recency last. Use [`list_session_catalog_page`] to paginate.
-pub fn list_session_catalog(
-    conn: &Connection,
-    options: &CatalogListOptions,
-) -> Result<Vec<ShallowSession>> {
-    let (sql, args) = catalog_list_query(options);
-    let mut stmt = conn.prepare(&sql)?;
-    let params = rusqlite::params_from_iter(args.iter().map(|arg| arg.as_ref()));
-    let rows = stmt
-        .query_map(params, row_to_session)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
-/// [`list_session_catalog`] plus the cursor that continues it.
-///
-/// The cursor is `None` once a page comes back short of its limit, so a
-/// caller walks the catalog by following `next_cursor` until it is absent —
-/// no duplicated and no skipped rows, even when a whole page shares one
-/// millisecond.
-pub fn list_session_catalog_page(
-    conn: &Connection,
-    options: &CatalogListOptions,
-) -> Result<SessionCatalogPage> {
-    let sessions = list_session_catalog(conn, options)?;
-    let limit = options.limit.unwrap_or(DEFAULT_CATALOG_LIMIT);
-    let next_cursor = (limit > 0 && sessions.len() as i64 >= limit)
-        .then(|| sessions.last())
-        .flatten()
-        .map(|row| CatalogCursor {
-            last_activity_ms: row.last_activity_ms,
-            source: row.source.clone(),
-            session_id: row.session_id.clone(),
-        });
-    Ok(SessionCatalogPage {
-        scope: options.scope,
-        sessions,
-        next_cursor,
-    })
-}
 
 // Classification runs these once per candidate; the SQL strings are built
 // once and the prepared statements ride the connection's cache, because
@@ -3862,18 +3691,7 @@ fn select_providers(
             connectors,
         )?;
     }
-    let mut providers: Vec<Box<dyn ShallowSessionProvider>> = Vec::new();
-    if matches!(options.scope, SessionScope::Local | SessionScope::All) {
-        providers.extend(shallow_providers());
-    }
-    if matches!(options.scope, SessionScope::Remote | SessionScope::All) {
-        providers.extend(crate::remote::selected_remote_providers(
-            home,
-            options.limit,
-            connectors,
-            &options.sources,
-        ));
-    }
+    let mut providers = shallow_providers();
     if !options.sources.is_empty() {
         providers.retain(|provider| options.sources.iter().any(|s| s == provider.source()));
     }

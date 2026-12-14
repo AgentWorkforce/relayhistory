@@ -53,11 +53,9 @@ use crate::remote::SourceConnectorSelection;
 use crate::session_usage::{session_requests_all, SessionRequest, SessionUsageSummary};
 use crate::source_evidence::EvidenceKind;
 use crate::store::{
-    open_db, open_db_readonly, prompt_hash, schema_is_event_read_current,
-    schema_is_evidence_read_current, schema_is_relationship_read_current,
-    schema_is_usage_read_current, session_events_sized, session_file_edits, session_prompts_sized,
-    session_tool_calls, session_user_turns_all, PromptRow, SessionEvent, SessionFileEdit,
-    SessionScope, SessionToolCall, SessionUserTurn,
+    open_db, open_db_readonly, prompt_hash, session_events_sized, session_file_edits,
+    session_prompts_sized, session_read_current, session_tool_calls, session_user_turns_all,
+    PromptRow, SessionEvent, SessionFileEdit, SessionScope, SessionToolCall, SessionUserTurn,
 };
 use crate::usage::{normalize_usage_str, source_accounting, NormalizedUsage, UsageAccounting};
 use crate::usage_snapshot::{self, UsageSnapshot};
@@ -616,11 +614,7 @@ impl SessionStore {
         let readers = if opts.read_only {
             let conn = open_db_readonly(&db_path)
                 .map_err(|error| Error::DatabaseOpen(format!("{error:#}")))?;
-            let current = schema_is_event_read_current(&conn)
-                .and_then(|ok| Ok(ok && schema_is_evidence_read_current(&conn)?))
-                .and_then(|ok| Ok(ok && schema_is_relationship_read_current(&conn)?))
-                .and_then(|ok| Ok(ok && schema_is_usage_read_current(&conn)?))
-                .map_err(Error::query)?;
+            let current = session_read_current(&conn).map_err(Error::query)?;
             if !current {
                 return Err(Error::stale_schema(&db_path, "session-evidence"));
             }
@@ -3029,7 +3023,8 @@ mod tests {
     fn a_discover_event_names_that_source_and_an_unplaced_write_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ai-history.db");
-        std::fs::create_dir_all(dir.path().join(".claude/projects")).unwrap();
+        let projects = dir.path().join(".claude/projects");
+        std::fs::create_dir_all(&projects).unwrap();
         std::fs::create_dir_all(dir.path().join(".codex/sessions")).unwrap();
         std::fs::create_dir_all(dir.path().join("oc")).unwrap();
         write_codex(dir.path());
@@ -3042,6 +3037,30 @@ mod tests {
                 ..WatchOptions::default()
             })
             .unwrap();
+        // watch_discover returns before its thread attaches. Silence is
+        // not readiness: macOS can include the write in kqueue's initial
+        // snapshot if the thread was descheduled during both quiet windows.
+        // Require a real Claude event before testing silence. Only the
+        // non-transcript probes may be retried, never the session write.
+        let ready = Instant::now() + Duration::from_secs(30);
+        for attempt in 0.. {
+            assert!(
+                Instant::now() < ready,
+                "Claude watch never became ready: {:?}",
+                watch.stop.inner.status()
+            );
+            std::fs::write(projects.join(format!("probe-{attempt}.txt")), "ready").unwrap();
+            if let Some(tick) = watch.next_timeout(Duration::from_millis(200)) {
+                let tick = tick.expect("readiness discover");
+                assert_eq!(tick.kind, WatchTick::Discover);
+                assert!(!tick.swept && tick.changed.is_empty());
+                let sources = tick.sources.expect("a replay must name its sources");
+                if tick.trigger == TickTrigger::FsEvent && sources.contains(&Source::Claude) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(watch.driver(), Some(WatchDriver::FsEvents));
         let drain = Instant::now() + Duration::from_millis(1_500);
         while Instant::now() < drain {
             if let Some(tick) = watch.next_timeout(Duration::from_millis(200)) {

@@ -7,111 +7,79 @@
   (burn side: [AgentWorkforce/burn#553](https://github.com/AgentWorkforce/burn/issues/553))
 - **Supersedes:** nothing. First ADR in this repository.
 
-## Context
+This record preserves the original ownership decision. Burn now consumes
+`ai-hist`. The [sourcing contract](../sourcing-contract.md) describes current
+SDK behavior. The [capture matrix](#capture-matrix) is a maintained appendix.
 
-Two repositories parse the same harness logs today, with no shared code.
+## Context at the time of the decision
 
-| Harness     | relayhistory (`crates/ai-hist`)                 | burn (`crates/relayburn-sdk/src/reader/`)                                                     |
-| ----------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Claude Code | `ingest_claude_transcript_as` (`src/ingest.rs`) | `reader/claude.rs` + `claude/{incremental,parent_chain,relationships,tool_results,subagents}` |
-| Codex       | `ingest_codex_rollout` (`src/ingest.rs`)        | `reader/codex.rs` + `codex/incremental.rs`                                                    |
-| OpenCode    | `sync_opencode_session` (`src/store.rs`)        | `reader/opencode.rs`                                                                          |
-| Cursor      | `ingest_cursor_transcript` (`src/ingest.rs`)    | not supported                                                                                 |
-| Grok        | `ingest_grok_session` (`src/ingest.rs`)         | not supported                                                                                 |
-| Muse Code   | `ingest_muse_session` (`src/ingest.rs`)         | not supported                                                                                 |
-| Devin       | `sync_devin_db` (`src/ingest/devin.rs`)         | not supported                                                                                 |
-
-burn has no dependency on relayhistory. relayhistory already defers cost to
-burn by name (the upload plugin's `convergence.rs` — "Input excludes
-cache reads; cost is owned by burn", and a reserved `lens: "burn"`). The result
-is that every harness change is paid for twice and the two parsers disagree:
-burn merges Claude's per-block `usage` copies at parse time, while relayhistory
-copies `message.usage` onto every block (`src/ingest.rs`) and de-duplicates them
-later in plugin-private code (the upload plugin's `outbox.rs`, "Claude
-copies message.usage onto every content block").
+RelayHistory and Burn independently parsed Claude Code, Codex and OpenCode.
+Changes required two implementations, and they disagreed on details such as
+when to deduplicate Claude usage copied across content blocks.
 
 ## Decision
 
-1. **relayhistory is the single owner of acquiring, parsing and storing session
-   evidence** for every harness — Claude Code, Codex, Cursor, Grok, OpenCode,
-   Devin, and any future collector. "Evidence" is everything the log
-   contains that any downstream consumer needs: messages, content blocks, usage,
-   model, stop reason, request ids, tool calls, tool results (with sizes, errors
-   and truncation), file edits, compaction and summary markers, control and meta
-   rows, relationships (delegation, fork, resume, continuation), and session
-   metadata (cwd, git, versions).
+1. **RelayHistory owns acquisition, parsing and storage for every harness.**
+   It captures messages, content blocks, usage, model and request metadata,
+   tool calls and results, file edits, markers, control records, relationships
+   and session metadata. It owns source discovery, watch roots and checkpoints.
 
-2. **burn is a consumer.** burn keeps pricing (`analyze/pricing.rs`,
-   `models.dev.json`), cost, activity classification, inference grouping, span
-   trees, hotspot/overhead/compare analytics, its ledger and fingerprints, and
-   its enrichment/pending stamps. burn drops harness readers, session-root
-   walking, per-file cursors, fs-event watching, and gap detection over raw logs.
+2. **Burn consumes evidence through `SessionStore`.** Burn owns pricing,
+   cost, activity classification, inference grouping, span trees, analytics
+   and its own ledger, fingerprints and enrichment stamps.
 
-3. **The SDK is one published Rust crate, `ai-hist`.**
-   [#162](https://github.com/AgentWorkforce/relayhistory/issues/162) merged
-   `ai-hist-core` into `crates/ai-hist` (shipped in
-   [PR #185](https://github.com/AgentWorkforce/relayhistory/pull/185)), so the
-   current layout is one crate: parsers in `src/ingest.rs` and `src/ingest/`,
-   shallow discovery in `src/discover.rs`, schema and queries in `src/store.rs`,
-   and the public entry point in `src/session_store.rs`. `SessionStore` is the
-   primary store-operation entry point
-   ([#178](https://github.com/AgentWorkforce/relayhistory/issues/178)); the
-   evidence and record types an embedder reads back — `EvidenceKind`,
-   `EvidenceRecord`, `HistoryEntry`, `SessionEvent`, `SessionToolCall`,
-   `SessionFileEdit`, `SessionScope`, `SessionLocation` — are re-exported
-   alongside it from `src/lib.rs`. Everything that takes a raw
-   `rusqlite::Connection` is behind the `unstable-internal` feature.
-   **Cargo semver is the Rust contract** — there is no separate Rust
-   contract-version constant, and a `cargo public-api` snapshot in CI guards the
-   surface. The TypeScript `ai-hist` SDK remains for JS consumers; burn is
-   Rust-first and its Node package is napi over Rust.
+3. **The Rust SDK is one published crate, `ai-hist`.** Embedders use
+   `SessionStore` and typed evidence. Raw SQLite connections stay behind
+   `unstable-internal`. Cargo semver and the public API snapshot govern
+   compatibility. JavaScript consumers use the TypeScript SDK.
 
-4. **Store shape:** burn reads relayhistory's SQLite database (`ai-history.db`)
-   _through_ `SessionStore` — read plus change feed — and keeps its own durable
-   state in its own ledger. burn never writes `ai-history.db` itself. Because
-   `ai-hist` is an in-process crate, a burn process that calls `sync`, `hydrate`
-   or `watch` **is** a SQLite-writing process; what the design guarantees is one
-   writer _implementation_ (one schema, one lock discipline, one busy handler),
-   not one writer process. See
-   [Store shape](#store-shape-one-writer-implementation-not-one-writer-process).
-
-5. **"Complete" is defined by the capture matrix below**, which is the
-   acceptance checklist for the group-1 parity issues and is kept in sync with
-   [`docs/session-catalog.md`](../session-catalog.md) and
-   [`docs/sourcing-contract.md`](../sourcing-contract.md).
+4. **All writers use the same implementation.** A consumer that needs fresh
+   evidence can call the crate in process. The crate owns the SQLite schema,
+   transactions, locking, migrations and recovery.
 
 ## Alternatives rejected
 
-**Library-only — burn calls relayhistory's parsers but keeps its own ingest loop
-and store.** Two stores, two cursors, two watchers, and every incremental-read
-bug fixed twice. Rejected as the end state. Acceptable only as a transitional
-step if the group-2 facade cannot land in one release.
+- **Share parsers alone.** Separate ingest loops would still duplicate
+  cursor management, file watching, recovery and storage bugs.
+- **Consume the TypeScript SDK or NDJSON from Burn.** Neither provides the
+  in-process incremental Rust API Burn needs.
+- **Extract a third parser repository.** A parser-only crate would still need
+  the identity, relationship and storage layers already in RelayHistory.
+- **Publish separate core and engine crates.** Both contained parsers and
+  consumers depended on both. They were [merged into `ai-hist`](https://github.com/AgentWorkforce/relayhistory/pull/185).
 
-**burn consumes the TypeScript SDK or an NDJSON export.** Forces a Node
-dependency into a Rust hot path and loses the in-process incremental API.
-Rejected.
+## Store shape: one writer implementation, not one writer process
 
-**A shared parser crate extracted from burn into a third repository.** burn's
-parser drops record types relayhistory needs (prompts, thinking text, file
-edits), and relayhistory already owns the storage, identity, relationship and
-delivery layers that a parser-only crate would still need a home for. Rejected.
+Burn keeps its own ledger and accesses `ai-history.db` only through
+`SessionStore`. A read-only handle adds no writer and rejects `sync`.
+A host responsible for freshness can run `sync`, `hydrate` or `watch` in
+its process. Multiple processes can therefore write through the same crate.
 
-**Two published crates (`ai-hist-core` + `ai-hist-engine`).** Every consumer
-already depended on both — `crates/ai-hist-cli`, `crates/ai-hist-napi`,
-`plugins/provider-sources/rust`, the upload plugin — and the layering
-was not real: "core" contained `parse_claude`, `parse_codex`,
-`parse_cursor_text` and the OpenCode sync, while the main Claude and Codex
-parsers lived in "engine". It was not storage versus parsing; it was two halves
-of one library. Rejected in favour of one crate with feature gates
-(`delivery`, `opencode-backup`, `git-hooks`, `unstable-internal`), shipped in
-[#162](https://github.com/AgentWorkforce/relayhistory/issues/162).
+The crate owns the schema and migrations, whole-run `SyncRunLock`,
+per-session hydration locks, WAL busy handler and `.sync-state.json`
+merge and crash recovery. Consumers must preserve those boundaries.
+
+### Relationship to #47
+
+A stopped writer can hold a SQLite lock beyond the retry budget. The
+[follow-up decision](2026-09-28-sqlite-writers-stay-direct-no-append-only-spools.md)
+retains direct writers and records the conditions for revisiting spools.
+
+## Consequences
+
+- Add harness acquisition in RelayHistory. Keep pricing, cost, token estimation,
+  activity classification and similarity-based linking in Burn.
+- Document capture changes with the fixtures that demonstrate them. See
+  [adding a provider](../session-catalog.md#adding-a-provider) and the
+  [provider descriptors](../../providers/history-sources/). Update generated
+  cells through the descriptor and `node scripts/generate-history-providers.mjs`.
 
 ## Capture matrix
 
-Derived from the code on the date of this ADR, not from the issue text. Each
-cell was checked against the parser (`crates/ai-hist/src/ingest.rs`,
-`src/ingest/hydrate.rs`, `src/discover.rs`) and the schema
-(`crates/ai-hist/src/store.rs`).
+This appendix documents provider evidence separately from the decision.
+For current field semantics see the [sourcing contract](../sourcing-contract.md)
+and [session catalog](../session-catalog.md). See also the
+[generated matrix for additional providers](#added-provider-capture-matrix).
 
 Legend:
 
@@ -123,12 +91,7 @@ Legend:
 - **—** — not applicable, and therefore not a backlog item: the provider emits
   nothing to capture, or the record type does not apply to that source at all.
 
-**Update (2026-10-09):** the `relay` (Relaycast-backed prompts) and
-`trajectory` (derived `.trajectories` records) columns were removed with the
-sources themselves; relayhistory no longer ingests either, and a writable open
-deletes what an earlier release stored for them.
-
-**Update (2026-10-15):** every **codex** cell covers rollouts in both encodings
+Each Codex cell covers rollouts in both encodings
 Codex stores: plain `rollout-*.jsonl` and the zstd-compressed
 `rollout-*.jsonl.zst` it writes for a finished session. A rollout is captured
 under its `.jsonl` locator either way and keeps that identity when Codex
@@ -138,7 +101,7 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 `CODEX_SQLITE_HOME`, those stores live separately from the rollout tree under
 `CODEX_HOME`. Both layouts use the Codex thread ID.
 
-**Update (2026-10-29):** complete Claude, Codex, Cursor, Grok, Muse and OpenCode reads capture same-timestamp event order and can enrich legacy unknown ranks. Incremental suffix reads do not infer the unseen prefix. Known remotely backed ranks remain protected; see the [ordering decision](2026-10-29-durable-source-event-order.md).
+Complete Claude, Codex, Cursor, Grok, Muse and OpenCode reads capture same-timestamp event order and can enrich legacy unknown ranks. Incremental suffix reads do not infer the unseen prefix. Known remotely backed ranks remain protected; see the [ordering decision](2026-10-29-durable-source-event-order.md).
 
 | Record type                                                        | claude | codex | cursor | grok | muse | opencode | devin | Owner / closes                                                                                                                                                                                                                                                                |
 | ------------------------------------------------------------------ | ------ | ----- | ------ | ---- | ---- | -------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -160,10 +123,10 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 | Native Codex `CommandExecution` command, output, and exit status | — | ✓ | — | — | — | — | — | `item_completed` supplies a completed shell result even when the model called a JavaScript orchestration tool. These records feed session PR evidence. |
 | Tool-result fidelity (identity, bytes, truncation, hash, ordering) | ✓      | ✓     | —      | ✓    | ✓    | ✗        | ✓     | [#171](https://github.com/AgentWorkforce/relayhistory/issues/171)                                                                                                                                                                                                             |
 | File edits (`file_edits`)                                          | ✓      | ✓     | ✓      | ✓    | ✓    | ✓        | ✓     | [#166](https://github.com/AgentWorkforce/relayhistory/issues/166) / [#167](https://github.com/AgentWorkforce/relayhistory/issues/167) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                     |
-| Compaction / summary markers                                       | ✗      | ◐     | ✗      | ✓    | ✗    | ✓        | ✓     | [#165](https://github.com/AgentWorkforce/relayhistory/issues/165) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                                                                                         |
+| Compaction / summary markers                                       | ✓      | ◐     | ✗      | ✓    | ✗    | ✓        | ✓     | [#165](https://github.com/AgentWorkforce/relayhistory/issues/165) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                                                                                         |
 | Control / lifecycle rows                                           | ✓      | ✓     | ✗      | ◐    | ✓    | ✓        | ◐     | [#165](https://github.com/AgentWorkforce/relayhistory/issues/165), [#180](https://github.com/AgentWorkforce/relayhistory/issues/180)                                                                                                                                          |
 | Relationship — delegated                                           | ◐      | ✓     | ✓      | ◐    | ✓    | ✓        | —     | [#170](https://github.com/AgentWorkforce/relayhistory/issues/170) / [#168](https://github.com/AgentWorkforce/relayhistory/issues/168)                                                                                                                                         |
-| Relationship — fork / resume / continuation                        | ✗      | ✓     | ✗      | ✗    | ✗    | ✗        | —     | [#170](https://github.com/AgentWorkforce/relayhistory/issues/170)                                                                                                                                                                                                             |
+| Relationship — fork / resume / continuation                        | ✓      | ✓     | ✗      | ✗    | ✗    | ✗        | —     | [#170](https://github.com/AgentWorkforce/relayhistory/issues/170)                                                                                                                                                                                                             |
 | Session metadata (cwd, branch, versions)                           | ◐      | ✓     | ◐      | ◐    | ◐    | ◐        | ◐     | [#164](https://github.com/AgentWorkforce/relayhistory/issues/164), [#177](https://github.com/AgentWorkforce/relayhistory/issues/177)                                                                                                                                          |
 | Provider-native session kind (`sessions.session_kind`)             | —      | —     | —      | ✓    | —    | —        | —     | Grok `summary.json` records `session_kind: "subagent"` even without a parent id; root listings use this observed fact. |
 | Session title (`sessions.title`)                                  | ✓      | ✓     | ◐      | ✓    | ✗    | ✓        | ✓     | grok: observed CLI `summary.json` `generated_title`, then `session_summary`, then legacy/export `title`; cursor: the composer `name` for a conversation read from the editor's `state.vscdb`, none for a transcript or chat store; muse keeps the name in its own app store, which is not read |
@@ -182,344 +145,29 @@ The SQLite layout fills gaps when a rollout is missing or truncated: it records
 native item IDs, turn IDs, compaction and turn-error markers, and one cumulative
 `threads.tokens_used` snapshot. Per-message usage remains unavailable there.
 
-### Why each non-`✓` cell reads the way it does
+### Reading the matrix
 
-**Prompt / `history` row.** Every source populates `history`. Grok is `◐`
-because a prompt's timestamp is the record's own clock only when the chat line
-carries one; otherwise `resolve_grok_ts` takes the turn start from
-`updates.jsonl`, then the previous record's time, then the session's creation
-time, so some prompt timestamps inside a grok session are inferred.
+**Usage.** Claude can repeat `message.usage` across blocks. The crate
+deduplicates these copies and the `session_requests` view counts the request
+once. Consumers should sum eligible `SessionEvidence::requests`, never raw
+block counters. Codex derives deltas from cumulative counters and retains
+`usage_snapshot` markers even for turns without assistant messages.
+See [usage accounting](../usage-accounting.md).
 
-**Event rows, model, tool calls, file edits — grok.**
-`ingest_grok_session` reads the whole session directory: prose, thinking,
-tool calls and their results become `session_events` and `tool_calls` (results
-joined by call id), file-editing tools become `file_edits`, an assistant
-record's `model` is stored on its events, compaction checkpoints become
-`compaction_boundary` markers, and a `subagents/` entry that names a child
-session becomes a `delegated` edge (`◐`: an entry with no session id stays
-unlinked evidence). Control rows are `◐`: the system preamble and Grok-injected
-turns are kept as `system` and `synthetic_turn` markers, but no other lifecycle
-record is. OpenCode's cells are
-`✓`: one normalizer (`src/ingest/opencode.rs`) writes every assistant message
-as evidence from all three of its storage layouts: the JSON tree, the SQLite
-`session` / `message` / `part` tables, and OpenCode 2's `session_v2` /
-`session_message` tables. Each part retains the raw `tokens` object.
-Request and session usage count it once per assistant message ID within
-the session, including separate cache read, cache write and reasoning counters.
+**Markers and controls.** `session_markers` stores compaction boundaries,
+summaries and lifecycle evidence. `session_events.control_kind` distinguishes
+user-role control records from human prompts so wrappers stay out of prompt
+history and attribution. See the [marker contract](../sourcing-contract.md#3-markers--compactionevent-and-control-rows).
 
-**Cursor, since [#166](https://github.com/AgentWorkforce/relayhistory/issues/166).**
-`ingest_cursor_transcript` replaced the prompt-only `ingest_cursor_line`, so
-`text`, `tool_use`, `tool_calls` and `file_edits` are `✓`. The four cells that
-read `—` are the provider's own silence, not a backlog item: no reported Cursor
-build writes a `tool_result` block ("not one line of tool output is
-persisted"), a `thinking` block, a `message.model` or a `message.usage`. The
-parser reads all four when a record carries them, and the fixture that proves
-it is named `extended-unverified.jsonl` precisely because no source shows
-Cursor writing them. `docs/session-catalog.md` cites the evidence per field and
-carries the `jq` checklist a maintainer with Cursor installed should run; a cell
-here moves if that checklist comes back different. Delegation stays `—` for a
-different reason — a `Task` block is captured as an ordinary `tool_calls` row,
-so the spawn is visible, but it names no child transcript, so there is nothing
-to write a relationship to.
+**Relationships.** The five values are `delegated`, `materialized_local`,
+`continuation`, `fork` and `resume`. Record only what provider evidence supports.
+Cursor's subagent path names both ends. Claude sidecars without a child
+identity can yield an unlinked edge. See [session topology](../architecture.md#session-topology)
+and [continuity](../architecture.md#continuity).
 
-**Cursor chats with no transcript.** Cursor keeps every agent chat in its own
-store, `~/.cursor/chats/<workspace>/<id>/store.db`, and not every chat also
-gets an `agent-transcripts` file. A chat with no transcript is read from that
-store (`src/ingest/cursor_store/`): its messages are rendered as the records
-the transcript would hold and go through `ingest_cursor_transcript`, so
-the cells above are the same for it, except that the store keeps what the
-transcript drops — `tool_result` blocks, `tool_use` ids and `reasoning` — and
-those are captured too. A chat that has a transcript is read only from the
-transcript.
-
-**Cursor editor conversations.** The Cursor app keeps every Agent
-conversation ("composer") in its global `state.vscdb`, and often writes no
-transcript for it. A composer with neither a transcript nor a chat store is
-read from that database (`src/ingest/cursor_store/editor/`), rendered the same way
-and through the same parser, so the cells above hold for it as for the chat
-store. Its bubbles also carry their own creation time and the composer its
-name and workspace folder, so those conversations are timed per message,
-titled (`sessions.title`) and placed in their folder.
-
-**Muse Code.** `ingest_muse_session` (`src/ingest.rs`, record interpretation
-in `src/ingest/muse.rs`) reads `session.jsonl`, an event-sourced log whose
-every record carries its own `recorded_at` in microseconds, so no timestamp is
-inferred. `thinking` is `◐` because Muse usually keeps reasoning only as
-`encrypted_content`; that becomes an `encrypted_reasoning` marker, never
-thinking text. Token usage is one `model_completed` object per model step,
-stored once on the assistant row that step committed (`per-request`). Tool
-steps log it before their calls and prose steps after their reply, so the
-pairing works in both directions within a run; a step that committed nothing
-is reported as `MUSE_USAGE_UNATTACHED`, not attached to a neighbour. `request_id` is Muse's `response_id` and
-`stop_reason` its `finish_reason`. A tool call's status comes from the
-separate `tool_batch.effect.terminal` record, joined by call id, and a
-`bash` call that completed with a non-zero `exit_code` is an error. Session
-metadata is `◐`: `workspace_root`, model and CLI version, but Muse records no
-branch. Delegation is `✓`: each `subagent/<id>/session.jsonl` beside a
-session is indexed under the id its own metadata names and linked as
-`delegated` (`evidence_kind = "muse_subagent_log"`), typed from the parent's
-`task_stream_linked` record, at any nesting depth. The fixtures include a transcript the real CLI
-wrote (`tests/fixtures/muse/cli-capture`).
-
-**Token usage.** Claude is `◐`: `ingest_claude_transcript_as` serializes
-`message.usage` once and passes the same `token_json` to every block of the
-message, so one model request is written N times, once per content block.
-Nothing in the crate corrects it — de-duplication lives in plugin-private code
-(the upload plugin's `outbox.rs`). Codex is `◐` for a different
-reason: `token_count` events carry _cumulative_ totals, and the parser derives a
-delta against the previous snapshot and attaches it to one assistant event,
-holding a `pending_delta` when no event is available yet. Both are usable, both
-are source-specific, and neither is a normalized per-request usage record.
-Grok is `✓`: `<GROK_HOME>/logs/unified.jsonl` is read from a byte cursor and
-stored as one `per-request` record per inference on the session it names. A
-Grok Build usage row is `msg` `shell.turn.inference_done`, with session id
-`sid` (the session directory name and `summary.json` `info.id`) and counters
-`ctx.prompt_tokens`, `ctx.cached_prompt_tokens`, `ctx.completion_tokens` and
-`ctx.reasoning_tokens`, stored as `inputTokens`, `cachedReadTokens`,
-`outputTokens` and `reasoningTokens`. Coverage is decided per turn: a turn the
-log reaches has its `turn_completed.usage` kept as `turn_usage`, which is not
-normalized, and a turn it does not reach keeps its own breakdown, so the two
-are never added and neither is dropped. A build that writes only the
-context-window snapshot still has no usage to capture. See
-`docs/session-catalog.md` ("grok").
-
-_Since [#172](https://github.com/AgentWorkforce/relayhistory/issues/172) and
-[#211](https://github.com/AgentWorkforce/relayhistory/issues/211), Claude is
-`✓`: the `session_requests` view counts a request once however many blocks
-carry its usage, streamed copies whose output side grows are settled onto one
-blob at parse time, and `<synthetic>` notices are stored as `local_notice`
-markers rather than as requests. See `docs/usage-accounting.md`._
-
-_Codex's raw counters are captured: every `token_count` outside a fork's
-replayed parent history is stored in read order as a `usage_snapshot` marker
-carrying the provider's non-null `info` (an `info: null` snapshot stores no
-payload), bounded per the marker contract (counters are never truncated) and
-typed on `Marker::usage_snapshot`, and the turn it fell inside — a turn with
-no assistant message included. The replayed lines are the parent's evidence,
-indexed under the parent; the child's `fork_replay_boundary` marker keeps
-the last replayed snapshot, the child's inherited baseline, as
-`inherited_snapshot`. Codex stays `◐` because the per-request deltas are
-still attached to assistant events, so a turn with none reports no request.
-See `docs/usage-accounting.md`._
-
-Devin is `◐` on the same row: `message_nodes.chat_message.metadata.num_tokens`
-is written to `token_json` verbatim, but it is a single figure with no
-input/output split, and the session-level counters in `sessions.metadata` ride
-along in a `session_meta` marker rather than as typed usage.
-
-**Devin's control rows.** A `role: "system"` message node becomes a `system`
-marker, a `user` node flagged `is_user_input: false` becomes a
-`synthetic_turn` marker, and node `metadata.summarized_from` becomes a
-`compaction_boundary` marker — which is why the row reads `◐` rather than `✓`:
-the classified lifecycle records are preserved, but the store's remaining
-control surface (`app_state`, `shell_last_seen_index`, `prompt_history`,
-`cogs_json`) is deliberately not read.
-
-**Request and turn metadata.** Claude events retain the envelope's
-`requestId` (or `request_id`), `isSidechain` and `isMeta`, together with the
-message's `stop_reason`, when supplied. OpenCode reads the last
-`step-finish` part or falls back to the message's `finish`. Codex captures
-`turn_id` from its turn context. A Codex turn can span multiple requests.
-
-**Tool-result fidelity.** The public `ToolResult` carries the recorded
-`tool_use_id` for joining a result to its call. It also exposes optional
-call and event indexes, payload byte count, truncation flag, hash, result
-status and error signal. Availability depends on what the provider records.
-See [tool results in the sourcing contract](../sourcing-contract.md#5-tool-results--toolresulteventrecord).
-
-**Compaction, summary and control rows.** The Claude block loop ends in
-`_ => {}`, so any block type that is not `text`, `thinking`, `tool_use` or
-`tool_result` is dropped. Claude `type: "summary"` records carry no `sessionId`
-and are skipped before the block loop is reached. The Codex arms end in
-`_ => {}` twice, so `task_started`, `turn_context` (beyond the model) and the
-rest of the lifecycle vanish. `is_claude_control_prompt` removes slash-command
-wrappers from `history` and leaves no record that the command was issued. There
-is no `session_markers` table.
-
-_Since [#165](https://github.com/AgentWorkforce/relayhistory/issues/165) and
-[#180](https://github.com/AgentWorkforce/relayhistory/issues/180):_
-`session_markers` holds the lifecycle records, and every user-role row that is
-not a prompt — slash-command triads, task notifications, hook output, bash
-pass-through, `<system-reminder>` blocks, `isMeta` bookkeeping, bare `/resume`
-markers, Codex context wrappers — is stored with `session_events.control_kind`
-and kept out of `history`, `first_prompt` and prompt attribution by that one
-classification (`src/ingest/control.rs`, which replaced the prefix list). A
-slash-command triad is grouped into one `slash_command` marker carrying the
-parsed command and the three rows' uids. Cursor and grok write no control
-rows of these shapes, so their cells stay as they were. OpenCode's one
-non-prompt user row is a `text` part flagged `synthetic: true`, stored with
-`control_kind = "synthetic"`.
-
-**Relationships.** Only two relationship values are ever written:
-`delegated` and `materialized_local` (the latter is the remote↔local identity
-correlation, claude only). Claude's `delegated` is `◐` because a subagent
-sidecar carries the _parent's_ `sessionId` on every record — the child is only
-independently addressable when the provider emits a per-child `agentId`;
-otherwise `relationship_capture` records it as `identity_status = 'unlinked'`
-with a null child id. A linked child's edge names the session whose tool call
-started it (a nested subagent's parent is the subagent that spawned it), and
-its evidence is read by id through `SessionStore::session`. `relationship_capabilities().stable_child_identity` is
-`always` for codex, cursor, grok-bot, opencode and muse, `sometimes` for claude and grok, and
-`never` for devin. Cursor's `delegated` edge comes from where the child's
-transcript is filed (`agent-transcripts/<parent>/subagents/<child>.jsonl`,
-`evidence_kind = "cursor_subagent_dir"`): its `Task` calls name no child. Codex fork is `✓`:
-the `fork` edge is recorded from the fields Codex actually writes on
-`session_meta` — `forked_from_id` for a human fork, and
-`source.subagent.thread_spawn.parent_thread_id` for a subagent spawn — with the
-field name as `evidence_ref`, and a forked rollout's replay of its parent's
-history is gated: the span from the parent's replayed `session_meta` to the
-child's first own turn (ordered by UUIDv7 turn id, else `started_at`) writes
-one `fork_replay_boundary` marker instead of re-indexing the parent's prompts,
-events and token baseline under the child
-([#210](https://github.com/AgentWorkforce/relayhistory/issues/210)). Codex
-0.133–0.148 (`history_mode: "paginated"`) copy that history straight after the
-child's own `session_meta`, without the parent's; in a rollout that declares
-that `history_mode` the span opens at line 1 when a record before the child's first own turn is one only a copy can hold
-(a turn ordered before the fork, a `token_count`, a `compacted` record), closes
-at the first UUIDv7 turn at or after the fork, and its marker's `subkind` is
-`copied_history`. The `✓` is for spans the evidence can bound: in a span opened
-at the parent's `session_meta`, a replayed legacy turn with no UUIDv7 id and no
-`started_at` (or a `started_at` in the fork's own second) is undecided, and an
-undecided span falls back to indexing the rest of the replay under the child,
-as before the gate. A plain
-`codex resume` writes no identity to record, so there is nothing further to
-capture.
-
-**Session metadata.** The `sessions` table has `originator`, `agent_version`,
-`repo_url`, `initial_commit`, `workspace_roots_json` and `models_json`.
-`upsert_session` — the parser-side write — sets none of them; they are written
-by the shallow discovery upsert. **That is not a second call the consumer has
-to make**: `sync_basic` ends by running
-`discover::discover_sessions_with_providers` over every shallow provider
-(`crates/ai-hist/src/ingest.rs`), so one `sync` populates them, which is what
-`docs/architecture.md` means by "sync ends by running shallow discovery". A
-single `SessionStore::sync` against a fresh database leaves a Codex row with
-`cwd`, `git_branch`, `agent_version`, `repo_url`, `initial_commit` and
-`workspace_roots_json` all set and `discovery_state = 'full'` — verified
-empirically, not inferred.
-
-The cells therefore track what the _provider_ exposes, not which internal pass
-writes it: codex is the one complete row (`session_meta` gives originator,
-`cli_version`, git remote, initial commit and workspace roots); claude gets the
-record `entrypoint` as originator, the record `version` and cwd/branch; cursor gets a cwd decoded from the directory
-name; grok and opencode get cwd and (for grok) branch; devin gets
-`working_directory`, `workspace_dirs` and `model`, and the CLI version only
-inside an `agent_manifest` marker when a transcript export exists. See the
-per-provider matrix in
-[`docs/session-catalog.md`](../session-catalog.md#per-provider-capability-matrix),
-which this table must stay consistent with.
-
-**Canonical `project_key`.** The store resolves a project key from the
-repository remote when available. It can also inherit a parent's repository
-identity through a session relationship. A working-directory fallback
-identifies a local path. The catalog stores the method beside the key and
-leaves the key absent when it cannot establish one.
-
-**Declared hydration `capability`.** Every hydration result reports its
-effective evidence coverage. `full` means coverage includes every kind in
-`FULL_SESSION_KINDS`, `partial` means it includes some evidence and misses
-at least one required kind, and `shallow_only` means coverage is empty.
-The catalog's `discovery_state` separately tracks indexing through the
-recorded source stamp. See the [sourcing contract](../sourcing-contract.md#8-per-source-capability-declaration).
-
-## Store shape: one writer implementation, not one writer process
-
-burn reads `ai-history.db` through `SessionStore` and keeps its own durable
-state — the ledger, its fingerprints and its enrichment stamps — in its own
-files. **burn never writes a row of `ai-history.db` itself, and never issues
-SQL against it.**
-
-That is a statement about the _implementation_, not about the process table.
-`ai-hist` is an in-process Rust crate: when burn calls `SessionStore::sync`,
-`hydrate` or `watch`, the write happens in burn's own OS process, against a
-read-write connection burn's handle owns. The facade makes this explicit rather
-than hiding it — `SessionStore::open` calls `open_db` (read-write, creating the
-schema) only when `StoreOptions.read_only` is false, and `sync` on a
-`read_only` handle returns an error instead of silently upgrading
-(`crates/ai-hist/src/session_store.rs`). A consumer that wants fresh evidence
-in-process therefore _is_ a second SQLite-writing process alongside the
-`ai-hist` CLI and the napi addon. A consumer that only reads can and should open
-with `read_only: true`; burn's steady state is reads, and it should sync only
-when it is the component responsible for freshness.
-
-What the design does guarantee is a single writer **implementation**. Every
-mutation — whoever's process it runs in — goes through the crate's own code
-paths and therefore through:
-
-- the `SyncRunLock` advisory file lock, taken for the whole run
-  (`try_acquire_sync_lock` / `sync_exclusive` in `crates/ai-hist/src/ingest.rs`,
-  over `crates/ai-hist/src/file_lock.rs`);
-- the per-session hydration locks
-  (`acquire_remote_hydration_lock` in `crates/ai-hist/src/ingest/hydrate.rs`);
-- the WAL busy handler installed on every connection the crate opens
-  (`configure_busy_retry` in `crates/ai-hist/src/store.rs`);
-- one schema, one set of migrations, and the `.sync-state.json` cursor file with
-  its merge and crash-recovery rules.
-
-No consumer defines its own schema, its own cursor, or its own lock discipline.
-That is the property the ADR is buying, and it is worth stating plainly because
-it is weaker than "one writer process".
-
-### Relationship to #47
-
-[#47](https://github.com/AgentWorkforce/relayhistory/issues/47) proposes routing
-every SQLite writer through append-only spools, because SQLite's WAL permits one
-writer and the write lock belongs to a _process_: a producer that is suspended
-or wedged mid-transaction blocks every other writer indefinitely, and no timeout
-or backoff survives that.
-
-Adopting burn as a consumer that can call `sync` **adds a process to that set**.
-It does not make #47 unnecessary. The honest position is:
-
-- The risk is **mitigated**, not eliminated, by the crate-owned machinery above:
-  one lock discipline, one busy handler with bounded jittered retry, and a sync
-  lock that is released on `Drop`.
-- The mitigation is weakest exactly where #47 says it is — against a _stopped_
-  process, which never runs its `Drop` and never answers a busy handler.
-- **#47's spool architecture remains the escalation path** if contention is
-  observed once burn is a caller. The trigger to escalate is operational, not
-  theoretical: sync runs failing on `SQLITE_BUSY` after the retry budget, or a
-  `SyncRunLock` held by a process in state `T`.
-- A consumer that never calls `sync` (`read_only: true`) genuinely adds no
-  writer, and is the preferred integration where freshness is somebody else's
-  job.
-
-This ADR neither depends on #47 landing first nor resolves it; the MCP server
-and `agent-relay` broker writers it names are out of scope here.
-
-**Update (2026-09-28):** #47 is answered by
-[SQLite writers stay direct; no append-only spool layer](2026-09-28-sqlite-writers-stay-direct-no-append-only-spools.md).
-The broker `syncAndPush` loop and the MCP sql.js writer it named no longer
-exist; the escalation triggers above are restated there.
-
-## Consequences
-
-- Any new harness is added in this repository and nowhere else. See
-  [`docs/session-catalog.md` → Adding a provider](../session-catalog.md#adding-a-provider).
-- The seventeen group-1 issues have a single acceptance artefact: a `✗` or `◐`
-  cell above must become `✓` and the matrix must be edited in the same PR that
-  closes the issue. A parity PR that does not touch this table is incomplete.
-  A `—` cell is **not** a backlog item — it means the provider emits nothing to
-  capture, or the row does not apply to that record type at all. Turning a `—` into a `✓` is out of scope by
-  construction; if a provider starts emitting the field, change the cell to `✗`
-  first and open an issue for it.
-- burn's cutover
-  ([#183](https://github.com/AgentWorkforce/relayhistory/issues/183)) is gated on
-  the matrix having no `✗` in the record types burn's `DerivedRecords` trait
-  consumes — see [`docs/sourcing-contract.md`](../sourcing-contract.md).
-- relayhistory will never own pricing, cost, token estimation, activity
-  classification, or similarity-based session linking. Those stay in burn.
-
-## References
-
-- [`docs/sourcing-contract.md`](../sourcing-contract.md) — the record types the
-  SDK must expose, mapped onto burn's reader types.
-- [`docs/session-catalog.md`](../session-catalog.md) — shallow discovery and the
-  per-provider capability matrix this table must agree with.
-- [`docs/architecture.md`](../architecture.md) — the production call graph.
-- burn's consumer contract: `DerivedRecords` in
-  `crates/relayburn-sdk/src/ingest/ingest.rs`; record types in
-  `crates/relayburn-sdk/src/reader/types.rs`.
+**Coverage.** A catalog row's `discovery_state` tracks indexing. The
+[hydration capability](../sourcing-contract.md#8-per-source-capability-declaration)
+reports the evidence actually available, which can still be partial after indexing.
 
 ## Hosted Amp projection
 
@@ -540,6 +188,9 @@ Generated from provider-owned acquisition records; these cells describe fixture-
 
 | Provider | Evidence | Coverage / limitations |
 | --- | --- | --- |
+| grok | Sessions and usage | Transcripts and updates capture tools, file changes and delegation. The unified log supplies per-inference usage for covered sessions and deduplicates repeated rows. |
+| muse | Runs and delegation | Resumed runs retain tool outcomes and per-step usage. Nested subagent logs link to their parents without creating standalone catalog entries. |
+| devin | SQLite sessions | Visible sessions retain messages, tool states and summary markers. Hidden sessions and malformed messages are skipped. Usage accounting is unavailable. |
 | pi | Messages and identity | v3 full persisted tree, native custom session and entry IDs, user/assistant/thinking/tool content, parentId and observed timestamps; v1/v2 rejected with diagnostic; duplicate native IDs at distinct live paths rejected. |
 | pi | Tools and usage | Actual toolCallId joins and isError outcomes; assistant per-message usage with reported cost; standalone usage and summary usage retained in markers only, excluded from request totals; no inferred file edits. |
 | pi | Control and lineage | Compaction, branch summaries, labels, metadata and parentSession retained as markers; no active-context projection, inferred relationship, resume command or live execution. |
@@ -591,7 +242,7 @@ Generated from provider-owned acquisition records; these cells describe fixture-
 | capy | What this source is not | A jam id and a relay agent name (capy- plus the first 8 characters) are not sources. Passing either as the source returns invalid source. Read the hosted session with source capy, or message the relay agent. |
 <!-- END GENERATED PROVIDER CAPTURE -->
 
-### Embedded Codex image evidence
+## Embedded Codex image evidence
 
 An image attached to a prompt is session evidence even when the prompt has no
 text. Capture only raster bytes embedded by the harness, capped at 1 MiB per
@@ -606,14 +257,3 @@ image-only turn. Unsupported or oversized references become explicit unavailable
 blocks. Copies increase database and upload size; replay therefore needs bounded
 pages that preserve whole supported images. This policy validates raster headers
 and size, not image semantics or visual redaction.
-
-## Incremental acquisition scheduling (2026-10-24)
-
-The capture matrix above remains the evidence contract. Embedders can now retain
-exact watcher paths through `SyncOptions::paths` and reconcile provider-owned
-watch roots with a resumable `Reconciliation` round. Primary Claude/Codex JSONL
-uses durable byte cursors without global stamp-map work; sidecar and provider DB
-inputs retain their existing acquisition boundaries. This does not broaden
-selected-only consent or replace the full destination-repair audit. See
-[sourcing SDK scheduling](../sourcing-sdk.md#incremental-embedder-scheduling)
-for the per-input limitations and continuity recovery cadence.

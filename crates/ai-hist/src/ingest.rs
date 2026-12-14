@@ -102,9 +102,7 @@ use claude_standalone::{
     claude_record_stores_no_event, claude_thinking_event_text, ClaudeRecordWalk,
     CLAUDE_STANDALONE_RECORDS_GENERATION,
 };
-pub(crate) use claude_standalone::{
-    migrate_claude_request_evidence, standalone_records_migration_pending,
-};
+pub(crate) use claude_standalone::{migrate_claude_request_evidence, STANDALONE_RECORDS_MIGRATION};
 
 /// `session_markers.kind` for the point a harness compacted its context. The
 /// turns either side of it are real, but the model's view of everything
@@ -401,14 +399,7 @@ pub fn sync_tick_at(
             connectors,
         )?;
     }
-    let mut tick = SyncTick::default();
-    if matches!(scope, SessionScope::Local | SessionScope::All) {
-        tick = sync_exclusive_with_home(db_path, &home_dir(), force)?;
-    }
-    if matches!(scope, SessionScope::Remote | SessionScope::All) {
-        tick.attempted |= sync_remote_connectors(db_path, scope, connectors)?;
-    }
-    Ok(tick)
+    sync_exclusive_with_home(db_path, &home_dir(), force)
 }
 
 /// Full ingestion for a selected session-presence scope.
@@ -491,31 +482,7 @@ fn sync_scope_with_connectors(
             connectors,
         )?;
     }
-    let mut ran = false;
-    if matches!(scope, SessionScope::Local | SessionScope::All) {
-        ran |= sync_exclusive(db_path)?;
-    }
-    if matches!(scope, SessionScope::Remote | SessionScope::All) {
-        ran |= sync_remote_connectors(db_path, scope, connectors)?;
-    }
-    Ok(ran)
-}
-
-/// Remote acquisition stub for scoped sync.
-///
-/// Local scope never reaches this function. `all` scope skips remote acquisition;
-/// an explicit `remote` request bails
-/// `CONNECTOR_NOT_CONFIGURED` because remote acquisition requires an
-/// explicitly registered source plugin composed through the SDK host.
-fn sync_remote_connectors(
-    _db_path: &Path,
-    scope: SessionScope,
-    _connectors: &remote::SourceConnectorSelection,
-) -> Result<bool> {
-    if scope == SessionScope::All {
-        return Ok(false);
-    }
-    anyhow::bail!("CONNECTOR_NOT_CONFIGURED: remote acquisition requires an explicitly registered source plugin")
+    sync_exclusive(db_path)
 }
 
 /// Cache-only catalog listing against an explicitly selected database.
@@ -1694,8 +1661,8 @@ fn subagent_deregistered(conn: &Connection, source: &str, session_id: &str) -> R
 /// log.
 ///
 /// Stat-only, like the adapters' own inputs: each log is one stat.
-fn sweep_only_fingerprint_inputs(roots: &crate::ProviderRoots) -> Vec<Candidate> {
-    let paths = sweep_phases::sweep_only_paths(roots);
+fn sweep_only_fingerprint_inputs(roots: &crate::ProviderRoots) -> Option<Vec<Candidate>> {
+    let paths = sweep_phases::sweep_only_paths(roots)?;
     let mut candidates: Vec<Candidate> = sweep_phases::sweep_only_stamped(roots);
     // OpenCode's legacy layout is a *tree*, and the evidence a sweep reads
     // lives in the message and part files under it rather than in the session
@@ -1740,7 +1707,7 @@ fn sweep_only_fingerprint_inputs(roots: &crate::ProviderRoots) -> Vec<Candidate>
             stamp,
         })
     }));
-    candidates
+    Some(candidates)
 }
 
 /// Every path live capture watches for a local sweep: the providers' own roots
@@ -1985,7 +1952,7 @@ fn sweep_fingerprint(
         .iter()
         .map(|provider| provider.as_ref())
         .collect::<Vec<_>>();
-    let inputs = sweep_only_fingerprint_inputs(roots);
+    let inputs = sweep_only_fingerprint_inputs(roots)?;
     match discover::source_fingerprint_with(&env, &providers, &inputs) {
         Ok(sources) => qualify_source_fingerprint(sources),
         Err(error) => {
@@ -2055,7 +2022,6 @@ fn sync_basic(
     // not a symlinked state's target -- is the one measured.
     sweep_preflight::preflight_free_space(db_path, &state_path)?;
     let (mut state, state_stamp) = load_sync_state_stamped(&state_path);
-    let mut checkpoints = SweepCheckpoints::new(&state_path, &state, state_stamp);
     let mut coverage = SweepCoverage::default();
     let mut providers = shallow_providers();
     providers.retain(|provider| scope.includes(provider.source()));
@@ -2098,6 +2064,7 @@ fn sync_basic(
     // turns one interrupted run into a loop that re-scans from scratch forever
     // and never persists anything. Checkpointing makes each source's cursor
     // durable the moment that source completes.
+    let mut checkpoints = SweepCheckpoints::new(&state_path, &state, state_stamp);
     let mut phases = SweepPhases {
         conn,
         state: &mut state,

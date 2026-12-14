@@ -228,7 +228,7 @@ pub(super) fn fingerprint_inputs(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Ca
     )?);
     inputs.extend(super::file_candidates(
         "claude",
-        crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home),
+        crate::ingest::sweep_phases::lifecycle::claude_desktop::session_files(&env.home).0,
         crate::file_stamp_and_modified,
     )?);
     Ok(inputs)

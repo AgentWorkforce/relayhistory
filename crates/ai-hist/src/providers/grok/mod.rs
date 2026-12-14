@@ -1,6 +1,7 @@
-//! Existing grok registration; parser behavior is unchanged.
+use super::{with_coverage, ProviderAdapter};
 use crate::discover::GrokProvider;
 use crate::hydrate;
+use crate::ingest::sync_grok_home_in;
 use crate::sources::catalog::*;
 
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
@@ -35,4 +36,7 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
         splits_requests: false,
     }),
 };
-pub(crate) const ADAPTER: Option<super::ProviderAdapter> = None;
+pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
+    |ctx| with_coverage(|c| sync_grok_home_in(ctx.conn, ctx.state, &ctx.roots.grok, c, ctx.paths)),
+    |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
+));

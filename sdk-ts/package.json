@@ -8,8 +8,7 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "ai-hist": "./dist/cli.js",
-    "ai-hist-mcp": "./dist/mcp-server.js"
+    "ai-hist": "./dist/cli.js"
   },
   "exports": {
     ".": {
@@ -71,6 +70,7 @@
     "dist/pagination.*",
     "dist/git.*",
     "dist/operations.*",
+    "dist/search-budget.*",
     "dist/maintenance.*",
     "dist/handoff.*",
     "dist/source-contracts.*",
@@ -101,15 +101,15 @@
     "prepare": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "ai-hist-native": "file:../crates/ai-hist-napi",
-    "zod": "^4.6.7"
+    "ai-hist-native": "file:../crates/ai-hist-napi"
   },
   "devDependencies": {
     "@agent-relay/cli-surface": "^12.2.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@relayhistory/cloud-client": "^0.1.1",
     "@types/node": "^22.18.0",
-    "typescript": "^5.9.2"
+    "typescript": "^5.9.2",
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=20"

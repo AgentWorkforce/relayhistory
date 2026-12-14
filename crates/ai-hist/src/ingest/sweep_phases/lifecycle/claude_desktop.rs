@@ -35,31 +35,46 @@ pub(crate) fn app_dir(home: &Path) -> PathBuf {
 
 pub(super) fn plan(home: &Path) -> Result<Plan> {
     let root = sessions_dir(home);
-    if !root.is_dir() {
-        return Ok(Plan::none());
-    }
+    let (paths, mut unread) = session_files(home);
     // The directory leads the stamp so it exists for an empty store.
-    let Some(mut stamp) = files_stamp(std::slice::from_ref(&root)) else {
-        return Ok(Plan::none());
+    let mut stamp = match files_stamp(std::slice::from_ref(&root)) {
+        Some(stamp) => stamp,
+        None if unread == 0 && paths.is_empty() => return Ok(Plan::none()),
+        None => {
+            unread += 1;
+            String::new()
+        }
     };
-    let files = stamped_session_files(home);
+    // Even a partial listing identical to an older complete one must run.
+    if unread > 0 {
+        stamp.push_str("incomplete;");
+    }
+    let files = stamp_paths(paths);
     for (_, file) in &files {
         stamp.push_str(file);
     }
     Ok(Plan {
         stamp: Some(stamp),
-        read: Box::new(move || Ok(read(&root, &files))),
+        read: Box::new(move || {
+            let mut reading = read(&root, &files);
+            reading.unread += unread;
+            Ok(reading)
+        }),
     })
 }
 
-pub(crate) fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
-    session_files(home)
+fn stamp_paths(paths: Vec<PathBuf>) -> Vec<(PathBuf, String)> {
+    paths
         .into_iter()
         .map(|path| {
             let file = files_stamp(std::slice::from_ref(&path)).unwrap_or_else(|| "-;".into());
             (path, file)
         })
         .collect()
+}
+
+pub(crate) fn stamped_session_files(home: &Path) -> Vec<(PathBuf, String)> {
+    stamp_paths(session_files(home).0)
 }
 
 /// Whether the native record for this CLI session identifies a desktop fork.
@@ -94,26 +109,46 @@ fn sessions_dir(home: &Path) -> PathBuf {
 }
 
 /// Every session file the app keeps under `home`, in a stable order.
-pub(crate) fn session_files(home: &Path) -> Vec<PathBuf> {
-    let mut files = json_files_below(&sessions_dir(home), 2);
+pub(crate) fn session_files(home: &Path) -> (Vec<PathBuf>, usize) {
+    let mut files = Vec::new();
+    let root = sessions_dir(home);
+    // Absence of the optional app is normal. Once listed, a missing
+    // subdirectory is a race and should cause a retry.
+    let unread = match std::fs::read_dir(&root) {
+        Ok(entries) => json_files_below(entries, 2, &mut files),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => 1,
+    };
     files.sort();
-    files
+    (files, unread)
 }
 
-/// The `.json` files exactly `depth` directories below `dir`.
-fn json_files_below(dir: &Path, depth: usize) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if depth > 0 && path.is_dir() {
-            files.extend(json_files_below(&path, depth - 1));
-        } else if depth == 0 && path.extension().is_some_and(|ext| ext == "json") {
-            files.push(path);
+/// Keep readable siblings even when opening a directory or enumerating
+/// one of its entries failed.
+fn json_files_below(entries: std::fs::ReadDir, depth: usize, files: &mut Vec<PathBuf>) -> usize {
+    let mut unread = 0;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unread += 1;
+            continue;
+        };
+        let path = entry.path();
+        if depth == 0 {
+            if path.extension().is_some_and(|ext| ext == "json") {
+                files.push(path);
+            }
+            continue;
+        }
+        match path.metadata() {
+            Ok(meta) if meta.is_dir() => match std::fs::read_dir(&path) {
+                Ok(children) => unread += json_files_below(children, depth - 1, files),
+                Err(_) => unread += 1,
+            },
+            Ok(_) => {}
+            Err(_) => unread += 1,
         }
     }
-    files
+    unread
 }
 
 /// What one session file says, kept from the sweep that last read it.
