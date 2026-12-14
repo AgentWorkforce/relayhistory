@@ -106,3 +106,75 @@ fn v2_repeated_part_usage_counts_once_per_native_message() {
     );
     assert_eq!(usage.provider_total_tokens, None);
 }
+
+#[test]
+fn sqlite_fixture_attributes_tool_using_assistant_usage_to_parent_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    let fixture = include_str!("../../../tests/fixtures/opencode/sqlite-store.sql");
+    db.execute_batch(fixture).unwrap();
+    drop(db);
+
+    let conn = Connection::open_in_memory().unwrap();
+    crate::store::init_db(&conn).unwrap();
+    crate::store::sync_opencode_db(&conn, &path).unwrap();
+
+    let session_id = "ses_sqlite_root";
+    let events = crate::store::session_events(&conn, session_id, Some("opencode")).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.message_id.as_deref() == Some("msg_sqlite_a1") && e.role == "tool_result"),
+        "fixture must exercise tool_result sharing the assistant message_id"
+    );
+
+    let attributed = crate::usage::attribute_usage_to_prompts(&events, "opencode");
+    let prompt_usage = attributed
+        .iter()
+        .find(|(key, _)| key.1 == "add a retry to the client")
+        .map(|(_, usage)| usage)
+        .expect("msg_sqlite_a1 usage must be attributed to msg_sqlite_u1");
+    assert_eq!(prompt_usage.input_tokens, 7);
+    assert_eq!(prompt_usage.output_tokens, 120);
+
+    let requests = session_requests_page(&conn, "opencode", session_id, 50, None)
+        .unwrap()
+        .requests;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests
+            .iter()
+            .find(|r| r.message_ids.iter().any(|id| id == "msg_sqlite_a1"))
+            .unwrap()
+            .usage
+            .as_ref()
+            .unwrap()
+            .input_tokens,
+        7
+    );
+
+    let summary = session_usage_summary(&conn, "opencode", session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.request_count, 2);
+    assert_eq!(summary.usage.unwrap().input_tokens, 16);
+
+    // Genuinely contradictory roles sharing a message_id (e.g. user + assistant)
+    // must still be rejected rather than attributed.
+    let mut contradictory = events;
+    let mut bogus = contradictory
+        .iter()
+        .find(|e| e.message_id.as_deref() == Some("msg_sqlite_a1") && e.role == "assistant")
+        .unwrap()
+        .clone();
+    bogus.role = "user".to_string();
+    contradictory.push(bogus);
+    let after_contradiction = crate::usage::attribute_usage_to_prompts(&contradictory, "opencode");
+    assert!(
+        !after_contradiction
+            .keys()
+            .any(|key| key.1 == "add a retry to the client"),
+        "contradictory user/assistant roles on the same message_id must be rejected"
+    );
+}

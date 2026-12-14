@@ -125,6 +125,13 @@ pub fn attribute_usage_to_prompts(
 ) -> HashMap<PromptKey, NormalizedUsage> {
     let mut groups: HashMap<&str, Vec<&SessionEvent>> = HashMap::new();
     for event in events {
+        // OpenCode writes a tool part's `tool_result` row under its owning
+        // assistant `message_id`. Match `session_requests` by excluding those
+        // rows from message-level usage grouping while still rejecting
+        // genuinely contradictory role/timestamp/parent rows.
+        if source == "opencode" && event.role == "tool_result" {
+            continue;
+        }
         if let Some(id) = event.message_id.as_deref().filter(|id| !id.is_empty()) {
             groups.entry(id).or_default().push(event);
         }
