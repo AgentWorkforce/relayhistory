@@ -33,12 +33,25 @@ test('standalone SDK explains missing peers and the MCP wrapper supplies them', 
   `], options);
   assert.equal(standalone.status, 0, standalone.stderr);
 
+  // Place @modelcontextprotocol and zod strictly nested under ai-hist-mcp
+  // (pnpm strict isolation) AND put a broken legacy @modelcontextprotocol/sdk@1.0.0
+  // at root node_modules (npm conflict hoisting). ai-hist-mcp must resolve its
+  // own nested dependencies and pass them to ai-hist/mcp-runtime.
+  const brokenRootSdk = join(modules, '@modelcontextprotocol', 'sdk');
+  await mkdir(brokenRootSdk, { recursive: true });
+  await copyFile(join(checkout, 'package.json'), join(brokenRootSdk, 'README.placeholder'));
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(join(brokenRootSdk, 'package.json'), JSON.stringify({ name: '@modelcontextprotocol/sdk', version: '1.0.0' }));
+
+  const wrapperRoot = join(modules, 'ai-hist-mcp');
+  const wrapperModules = join(wrapperRoot, 'node_modules');
+  await mkdir(wrapperModules, { recursive: true });
   for (const peer of ['@modelcontextprotocol', 'zod']) {
-    await symlink(join(checkout, 'node_modules', peer), join(modules, peer), 'junction');
+    await symlink(join(checkout, 'node_modules', peer), join(wrapperModules, peer), 'junction');
   }
-  const bin = join(modules, 'ai-hist-mcp', 'bin', 'ai-hist-mcp.js');
-  await mkdir(join(modules, 'ai-hist-mcp', 'bin'), { recursive: true });
-  await copyFile(join(checkout, '../mcp-package/package.json'), join(modules, 'ai-hist-mcp/package.json'));
+  const bin = join(wrapperRoot, 'bin', 'ai-hist-mcp.js');
+  await mkdir(join(wrapperRoot, 'bin'), { recursive: true });
+  await copyFile(join(checkout, '../mcp-package/package.json'), join(wrapperRoot, 'package.json'));
   await copyFile(join(checkout, '../mcp-package/bin/ai-hist-mcp.js'), bin);
   const server = spawnSync(process.execPath, [bin], {
     ...options, input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n',

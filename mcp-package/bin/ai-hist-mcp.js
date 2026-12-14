@@ -1,2 +1,7 @@
 #!/usr/bin/env node
-import "ai-hist/mcp-server";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { startMcpServer } from "ai-hist/mcp-runtime";
+
+await startMcpServer({ McpServer, StdioServerTransport, z });

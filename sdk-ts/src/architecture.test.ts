@@ -8,7 +8,7 @@ const sourceDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 const repositoryRoot = join(sourceDir, '..', '..');
 
 test('production TypeScript has one native implementation', async () => {
-  const files = ['index.ts', 'cli.ts', 'mcp-server.ts', 'operations.ts', 'normalization.ts', 'pagination.ts', 'native.ts', 'sdk-common.ts'];
+  const files = ['index.ts', 'cli.ts', 'mcp-server.ts', 'mcp-runtime.ts', 'operations.ts', 'normalization.ts', 'pagination.ts', 'native.ts', 'sdk-common.ts'];
   const source = (await Promise.all(files.map((file) => readFile(join(sourceDir, file), 'utf8')))).join('\n');
   for (const forbidden of ['sql.js', 'node:child_process', 'AI_HIST_RUST_BIN', "fallback: 'jsonl'", 'readFile(dbPath)']) {
     assert.equal(source.includes(forbidden), false, `production source contains ${forbidden}`);
@@ -21,7 +21,7 @@ test('production TypeScript has one native implementation', async () => {
 test('CLI and MCP import only the public SDK for history operations', async () => {
   const [cli, mcp] = await Promise.all([
     readFile(join(sourceDir, 'cli.ts'), 'utf8'),
-    readFile(join(sourceDir, 'mcp-server.ts'), 'utf8'),
+    readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8'),
   ]);
   assert.match(cli, /from '\.\/index\.js'/);
   assert.match(mcp, /from '\.\/index\.js'/);
@@ -29,7 +29,7 @@ test('CLI and MCP import only the public SDK for history operations', async () =
 });
 
 test('search_history is strict and exposes the grouping, snippet and budget arguments', async () => {
-  const mcp = await readFile(join(sourceDir, 'mcp-server.ts'), 'utf8');
+  const mcp = await readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8');
   const start = mcp.indexOf("registerTool('search_history'");
   assert.notEqual(start, -1, 'search_history is registered');
   const end = mcp.indexOf("server.tool('", start + 13);
@@ -42,7 +42,7 @@ test('search_history is strict and exposes the grouping, snippet and budget argu
 });
 
 test('MCP session operations expose scope and acquisition is declared open-world', async () => {
-  const mcp = await readFile(join(sourceDir, 'mcp-server.ts'), 'utf8');
+  const mcp = await readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8');
   assert.match(mcp, /const SESSION_SCOPE = z\.enum\(\['local', 'remote', 'all'\]\)/);
   assert.match(mcp, /const ACQUIRE = \{ readOnlyHint: false, idempotentHint: true, openWorldHint: true \}/);
   for (const tool of ['search_history', 'recent_history', 'list_sessions', 'discover_sessions', 'hydrate_session', 'history_stats', 'sync']) {
@@ -67,7 +67,7 @@ test('MCP session operations expose scope and acquisition is declared open-world
 });
 
 test('identity-addressed MCP tools are read-only and take no scope', async () => {
-  const mcp = await readFile(join(sourceDir, 'mcp-server.ts'), 'utf8');
+  const mcp = await readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8');
   for (const tool of ['get_session', 'get_session_events', 'get_session_relationships', 'get_session_tree', 'get_session_usage', 'get_session_markers', 'get_source_capabilities']) {
     const start = mcp.indexOf(`server.tool('${tool}'`);
     assert.notEqual(start, -1, `${tool} is registered`);
@@ -92,7 +92,7 @@ test('native topology enums are validated rather than cast', async () => {
 });
 
 test('MCP evidence tools require both halves of a session identity', async () => {
-  const mcp = await readFile(join(sourceDir, 'mcp-server.ts'), 'utf8');
+  const mcp = await readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8');
   for (const tool of ['get_session_tool_calls', 'get_session_file_edits', 'get_session_markers']) {
     const start = mcp.indexOf(`server.tool('${tool}'`);
     assert.notEqual(start, -1, `${tool} is registered`);
@@ -115,7 +115,7 @@ test('the native session-store dispatcher is named in one place', async () => {
   for (const op of ['session', 'markers', 'requests', 'usage_summary', 'user_turns', 'capabilities', 'changes', 'commit_changes']) {
     assert.match(native, new RegExp(`'${op}'`), `native.ts names the ${op} op`);
   }
-  const files = ['index.ts', 'cli.ts', 'mcp-server.ts', 'operations.ts', 'normalization.ts', 'pagination.ts', 'sdk-common.ts', 'session-evidence.ts', 'maintenance.ts'];
+  const files = ['index.ts', 'cli.ts', 'mcp-server.ts', 'mcp-runtime.ts', 'operations.ts', 'normalization.ts', 'pagination.ts', 'sdk-common.ts', 'session-evidence.ts', 'maintenance.ts'];
   const source = (await Promise.all(files.map((file) => readFile(join(sourceDir, file), 'utf8')))).join('\n');
   assert.doesNotMatch(source, /\.sessionStoreCall\(/, 'only native.ts calls the binding directly');
   assert.doesNotMatch(source, /sessionStoreCall\(\s*'/, 'op names are not spelled outside native.ts');
@@ -128,7 +128,7 @@ test('the native session-store dispatcher is named in one place', async () => {
 });
 
 test('MCP usage tools state that usage is provider-reported and cost is never computed', async () => {
-  const mcp = await readFile(join(sourceDir, 'mcp-server.ts'), 'utf8');
+  const mcp = await readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8');
   const start = mcp.indexOf("server.tool('get_session_usage'");
   assert.notEqual(start, -1);
   const end = mcp.indexOf("server.tool('", start + 13);
@@ -138,7 +138,7 @@ test('MCP usage tools state that usage is provider-reported and cost is never co
 });
 
 test('local artifacts exclude cloud APIs and dependencies', async () => {
-  const files=['index.ts','operations.ts','native.ts','sdk-common.ts','cli.ts','mcp-server.ts','relay-agents.ts'];
+  const files=['index.ts','operations.ts','native.ts','sdk-common.ts','cli.ts','mcp-server.ts','mcp-runtime.ts','relay-agents.ts'];
   const source=(await Promise.all(files.map(file=>readFile(join(sourceDir,file),'utf8')))).join('\n');
   assert.doesNotMatch(source,/cloud-client|cloud-auth|@agent-relay\/cloud|cloudLoadAuth|pushCloud/);
   const pkg=JSON.parse(await readFile(join(sourceDir,'../package.json'),'utf8'));
@@ -149,7 +149,7 @@ test('local artifacts exclude cloud APIs and dependencies', async () => {
 
 test('relay roster stays a local-socket read outside the history SDK layers', async () => {
   const [mcp, relay] = await Promise.all([
-    readFile(join(sourceDir, 'mcp-server.ts'), 'utf8'),
+    readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8'),
     readFile(join(sourceDir, 'relay-agents.ts'), 'utf8'),
   ]);
   assert.match(mcp, /from '\.\/relay-agents\.js'/);
@@ -166,7 +166,7 @@ test('relay roster stays a local-socket read outside the history SDK layers', as
 
 test('relay registration and status remain local socket MCP operations', async () => {
   const [mcp, relay, rootReadme, architecture] = await Promise.all([
-    readFile(join(sourceDir, 'mcp-server.ts'), 'utf8'),
+    readFile(join(sourceDir, 'mcp-runtime.ts'), 'utf8'),
     readFile(join(sourceDir, 'relay-agents.ts'), 'utf8'),
     readFile(join(repositoryRoot, 'README.md'), 'utf8'),
     readFile(join(repositoryRoot, 'docs', 'architecture.md'), 'utf8'),

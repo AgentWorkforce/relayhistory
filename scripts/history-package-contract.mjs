@@ -41,6 +41,7 @@ export function validateMcpManifests(sdk, wrapper) {
   assert.ok(wrapper.bin?.["ai-hist-mcp"], "The wrapper must own the ai-hist-mcp command");
   assert.equal(sdk.bin?.["ai-hist-mcp"], undefined, "The SDK must not shadow the wrapper bin");
   assert.ok(sdk.exports?.["./mcp-server"], "The wrapper needs ai-hist/mcp-server");
+  assert.ok(sdk.exports?.["./mcp-runtime"], "The wrapper needs ai-hist/mcp-runtime");
   for (const name of ["@modelcontextprotocol/sdk", "zod"]) {
     const range = wrapper.dependencies?.[name];
     assert.ok(range, `ai-hist-mcp must install ${name}`);
