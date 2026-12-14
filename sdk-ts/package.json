@@ -19,6 +19,10 @@
       "types": "./dist/mcp-server.d.ts",
       "default": "./dist/mcp-server.js"
     },
+    "./mcp-runtime": {
+      "types": "./dist/mcp-runtime.d.ts",
+      "default": "./dist/mcp-runtime.js"
+    },
     "./relay-cli": {
       "types": "./dist/relay-cli.d.ts",
       "default": "./dist/relay-cli.js"
@@ -62,6 +66,7 @@
     "dist/relay-cli.*",
     "dist/cloud-contract.*",
     "dist/mcp-server.*",
+    "dist/mcp-runtime.*",
     "dist/relay-agents.*",
     "README.md",
     "package.json",
