@@ -342,16 +342,22 @@ fn imported_schema31_hydrates_after_schema32_upgrade() {
 #[test]
 fn hermes_pre_intake_index_and_archive_work_without_reindexing() {
     let home = tempfile::tempdir().unwrap();
-    let conn = rusqlite::Connection::open(home.path().join("ledger.db")).unwrap();
+    let path = home.path().join("ledger.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(include_str!("fixtures/pre-intake-index.sql"))
         .unwrap();
     drop(conn);
+    let legacy = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_skips'";
+    let reader = ai_hist::open_db_readonly(&path).unwrap();
+    assert!(reader.prepare(legacy).unwrap().exists([]).unwrap());
+    drop(reader);
     // No native home is staged: opening and exporting cannot silently reacquire it.
     let store = open(home.path());
     let before = store.head_revision().unwrap();
     let expected = read(&store);
     assert_native(&expected);
-    let conn = rusqlite::Connection::open(home.path().join("ledger.db")).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(!conn.prepare(legacy).unwrap().exists([]).unwrap());
     let stamp:String=conn.query_row("SELECT source_stamp FROM session_hydration_checkpoints WHERE source='hermes' AND session_id=?1 AND location='local'",[SID],|r|r.get(0)).unwrap();
     assert!(stamp.starts_with("hermes_schema31_v4:"));
     let current = export(home.path());

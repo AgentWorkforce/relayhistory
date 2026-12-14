@@ -30,7 +30,7 @@
 //! | `tags`, `session_tags`, `session_commit_links` | kept | user-created |
 //! | `history`, `grok_unified_usage` | kept | read from provider-wide logs, which a session's hydration does not re-read |
 //! | `canonical_evidence_protection` | kept | ownership claims that outlive any one observation |
-//! | `discovery_skips`, `observation_discovery_skips`, change-feed and cursor tables | kept | store bookkeeping |
+//! | `observation_discovery_skips`, change-feed and cursor tables | kept | store bookkeeping |
 //!
 //! Each removed row would leave a change-feed tombstone through its table's
 //! delete trigger. Those tombstones are dropped in the same transaction: a

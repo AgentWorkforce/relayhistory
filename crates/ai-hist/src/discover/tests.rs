@@ -1086,6 +1086,55 @@ fn a_primary_transcript_of_only_sidechain_rows_is_a_session() {
     );
 }
 
+#[test]
+fn only_a_writable_open_retires_legacy_discovery_skips() -> Result<()> {
+    const LEGACY: &str = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='discovery_skips'";
+    type Skip = (String, String, String, String, String, String, i64);
+    fn skips(conn: &Connection) -> rusqlite::Result<Vec<Skip>> {
+        conn.prepare(
+            "SELECT source, location, connector_id, connector_instance, locator, stamp, updated_ms
+             FROM observation_discovery_skips ORDER BY connector_instance",
+        )?
+        .query_map([], |row| row.try_into())?
+        .collect()
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.db");
+    let conn = crate::open_db(&path)?;
+    assert!(!conn.prepare(LEGACY)?.exists([])?);
+    // Otherwise current, so only the legacy table can trigger migration.
+    conn.execute_batch(
+        "CREATE TABLE discovery_skips (
+             source TEXT NOT NULL, locator TEXT NOT NULL, stamp TEXT NOT NULL,
+             reason TEXT, updated_ms INTEGER, PRIMARY KEY (source, locator)
+         );
+         INSERT INTO discovery_skips VALUES ('codex', 'file', 'old', NULL, 0),
+                                            ('relay', 'retired', 'old', NULL, 0);
+         INSERT INTO observation_discovery_skips
+             (source, location, connector_id, connector_instance, locator, stamp, updated_ms)
+         VALUES ('codex', 'local', 'codex', 'default', 'file', 'one', 1),
+                ('codex', 'remote', 'codex', 'other', 'file', 'two', 2);",
+    )?;
+    let expected = skips(&conn)?;
+    drop(conn);
+
+    let reader = open_db_readonly(&path)?;
+    assert!(crate::schema_is_current(&reader)?);
+    assert!(crate::schema_is_catalog_read_current(&reader)?);
+    assert!(crate::store::session_read_current(&reader)?);
+    assert!(reader.prepare(LEGACY)?.exists([])?);
+    drop(reader);
+
+    let writer = crate::open_db(&path)?;
+    assert!(!writer.prepare(LEGACY)?.exists([])?);
+    assert_eq!(skips(&writer)?, expected);
+    init_db(&writer)?;
+    assert!(crate::schema_is_current(&writer)?);
+    assert_eq!(skips(&writer)?, expected);
+    Ok(())
+}
+
 /// The same defect class as the claude sidecar: a codex subagent thread is a
 /// real rollout that is not a session, so "no catalog row" left nothing for the
 /// stamp check to match and it was re-read on every run.
@@ -1397,9 +1446,9 @@ fn standalone_codex_guardian_source_marker_is_a_root_session() {
 }
 
 /// A guardian an older release classified as a subagent was remembered in
-/// `discovery_skips`. Its bytes never change, so only the scanner version in the
-/// stored stamp can invalidate that memory -- without a bump, upgraded installs
-/// keep skipping the file and the catalog never gains the session.
+/// `observation_discovery_skips`. Its bytes never change, so only the scanner
+/// version in the stored stamp can invalidate that memory. Without a bump,
+/// upgraded installs keep skipping the file and the catalog never gains the session.
 #[test]
 fn an_upgrade_re_reads_a_guardian_an_older_scanner_skipped() {
     const GUARDIAN: &str = concat!(
@@ -4628,9 +4677,12 @@ fn stopped_serial_and_parallel_discovery_do_not_claim_the_rest_of_the_window() {
             "read {reads} files after stop"
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM discovery_skips", [], |row| row
-                .get::<_, usize>(0))
-                .unwrap(),
+            conn.query_row(
+                "SELECT COUNT(*) FROM observation_discovery_skips",
+                [],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap(),
             0
         );
     }

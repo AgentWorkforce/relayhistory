@@ -1104,8 +1104,8 @@ How each adapter works:
   (`parent_thread_id`, `source.subagent.thread_spawn.parent_thread_id`, or a
   legacy `session_id` other than its own `id`). A child is left out of the
   catalog — exactly as the full sync leaves it out — and remembered in
-  `discovery_skips` so a rescan does not re-read it; its evidence is stored
-  under its own id behind a `delegated` edge to that parent. Every other
+  `observation_discovery_skips` so a rescan does not re-read it. Its evidence
+  is stored under its own id behind a `delegated` edge to that parent. Every other
   rollout is a session under its `payload.id`, including a standalone
   guardian / auto-review thread that is marked `thread_source: "subagent"` but
   names no parent: the marker says what kind of agent wrote it, and with no
@@ -2813,15 +2813,16 @@ The catalog lives in the existing `sessions` table, extended with
 plus the `idx_sessions_raw_path`, `idx_sessions_recency` and
 `idx_sessions_source_recency` indexes — every extra index on `sessions` is one
 more btree a discovery upsert must update, so only indexes a query actually
-reads exist. A companion
-`discovery_skips` table remembers sources already examined and found not to be
-sessions (a codex subagent thread, a Claude subagent sidecar), keyed by
-`(source, locator)` with the stamp, so a rescan costs a primary-key lookup
-instead of re-reading them every run.
-Databases created by an older release are migrated in place by a serialized
-missing-column check in `init_db`, and `schema_is_current` knows about the new
-columns, so a read-only handle over an old database is upgraded instead of
-failing with `no such column`.
+reads exist. The `observation_discovery_skips` table stores a stamp for each
+non-session candidate, such as a Codex subagent thread or Claude subagent
+sidecar. A rescan looks up the stamp by
+`(source, location, connector_id, connector_instance, locator)` and skips
+re-reading the candidate if the stamp still matches.
+
+On a writable open, `init_db` migrates older databases in place and drops the
+obsolete skip table. Read-only opens leave that table alone. A read-only
+`SessionStore` still requires a writable upgrade if the database lacks columns
+needed to read session evidence.
 
 <a id="evidence-location"></a>
 
