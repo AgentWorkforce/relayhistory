@@ -1,6 +1,7 @@
 //! Passive GitHub Copilot history (CLI and VS Code Copilot harness): journals under
 //! `$COPILOT_HOME/session-state/<id>/events.jsonl` (default `~/.copilot`).
 //! No agent process, configuration, authentication or model access.
+use super::acquisition::{jsonl_snapshot, read_window};
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
@@ -8,7 +9,6 @@ use crate::ingest::path_scope::{PathScope, RootWalk};
 use crate::sources::catalog::{Discovery, Fixtures, Hydration, LocalSource, Relationships};
 use crate::EvidenceKind;
 use anyhow::Context;
-use std::io::{Read, Seek};
 mod format;
 mod normalize;
 #[cfg(test)]
@@ -77,22 +77,6 @@ fn journals(root: &Path, scope: Option<&PathScope>) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn read_window(context: &AcquisitionContext<'_>, path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
-    context.validate(path)?;
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut head = Vec::new();
-    (&mut file).take(HEAD_LIMIT).read_to_end(&mut head)?;
-    let mut tail = Vec::new();
-    if len > HEAD_LIMIT {
-        file.seek(std::io::SeekFrom::Start(
-            len.saturating_sub(TAIL_LIMIT).max(HEAD_LIMIT),
-        ))?;
-        file.take(TAIL_LIMIT).read_to_end(&mut tail)?;
-    }
-    Ok((head, tail))
-}
-
 struct Provider;
 impl ShallowSessionProvider for Provider {
     fn source(&self) -> &'static str {
@@ -144,7 +128,12 @@ impl ShallowSessionProvider for Provider {
         c: &Candidate,
     ) -> Result<Option<ShallowSession>> {
         let path = Path::new(&c.locator);
-        let (head, tail) = read_window(&AcquisitionContext::new(ID, scan.provider_roots), path)?;
+        let (head, tail) = read_window(
+            &AcquisitionContext::new(ID, scan.provider_roots),
+            path,
+            HEAD_LIMIT,
+            TAIL_LIMIT,
+        )?;
         scan.note_open();
         scan.note_bytes((head.len() + tail.len()) as u64);
         let entries = format::parse(&head, true)?;
@@ -210,17 +199,7 @@ fn catalog_models(conn: Option<&Connection>, sid: &str, head: Vec<String>) -> Re
 }
 
 fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
-    let bytes = context.read(path)?;
-    let entries = format::parse(&bytes, false)?;
-    let records = entries.len() as i64;
-    // Preserve the entire trailing fragment in the stamp, without normalizing it.
-    let tail = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
-    Ok(AcquiredSession::new(
-        serde_json::json!({"entries":entries,"tail":tail}),
-        bytes.len() as i64,
-        records,
-        vec![path.into()],
-    ))
+    jsonl_snapshot(path, context, format::parse)
 }
 
 fn acquire(

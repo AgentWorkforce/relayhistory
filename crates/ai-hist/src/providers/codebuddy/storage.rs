@@ -53,11 +53,6 @@ pub(super) fn shallow_rows(
     // explicit hydration validates and reads the complete record.
     Ok((rows, latest, partial))
 }
-pub(super) fn selected(context: &AcquisitionContext<'_>, path: &Path) -> Result<PathBuf> {
-    context.validate(path)?;
-    roots::identity(context.roots, path)?;
-    Ok(path.to_owned())
-}
 pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     env.provider_roots.ensure_provider_roots(ID)?;
     let context = AcquisitionContext::new(ID, &env.provider_roots);
@@ -87,7 +82,7 @@ pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
                 {
                     continue;
                 }
-                selected(&context, &path)?;
+                selected(&context, &path, roots::identity)?;
                 let (stamp, recency_hint_ms) = crate::file_stamp_and_modified(&path)?;
                 out.push(Candidate {
                     source: ID,
@@ -104,7 +99,7 @@ pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 pub(super) fn capture(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
-    let path = selected(context, path)?;
+    let path = selected(context, path, roots::identity)?;
     let bytes = context.read(&path)?;
     let (rows, partial) = format::parse(&bytes, false)?;
     anyhow::ensure!(

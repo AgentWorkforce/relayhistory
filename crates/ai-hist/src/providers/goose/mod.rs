@@ -27,9 +27,9 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "goose_schema17_v1",
-    acquire,
+    acquire: |options, path, context| storage::capture(context, path, &options.session_id),
     sweep,
-    resolve_roots: roots::resolve,
+    resolve_roots: |home, use_env| roots::resolve_with(home, use_env, |key| std::env::var_os(key)),
     watch_roots: storage::watch_roots,
 });
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,13 +82,6 @@ impl ShallowSessionProvider for Provider {
     ) -> Result<Option<ShallowSession>> {
         storage::shallow(scan, c)
     }
-}
-fn acquire(
-    options: &HydrateSessionOptions,
-    path: &Path,
-    context: &AcquisitionContext<'_>,
-) -> Result<AcquiredSession> {
-    storage::capture(context, path, &options.session_id)
 }
 fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
     let snapshot = ctx

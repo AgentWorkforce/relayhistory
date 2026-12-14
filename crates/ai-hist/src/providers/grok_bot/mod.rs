@@ -1,12 +1,12 @@
 //! Passive local Grok Bot transcript replicas. The Electron store is a bounded
 //! tail, so every capture adds native entry IDs without retiring older rows.
+use super::acquisition::read_window;
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
 use crate::sources::catalog::{Discovery, Fixtures, Hydration, LocalSource, Relationships};
 use crate::EvidenceKind;
 use anyhow::Context;
-use std::io::{Read, Seek};
 
 mod format;
 mod normalize;
@@ -111,22 +111,6 @@ fn default_user_data(home: &Path, use_env: bool, platform: DesktopPlatform) -> P
     }
 }
 
-fn read_window(context: &AcquisitionContext<'_>, path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
-    context.validate(path)?;
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut head = Vec::new();
-    (&mut file).take(HEAD_LIMIT).read_to_end(&mut head)?;
-    let mut tail = Vec::new();
-    if len > HEAD_LIMIT {
-        file.seek(std::io::SeekFrom::Start(
-            len.saturating_sub(TAIL_LIMIT).max(HEAD_LIMIT),
-        ))?;
-        file.take(TAIL_LIMIT).read_to_end(&mut tail)?;
-    }
-    Ok((head, tail))
-}
-
 fn candidate_stamp(path: &Path, slot: &str) -> Result<(String, Option<i64>)> {
     let (mut stamp, modified) = crate::file_stamp_and_modified(path)?;
     let roster = format::roster_path(path, slot);
@@ -208,7 +192,12 @@ impl ShallowSessionProvider for Provider {
     ) -> Result<Option<ShallowSession>> {
         let path = Path::new(&candidate.locator);
         let (_, sid) = format::replica_identity(path).context("GROK_BOT_INVALID_KEY")?;
-        let (head, tail) = read_window(&AcquisitionContext::new(ID, scan.provider_roots), path)?;
+        let (head, tail) = read_window(
+            &AcquisitionContext::new(ID, scan.provider_roots),
+            path,
+            HEAD_LIMIT,
+            TAIL_LIMIT,
+        )?;
         scan.note_open();
         scan.note_bytes((head.len() + tail.len()) as u64);
         scan.note_records(1);
@@ -361,7 +350,12 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
     for candidate in candidates {
         crate::ingest::check_capture_cancelled()?;
         let path = Path::new(&candidate.locator);
-        let stamp = match read_window(&AcquisitionContext::new(ID, ctx.roots), path) {
+        let stamp = match read_window(
+            &AcquisitionContext::new(ID, ctx.roots),
+            path,
+            HEAD_LIMIT,
+            TAIL_LIMIT,
+        ) {
             Ok((head, tail)) => format!(
                 "{}:{:?}",
                 candidate.stamp,

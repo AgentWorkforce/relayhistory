@@ -2,6 +2,7 @@
 //! inside an accessible configured root; remote shares always survive.
 use super::*;
 use crate::providers::file_history;
+pub(super) use crate::providers::sqlite::in_scope;
 
 /// Retire local evidence of sessions recorded at `path` that a complete
 /// snapshot no longer contains.
@@ -108,53 +109,10 @@ fn retire_transcript(
     Ok(())
 }
 
-pub(super) fn in_scope(path: &Path, scope: Option<&crate::ingest::path_scope::PathScope>) -> bool {
-    scope.is_none_or(|scope| {
-        scope.paths().iter().any(|changed| {
-            path.starts_with(changed)
-                || ["", "-wal", "-shm", "-journal"]
-                    .iter()
-                    .any(|suffix| *changed == storage::sidecar(path, suffix))
-        })
-    })
-}
-
-// Absence is authoritative only inside an accessible configured root with the
-// native layout. Missing roots and escaped symlinks never prove deletion.
 pub(super) fn confirmed_missing(roots: &ProviderRoots, path: &Path) -> Result<bool> {
-    let context = AcquisitionContext::new(ID, roots);
-    for root in roots.for_provider(ID) {
-        let Ok(relative) = path.strip_prefix(root) else {
-            continue;
-        };
-        if !(native_database_path(relative) || legacy::native_path(relative))
-            || !root.try_exists()?
-        {
-            continue;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                context.validate(path)?;
-                return Ok(false);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        context.validate(root)?;
-        for entry in std::fs::read_dir(root)? {
-            entry?;
-        }
-        let mut parent = path.parent();
-        while let Some(dir) = parent {
-            if dir == root {
-                break;
-            }
-            validate_existing_directory(&context, dir)?;
-            parent = dir.parent();
-        }
-        return Ok(!path.try_exists()?);
-    }
-    Ok(false)
+    crate::providers::sqlite::confirmed_missing(ID, roots, path, |p| {
+        native_database_path(p) || legacy::native_path(p)
+    })
 }
 fn native_database_path(relative: &Path) -> bool {
     let parts: Vec<_> = relative.components().collect();
@@ -163,17 +121,4 @@ fn native_database_path(relative: &Path) -> bool {
         && matches!(parts[1], std::path::Component::Normal(_))
         && parts[2].as_os_str() == "agent"
         && parts[3].as_os_str() == storage::DATABASE
-}
-fn validate_existing_directory(context: &AcquisitionContext<'_>, dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => {
-            context.validate(dir)?;
-            for entry in std::fs::read_dir(dir)? {
-                entry?;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
 }

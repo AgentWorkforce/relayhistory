@@ -1,12 +1,8 @@
 use super::*;
 use crate::discover::WatchEntries;
 use crate::ingest::check_capture_cancelled;
+pub(super) use crate::providers::sqlite::{in_scope, sidecar};
 
-pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut out = path.as_os_str().to_os_string();
-    out.push(suffix);
-    PathBuf::from(out)
-}
 pub(super) fn sweep_databases(
     roots: &ProviderRoots,
     scope: Option<&crate::ingest::path_scope::PathScope>,
@@ -48,16 +44,6 @@ pub(super) fn watch_roots(roots: &ProviderRoots) -> Vec<WatchRoot> {
             ))
         })
         .collect()
-}
-pub(super) fn in_scope(path: &Path, scope: Option<&crate::ingest::path_scope::PathScope>) -> bool {
-    scope.is_none_or(|scope| {
-        scope.paths().iter().any(|changed| {
-            path.starts_with(changed)
-                || ["", "-wal", "-shm", "-journal"]
-                    .iter()
-                    .any(|suffix| *changed == sidecar(path, suffix))
-        })
-    })
 }
 
 /// A missing database is authoritative only beneath an existing readable

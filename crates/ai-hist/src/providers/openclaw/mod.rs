@@ -39,13 +39,13 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
     message_ids: MessageIdOrigin::Provider,
     usage: Some(UsageRegistration {
         accounting: UsageAccounting::PerMessage,
-        normalize: super::pi::usage::normalize,
+        normalize: super::pi_usage::normalize,
         splits_requests: false,
     }),
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
-    acquire,
+    acquire: |options, path, context| storage::capture(context, path, &options.session_id),
     sweep,
     resolve_roots: roots::resolve,
     watch_roots: stores::watch_roots,
@@ -145,13 +145,6 @@ impl ShallowSessionProvider for Provider {
     ) -> Result<Option<ShallowSession>> {
         storage::shallow(scan, c)
     }
-}
-fn acquire(
-    options: &HydrateSessionOptions,
-    path: &Path,
-    context: &AcquisitionContext<'_>,
-) -> Result<AcquiredSession> {
-    storage::capture(context, path, &options.session_id)
 }
 fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
     let snapshot = ctx

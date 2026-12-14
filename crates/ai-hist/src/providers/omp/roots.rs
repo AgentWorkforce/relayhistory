@@ -36,15 +36,6 @@ pub(super) struct RootValues {
 fn nonempty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
-fn expand(home: &Path, value: &str) -> PathBuf {
-    if value == "~" {
-        home.into()
-    } else if let Some(rest) = value.strip_prefix("~/") {
-        home.join(rest)
-    } else {
-        PathBuf::from(value)
-    }
-}
 pub(super) fn from_values(home: &Path, v: &RootValues) -> Vec<PathBuf> {
     if let Some(session) = nonempty(&v.session) {
         return vec![expand(home, session)];

@@ -1103,7 +1103,7 @@ handle.
 | muse | ✓ | ✓ | ✓ | ✓ | ✓ | per-request |
 | omp | ✓ | ✓ | ✓ | — | — | per-message |
 | openclaw | ✓ | ✓ | ✓ | — | — | per-message |
-| opencode | ✓ | ✓ | ✓ | ✓ | ✓ | none |
+| opencode | ✓ | ✓ | ✓ | ✓ | ✓ | per-message |
 | pi | ✓ | ✓ | ✓ | — | — | per-message |
 | qoder | ✓ | ✓ | ✓ | — | — | none |
 | qwen-code | ✓ | ✓ | ✓ | — | — | per-message |

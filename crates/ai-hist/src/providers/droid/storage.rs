@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 pub(super) const TRANSCRIPT_LIMIT: u64 = 128 * 1024 * 1024;
 pub(super) fn is_transcript(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).ok().is_some_and(|p| {

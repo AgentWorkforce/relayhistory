@@ -11,10 +11,30 @@ use std::path::{Path, PathBuf};
 include!("generated_modules.rs");
 mod acquisition;
 pub(crate) mod file_history;
+mod pi_usage;
 pub(crate) mod shared_evidence;
+mod sqlite;
 mod sweep;
-pub(crate) use acquisition::*;
+#[cfg(test)]
+pub(crate) use acquisition::file_snapshot;
+pub(crate) use acquisition::{
+    sqlite_snapshot, validate_provider_path, AcquiredSession, AcquisitionContext,
+};
 pub(crate) use sweep::{qualify_source_fingerprint, sweep_generation};
+
+/// Pi and Qwen distinguish an absent counter from an explicitly invalid null.
+fn counter(v: &Value, key: &'static str) -> std::result::Result<Option<u64>, UsageError> {
+    let Some(value) = v.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .map(Some)
+        .ok_or_else(|| UsageError::NonIntegerCounter {
+            field: key,
+            value: value.to_string(),
+        })
+}
 
 /// Provider code owns capability declarations beside the implementation.
 #[derive(Clone, Copy)]

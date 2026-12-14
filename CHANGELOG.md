@@ -16,6 +16,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- OpenCode session usage normalization now deduplicates per-message token payloads across multi-event assistant turns instead of overcounting repeated event rows, while preserving raw per-event `usage_json`.
 - `maxTotalContentChars` is now enforced as a hard response budget across SDK array search, SDK paged search, and MCP `search_history`, including single oversized matches (truncating match text to stay within budget with `contentTruncated: true`).
 - The session catalog now reports the Claude client that opened a fork when its copied history fills the start of the transcript. Previously indexed forks are checked again on discovery.
 - Unknown stored `discovery_state` values now normalize consistently to `"shallow"` in both Rust (`ai-hist`) and TypeScript (`sdk-ts`).

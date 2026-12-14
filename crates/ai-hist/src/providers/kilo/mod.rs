@@ -30,9 +30,9 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "kilo_sqlite_7_8_15_v1",
-    acquire,
+    acquire: |options, path, context| storage::capture(context, path, &options.session_id),
     sweep,
-    resolve_roots: roots::resolve,
+    resolve_roots: |home, use_env| roots::resolve_with(home, use_env, |key| std::env::var_os(key)),
     watch_roots: roots::watch_roots,
 });
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,13 +89,6 @@ impl ShallowSessionProvider for Provider {
     ) -> Result<Option<ShallowSession>> {
         storage::shallow(scan, candidate)
     }
-}
-fn acquire(
-    options: &HydrateSessionOptions,
-    path: &Path,
-    context: &AcquisitionContext<'_>,
-) -> Result<AcquiredSession> {
-    storage::capture(context, path, &options.session_id)
 }
 fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
     let snapshot = ctx

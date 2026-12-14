@@ -1,11 +1,14 @@
 //! Passive OMP v3 JSONL history. No agent process, configuration or model access.
+#[cfg(test)]
+use super::acquisition::HEAD_LIMIT;
+use super::acquisition::{expand, jsonl_snapshot, prefix};
+use super::pi_usage as usage;
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
 use crate::sources::catalog::{Discovery, Fixtures, Hydration, LocalSource, Relationships};
 use crate::EvidenceKind;
 use anyhow::Context;
-use std::io::Read;
 mod format;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -15,9 +18,13 @@ mod retirement_tests;
 mod roots;
 #[cfg(test)]
 mod tests;
-mod usage;
 const ID: &str = "omp";
-const HEAD_LIMIT: u64 = 64 * 1024;
+const WRITER: file_history::pi_v3::Writer = file_history::pi_v3::Writer {
+    source: ID,
+    code: "OMP",
+    retire_locator: true,
+    preserve_result_blocks: true,
+};
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
     id: ID,
     discovery: Discovery::Provider(|| Box::new(Provider)),
@@ -50,14 +57,6 @@ pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
             .collect()
     },
 });
-fn prefix(context: &AcquisitionContext<'_>, path: &Path) -> Result<Vec<u8>> {
-    context.validate(path)?;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(HEAD_LIMIT)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
 struct Provider;
 impl ShallowSessionProvider for Provider {
     fn source(&self) -> &'static str {
@@ -121,9 +120,9 @@ impl ShallowSessionProvider for Provider {
         let entries = format::parse(&bytes, true)?;
         scan.note_records(entries.len() as u64);
         let header = &entries[0];
-        let sid = format::string(header, "id")?;
+        let sid = WRITER.string(header, "id")?;
         if let Some(conn) = conn {
-            normalize::check_identity(conn, sid, Path::new(&c.locator))?;
+            WRITER.check_identity(conn, sid, Path::new(&c.locator))?;
         }
         let first_prompt = format::first_prompt(&entries);
         Ok(Some(ShallowSession {
@@ -147,17 +146,7 @@ impl ShallowSessionProvider for Provider {
     }
 }
 fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
-    let bytes = context.read(path)?;
-    let entries = format::parse(&bytes, false)?;
-    let records = entries.len() as i64;
-    // Preserve the entire trailing fragment in the stamp, without normalizing it.
-    let tail = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
-    Ok(AcquiredSession::new(
-        serde_json::json!({"entries":entries,"tail":tail}),
-        bytes.len() as i64,
-        records,
-        vec![path.into()],
-    ))
+    jsonl_snapshot(path, context, format::parse)
 }
 fn acquire(
     options: &HydrateSessionOptions,
@@ -238,7 +227,9 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
                 snapshot.payload["tail"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty()),
-                format::string(&snapshot.payload["entries"][0], "id")?.to_owned(),
+                WRITER
+                    .string(&snapshot.payload["entries"][0], "id")?
+                    .to_owned(),
             ))
         };
         match ingest() {

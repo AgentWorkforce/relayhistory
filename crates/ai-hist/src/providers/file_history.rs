@@ -2,9 +2,12 @@
 //! each: native identity ownership, retirement of evidence a complete rewrite
 //! dropped, and retirement of a locator a full sweep confirmed missing.
 //! Every function is keyed on the provider's canonical source id.
+pub(super) mod blocks;
 mod order;
+pub(super) mod pi_v3;
 #[cfg(test)]
 mod tests;
+pub(super) mod uuid_transcript;
 pub(crate) use order::reconcile_event_order;
 
 use super::AcquisitionContext;
@@ -291,7 +294,7 @@ pub(crate) fn confirmed_missing_with_extension(
     Ok(false)
 }
 
-fn validate_directory(context: &AcquisitionContext<'_>, dir: &Path) -> Result<()> {
+pub(super) fn validate_directory(context: &AcquisitionContext<'_>, dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {
             context.validate(dir)?;

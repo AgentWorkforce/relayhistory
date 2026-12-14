@@ -1,4 +1,7 @@
-//! Existing opencode registration; parser behavior is unchanged.
+//! OpenCode discovery, ingestion and usage accounting.
+#[cfg(test)]
+mod tests;
+mod usage;
 use crate::discover::OpencodeProvider;
 use crate::hydrate;
 use crate::sources::catalog::*;
@@ -30,6 +33,11 @@ pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
 pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
     markers: true,
     message_ids: crate::MessageIdOrigin::Provider,
-    usage: None,
+    usage: Some(super::UsageRegistration {
+        accounting: crate::UsageAccounting::PerMessage,
+        normalize: usage::normalize,
+        // Every part carries the same native message_id, even without request_id.
+        splits_requests: false,
+    }),
 };
 pub(crate) const ADAPTER: Option<super::ProviderAdapter> = None;

@@ -1,15 +1,5 @@
 use super::*;
 use crate::UsageCoverage;
-fn counter(v: &Value, key: &'static str) -> std::result::Result<Option<u64>, UsageError> {
-    v.get(key)
-        .map(|n| {
-            n.as_u64().ok_or_else(|| UsageError::NonIntegerCounter {
-                field: key,
-                value: n.to_string(),
-            })
-        })
-        .transpose()
-}
 pub(super) fn normalize(v: &Value) -> std::result::Result<Option<NormalizedUsage>, UsageError> {
     if !v.is_object() {
         return Err(UsageError::NotAnObject);

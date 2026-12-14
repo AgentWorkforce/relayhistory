@@ -1,5 +1,6 @@
 use super::*;
 use crate::ingest::check_capture_cancelled;
+pub(super) use crate::providers::sqlite::{in_scope, sidecar};
 use anyhow::{ensure, Context};
 use std::collections::HashMap;
 const MAX_SESSIONS: usize = 100_000;
@@ -23,11 +24,6 @@ fn native_id(id: &str) -> Result<String> {
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect::<Result<Vec<_>>>()?;
     Ok(String::from_utf8(bytes)?)
-}
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 fn sidecar_safe(path: &Path, suffix: &str) -> Result<Option<PathBuf>> {
     let candidate = sidecar(path, suffix);
@@ -483,14 +479,4 @@ pub(super) fn fingerprint_inputs(roots: &ProviderRoots) -> Result<Vec<Candidate>
         }
     }
     Ok(result)
-}
-pub(super) fn in_scope(path: &Path, scope: Option<&crate::ingest::path_scope::PathScope>) -> bool {
-    scope.is_none_or(|scope| {
-        scope.paths().iter().any(|changed| {
-            path.starts_with(changed)
-                || ["-wal", "-shm", "-journal"]
-                    .iter()
-                    .any(|suffix| *changed == sidecar(path, suffix))
-        })
-    })
 }

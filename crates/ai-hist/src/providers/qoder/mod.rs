@@ -1,4 +1,5 @@
 //! Passive global Qoder CLI 1.1.x JSONL history. No agent process, authentication or model access.
+use super::acquisition::jsonl_snapshot;
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
@@ -283,17 +284,7 @@ impl ShallowSessionProvider for Provider {
     }
 }
 fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
-    let bytes = context.read(path)?;
-    let entries = format::parse(&bytes, false)?;
-    let records = entries.len() as i64;
-    // Preserve the entire trailing fragment in the stamp, without normalizing it.
-    let tail = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
-    Ok(AcquiredSession::new(
-        serde_json::json!({"entries":entries,"tail":tail}),
-        bytes.len() as i64,
-        records,
-        vec![path.into()],
-    ))
+    jsonl_snapshot(path, context, format::parse)
 }
 fn acquire(
     options: &HydrateSessionOptions,

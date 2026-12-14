@@ -75,6 +75,6 @@
       "file_edit",
       "relationship"
     ],
-    "usage_accounting": "none"
+    "usage_accounting": "per-message"
   }
 }

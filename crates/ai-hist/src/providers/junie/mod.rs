@@ -1,4 +1,5 @@
 //! Passive acquisition of Junie CLI 3110.7 session journals.
+use super::acquisition::selected;
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
@@ -74,7 +75,7 @@ impl ShallowSessionProvider for Provider {
         candidate: &Candidate,
     ) -> Result<Option<ShallowSession>> {
         let context = AcquisitionContext::new(ID, scan.provider_roots);
-        let path = storage::selected(&context, Path::new(&candidate.locator))?;
+        let path = selected(&context, Path::new(&candidate.locator), roots::identity)?;
         let capture = storage::shallow(scan, &context, &path, &self.indexes)?;
         let sid = format::string(&capture.payload, "sid")?;
         let previous: Option<ShallowSession> = if let Some(conn) = conn {

@@ -5,10 +5,6 @@ use crate::ingest::check_capture_cancelled;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 
-pub(super) fn resolve(home: &Path, use_env: bool) -> ResolvedProviderRoots {
-    resolve_with(home, use_env, |key| std::env::var_os(key))
-}
-
 pub(super) fn resolve_with(
     home: &Path,
     use_env: bool,

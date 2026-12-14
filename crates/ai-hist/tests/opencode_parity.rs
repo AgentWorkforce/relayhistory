@@ -454,7 +454,19 @@ fn full_ingest_preserves_the_earlier_session_creation_time() {
     let requests = session_requests_page(&conn, "opencode", "ses_sqlite_root", 50, None)
         .unwrap()
         .requests;
-    assert!(!requests.is_empty(), "the fixture must produce requests");
+    let usage: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let u = request.usage.as_ref().unwrap();
+            (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens,
+            )
+        })
+        .collect();
+    assert_eq!(usage, [(7, 120, 0, 9000), (9, 210, 9000, 1200)]);
     assert!(
         requests
             .iter()
@@ -1869,8 +1881,20 @@ fn make_unreadable_and_settled(path: &Path) {
             .unwrap()
             .subsec_nanos()
     ));
-    std::mem::forget(std::os::unix::net::UnixListener::bind(&staging).unwrap());
-    fs::rename(&staging, path).unwrap();
+    match std::os::unix::net::UnixListener::bind(&staging) {
+        Ok(listener) => {
+            std::mem::forget(listener);
+            fs::rename(&staging, path).unwrap();
+        }
+        // Sandboxed non-root runners can deny socket creation. The same
+        // readability and metadata assertions below must hold in either case.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(path, b"{}").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        Err(error) => panic!("bind unreadable fixture socket: {error}"),
+    }
     assert!(
         fs::read_to_string(path).is_err(),
         "the fixture must actually be unreadable or this test proves nothing"

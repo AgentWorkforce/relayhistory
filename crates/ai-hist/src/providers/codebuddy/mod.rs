@@ -1,4 +1,5 @@
 //! Passive Codebuddy native transcript acquisition; no agent or model calls.
+use super::acquisition::selected;
 use super::*;
 use crate::discover::{Candidate, DiscoveryEnv, ScanEnv, ShallowSession, ShallowSessionProvider};
 use crate::hydrate::{IngestOutcome, SelectedIngest, SelectedIngestResult};
@@ -73,7 +74,7 @@ impl ShallowSessionProvider for Provider {
         candidate: &Candidate,
     ) -> Result<Option<ShallowSession>> {
         let context = AcquisitionContext::new(ID, scan.provider_roots);
-        let path = storage::selected(&context, Path::new(&candidate.locator))?;
+        let path = selected(&context, Path::new(&candidate.locator), roots::identity)?;
         let (rows, latest, partial) = storage::shallow_rows(scan, &path)?;
         let sid = roots::identity(scan.provider_roots, &path)?;
         if let Some(conn) = conn {

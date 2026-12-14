@@ -2,10 +2,7 @@ use super::*;
 use std::collections::HashMap;
 
 pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
-    value[field]
-        .as_str()
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        .with_context(|| format!("CORTEX_INVALID_RECORD: missing/invalid {field}"))
+    file_history::blocks::string("CORTEX", value, field)
 }
 pub(super) fn time(value: &Value) -> Result<Option<i64>> {
     match &value["timestamp"] {
