@@ -6,12 +6,10 @@
 //! real transports are exercised end-to-end by `tests/session_discovery.rs`
 //! (a scripted `codex` binary and a loopback HTTP server).
 
-use super::devin_auth::{devin_auth_explicit, devin_org_id, toml_value};
-use super::devin_cloud::{
-    acquire_devin_remote_session_at, devin_session_hex, map_devin_session, DevinHttpResponse,
-    DevinTransport, UreqDevinTransport,
-};
+use super::devin_auth::{devin_auth_explicit, devin_org_id, redact_explicit_error, toml_value};
+use super::devin_cloud::{acquire_devin_remote_session_at, devin_session_hex, map_devin_session};
 use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
+use super::devin_transport::{DevinHttpResponse, DevinTransport, UreqDevinTransport};
 use super::*;
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::discover::{
@@ -1876,7 +1874,7 @@ fn send_remote_message_with_dispatches_on_the_connector() {
         !error.starts_with("INVALID_ARGUMENT:") && !error.starts_with("CONNECTOR_NOT_CONFIGURED:"),
         "{error}"
     );
-    assert!(error.contains("api.devin.ai request"), "{error}");
+    assert_eq!(error, "CONNECTOR_FAILURE: Devin API request failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -2067,11 +2065,19 @@ fn a_session_seen_locally_and_remotely_is_one_row_with_both_presences() {
 // ---------------------------------------------------------------------------
 
 fn serve_devin_listing(status: u16, body: String) -> (String, std::thread::JoinHandle<String>) {
+    serve_devin_listing_with_body(status, |_| body)
+}
+
+fn serve_devin_listing_with_body(
+    status: u16,
+    body: impl FnOnce(&str) -> String,
+) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let body = body(&url);
     let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -2085,6 +2091,23 @@ fn serve_devin_listing(status: u16, body: String) -> (String, std::thread::JoinH
             if request.windows(4).any(|window| window == b"\r\n\r\n") {
                 break;
             }
+        }
+        let header_end = request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let content_length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() - header_end < content_length {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "request body ended early");
+            request.extend_from_slice(&buffer[..count]);
         }
         write!(
             stream,
@@ -2355,4 +2378,186 @@ fn explicit_devin_listing_redacts_a_bearer_echoed_by_the_server() {
         .join()
         .unwrap()
         .contains("Authorization: Bearer cog_echo_secret"));
+}
+
+#[test]
+fn explicit_devin_errors_hide_base_urls_in_chains_and_debug() {
+    let auth = devin_auth_explicit(
+        "cog_url_secret",
+        "org-good",
+        Some("https://example.test/cog_url_secret"),
+    )
+    .unwrap();
+    for raw in [
+        anyhow::anyhow!("GET {} with {}", auth.base_url, auth.bearer).context("transport"),
+        anyhow::anyhow!(
+            "server echoed {}",
+            auth.base_url.replace(&auth.bearer, "[REDACTED]")
+        )
+        .context("HTTP 500"),
+    ] {
+        let error = redact_explicit_error(raw, &auth);
+        for rendered in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+            assert!(!rendered.contains("example.test"), "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn explicit_devin_listing_and_acquire_hide_base_url_on_request_failure() {
+    let base_url = "http://127.0.0.1:1/cog_url_secret";
+    let credential = RemoteCredential {
+        bearer: "cog_other_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some(base_url.into()),
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let conn = catalog();
+    let error = provider
+        .enumerate(&env_at(&conn, home.path()), None)
+        .err()
+        .unwrap();
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains(base_url), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+    }
+
+    for (status, body) in [
+        (422, "bad /cog_url_secret/v3/organizations/".to_string()),
+        (
+            500,
+            format!("{} http://127.0.0.1/cog_url_secret", "x".repeat(175)),
+        ),
+    ] {
+        let (url, request) = serve_devin_listing(status, body);
+        let credential = RemoteCredential {
+            bearer: "cog_other_secret".into(),
+            org_id: "org-good".into(),
+            base_url: Some(format!("{url}/cog_url_secret")),
+        };
+        let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+        let error = provider
+            .enumerate(&env_at(&conn, home.path()), None)
+            .err()
+            .unwrap();
+        let expected = if status == 422 {
+            "INVALID_ARGUMENT:"
+        } else {
+            "CONNECTOR_FAILURE:"
+        };
+        assert!(error.to_string().starts_with(expected));
+        for rendered in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+            assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        }
+        request.join().unwrap();
+    }
+
+    let (url, request) = serve_devin_listing_with_body(500, |url| {
+        format!("failed {url}/cog_url_secret with cog_other_secret")
+    });
+    let base_url = format!("{url}/cog_url_secret");
+    let credential = RemoteCredential {
+        base_url: Some(base_url.clone()),
+        ..credential
+    };
+    let provider = provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &credential).unwrap();
+    let observation = ai_hist::observations::SessionObservation {
+        key: ai_hist::observations::ObservationKey {
+            source: "devin".into(),
+            session_id: DEVIN_SESSION_ID.into(),
+            location: SessionLocation::Remote,
+            connector_id: DEVIN_CLOUD_CONNECTOR.into(),
+            connector_instance: "work".into(),
+        },
+        raw_locator: Some(format!("devin-{DEVIN_SESSION_ID}")),
+        source_stamp: Some("cloud:test".into()),
+        discovery_state: "shallow".into(),
+        access_state: "available".into(),
+        updated_ms: 1,
+        first_prompt: None,
+        last_assistant_text: None,
+    };
+    let error = provider.acquire(home.path(), &observation).err().unwrap();
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains(&base_url), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_other_secret"), "{rendered}");
+    }
+    assert!(request
+        .join()
+        .unwrap()
+        .contains("/cog_url_secret/v3/organizations/"));
+
+    // This acquire fails before an HTTP response exists, unlike the 500 case.
+    let dead_credential = RemoteCredential {
+        bearer: "cog_other_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1/cog_url_secret".into()),
+    };
+    let dead_provider =
+        provider_with(DEVIN_CLOUD_CONNECTOR, "work", None, &dead_credential).unwrap();
+    let error = dead_provider
+        .acquire(home.path(), &observation)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "CONNECTOR_FAILURE: Devin API request failed"
+    );
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_other_secret"), "{rendered}");
+    }
+}
+
+#[test]
+fn explicit_devin_send_hides_base_url_on_request_failure() {
+    let credential = RemoteCredential {
+        bearer: "cog_send_secret".into(),
+        org_id: "org-good".into(),
+        base_url: Some("http://127.0.0.1:1/cog_url_secret".into()),
+    };
+    let error = send_remote_message_with(
+        DEVIN_CLOUD_CONNECTOR,
+        DEVIN_SESSION_ID,
+        "hello",
+        &credential,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().starts_with("CONNECTOR_FAILURE:"));
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_send_secret"), "{rendered}");
+    }
+
+    let (url, request) = serve_devin_listing(422, "bad /cog_url_secret/messages".into());
+    let credential = RemoteCredential {
+        base_url: Some(format!("{url}/cog_url_secret")),
+        ..credential
+    };
+    let error = send_remote_message_with(
+        DEVIN_CLOUD_CONNECTOR,
+        DEVIN_SESSION_ID,
+        "hello",
+        &credential,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().starts_with("INVALID_ARGUMENT:"));
+    for rendered in [format!("{error:#}"), format!("{error:?}")] {
+        assert!(!rendered.contains("cog_url_secret"), "{rendered}");
+        assert!(!rendered.contains("cog_send_secret"), "{rendered}");
+    }
+    let request = request.join().unwrap();
+    assert!(request.starts_with("POST "));
+    assert!(request.contains("\"message\":\"hello\""));
 }

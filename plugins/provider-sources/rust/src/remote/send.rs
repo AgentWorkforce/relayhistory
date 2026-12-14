@@ -10,8 +10,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::devin_auth::{devin_auth_explicit, devin_config_path, devin_credentials_path};
-use super::devin_cloud::UreqDevinTransport;
-use super::devin_send::{send_devin_session_message, send_devin_session_message_at};
+use super::devin_send::{send_devin_session_message_at, send_devin_session_message_explicit};
+use super::devin_transport::UreqDevinTransport;
 use super::DEVIN_CLOUD_CONNECTOR;
 
 /// Post `message` into the remote session `session_id` belongs to, through
@@ -72,7 +72,7 @@ pub fn send_remote_message_with(
     credential: &RemoteCredential,
 ) -> Result<()> {
     match connector {
-        DEVIN_CLOUD_CONNECTOR => send_devin_session_message(
+        DEVIN_CLOUD_CONNECTOR => send_devin_session_message_explicit(
             &devin_auth_explicit(
                 &credential.bearer,
                 &credential.org_id,

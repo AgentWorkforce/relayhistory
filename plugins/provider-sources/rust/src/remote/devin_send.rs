@@ -6,8 +6,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use super::devin_auth::{devin_auth, DevinAuth};
-use super::devin_cloud::{devin_session_hex, ensure_devin_status, DevinTransport};
+use super::devin_auth::{devin_auth, redact_explicit_error, DevinAuth};
+use super::devin_cloud::{devin_session_hex, ensure_devin_status};
+use super::devin_transport::DevinTransport;
 
 /// Post one message into a remote Devin session. A suspended session resumes.
 pub(super) fn send_devin_session_message_at(
@@ -30,18 +31,44 @@ pub(super) fn send_devin_session_message(
     message: &str,
     transport: &dyn DevinTransport,
 ) -> Result<()> {
+    send_devin_session_message_inner(auth, session_id, message, transport, false)
+}
+
+pub(super) fn send_devin_session_message_explicit(
+    auth: &DevinAuth,
+    session_id: &str,
+    message: &str,
+    transport: &dyn DevinTransport,
+) -> Result<()> {
+    send_devin_session_message_inner(auth, session_id, message, transport, true)
+        .map_err(|error| redact_explicit_error(error, auth))
+}
+
+fn send_devin_session_message_inner(
+    auth: &DevinAuth,
+    session_id: &str,
+    message: &str,
+    transport: &dyn DevinTransport,
+    explicit: bool,
+) -> Result<()> {
     let hex = validate_send_args(session_id, message)?;
     let url = format!(
         "{}/v3/organizations/{}/sessions/devin-{hex}/messages",
         auth.base_url, auth.org_id,
     );
     let body = json!({ "message": message });
-    let response = transport.post(&url, &auth.bearer, &body)?;
+    let response = transport.post(&url, &auth.bearer, &body).map_err(|error| {
+        if explicit {
+            anyhow::anyhow!("CONNECTOR_FAILURE: Devin API request failed")
+        } else {
+            error
+        }
+    })?;
     ensure_devin_status(
         "Devin session message",
         "ManageOrgSessions",
         response.status,
-        &response.body,
+        if explicit { "" } else { &response.body },
         &auth.bearer,
     )
 }
