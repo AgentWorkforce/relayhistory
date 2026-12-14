@@ -13,8 +13,8 @@
 //! - the fixture-corpus registry test reads `fixtures`.
 //!
 //! Provider-owned shards generate registration. New providers supply snapshot,
-//! full-sync, roots, generation and accounting hooks under `src/providers/`;
-//! legacy parser phases remain intact. See `docs/provider-intake.md`.
+//! full-sync, roots, generation and accounting hooks under `src/providers/`.
+//! Every local sweep uses a `ProviderAdapter`. See `docs/provider-intake.md`.
 //! Out-of-tree Rust/JS source plugins remain separate from admitted built-ins.
 
 use crate::discover::{ShallowSessionProvider, SourceExemption};

@@ -4,7 +4,6 @@
   "variant": "Codex",
   "order": 1,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "codex",
@@ -417,6 +416,10 @@
     "usage_accounting": "cumulative-delta"
   },
   "capture": [
+    {
+      "evidence": "Rollouts and usage",
+      "coverage": "Active, archived and compressed rollouts retain messages, tool calls, thread relationships and cumulative token counts. A complete rollout takes precedence over SQLite for the same thread."
+    },
     {
       "evidence": "Rollout",
       "coverage": "Existing rollout fixtures retain primary parsing and snapshots."

@@ -2,8 +2,10 @@
 #[cfg(test)]
 mod tests;
 mod usage;
+use super::{ProviderAdapter, Sweep};
 use crate::discover::OpencodeProvider;
 use crate::hydrate;
+use crate::ingest::opencode_sweep;
 use crate::sources::catalog::*;
 
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
@@ -40,4 +42,9 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
         splits_requests: false,
     }),
 };
-pub(crate) const ADAPTER: Option<super::ProviderAdapter> = None;
+pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
+    Sweep::Parser(|ctx, _| {
+        opencode_sweep::sync_opencode_sources(ctx.conn, ctx.state, ctx.roots, ctx.repairs)
+    }),
+    |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
+));

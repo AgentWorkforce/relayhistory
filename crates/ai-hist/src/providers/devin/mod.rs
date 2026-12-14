@@ -1,4 +1,4 @@
-use super::{with_coverage, ProviderAdapter};
+use super::{ProviderAdapter, Sweep};
 use crate::discover::DevinProvider;
 use crate::hydrate;
 use crate::ingest::{devin::sync_devin_db, output};
@@ -23,13 +23,12 @@ pub(crate) const METADATA: super::ProviderMetadata = super::ProviderMetadata {
     usage: None,
 };
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter::with_parser(
-    |ctx| {
-        let root = &ctx.roots.devin;
-        let pass = with_coverage(|c| sync_devin_db(ctx.conn, ctx.state, root, ctx.repairs, c))?;
-        if pass.inserted > 0 {
-            output::note(format_args!("  [devin] +{} rows", pass.inserted));
+    Sweep::Parser(|ctx, coverage| {
+        let inserted = sync_devin_db(ctx.conn, ctx.state, &ctx.roots.devin, ctx.repairs, coverage)?;
+        if inserted > 0 {
+            output::note(format_args!("  [devin] +{inserted} rows"));
         }
-        Ok(pass)
-    },
+        Ok(inserted)
+    }),
     |roots| super::discovery_watch_roots(&LOCAL_SOURCE, roots),
 ));

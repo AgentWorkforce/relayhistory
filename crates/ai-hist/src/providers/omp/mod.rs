@@ -47,7 +47,7 @@ const GENERATION: &str = "omp_v3_4";
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: GENERATION,
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: |home, use_env| roots::resolve(home, use_env),
     watch_roots: |r| {
         r.for_provider(ID)

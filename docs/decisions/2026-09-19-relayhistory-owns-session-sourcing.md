@@ -188,7 +188,13 @@ Generated from provider-owned acquisition records; these cells describe fixture-
 
 | Provider | Evidence | Coverage / limitations |
 | --- | --- | --- |
+| claude | Requests and subagents | Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available. |
+| codex | Rollouts and usage | Active, archived and compressed rollouts retain messages, tool calls, thread relationships and cumulative token counts. A complete rollout takes precedence over SQLite for the same thread. |
+| codex | Rollout | Existing rollout fixtures retain primary parsing and snapshots. |
+| codex | SQLite thread history | The SQLite pair can live under CODEX_SQLITE_HOME while rollouts remain under CODEX_HOME. Synthetic cases cover pruned, primary, truncated, legacy, child, and archived threads; native items, tools, edits, markers, and cumulative token total. |
+| cursor | Transcripts and chat stores | Transcripts capture prompts, assistant messages and tool calls. Subagent paths identify parent sessions. Chat stores supply conversations without transcripts. Usage accounting is unavailable. |
 | grok | Sessions and usage | Transcripts and updates capture tools, file changes and delegation. The unified log supplies per-inference usage for covered sessions and deduplicates repeated rows. |
+| opencode | SQLite and legacy JSON | Both layouts retain messages, tool outcomes and parent session IDs. SQLite assistant messages include model and token data when present. |
 | muse | Runs and delegation | Resumed runs retain tool outcomes and per-step usage. Nested subagent logs link to their parents without creating standalone catalog entries. |
 | devin | SQLite sessions | Visible sessions retain messages, tool states and summary markers. Hidden sessions and malformed messages are skipped. Usage accounting is unavailable. |
 | pi | Messages and identity | v3 full persisted tree, native custom session and entry IDs, user/assistant/thinking/tool content, parentId and observed timestamps; v1/v2 rejected with diagnostic; duplicate native IDs at distinct live paths rejected. |

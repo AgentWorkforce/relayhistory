@@ -24,7 +24,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "test_fixture_v1",
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: |home, use_env| {
         vec![resolve_root(
             home,

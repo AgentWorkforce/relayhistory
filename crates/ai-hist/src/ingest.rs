@@ -1806,31 +1806,9 @@ pub(crate) fn source_watch_roots(
     source: &str,
     provider_roots: &crate::ProviderRoots,
 ) -> Vec<discover::WatchRoot> {
-    if let Some(adapter) = crate::providers::adapter(source) {
-        return merge_watch_roots((adapter.watch_roots)(provider_roots));
-    }
-    let mut roots = discover::provider_watch_roots(source, provider_roots);
-    match source {
-        "claude" => roots.push(discover::WatchRoot::file(
-            provider_roots.claude.join("history.jsonl"),
-        )),
-        "codex" => {
-            roots.push(discover::WatchRoot::file(
-                provider_roots.codex.join("history.jsonl"),
-            ));
-            // A rename moves only the thread-name index.
-            roots.push(discover::WatchRoot::file(
-                codex_thread_names::session_index_path(&provider_roots.codex),
-            ));
-        }
-        // Grok's per-inference usage log sits outside the sessions tree, so
-        // an append to it is watched as the one file it is.
-        "grok" => roots.push(discover::WatchRoot::file(grok_unified_log_path(
-            &provider_roots.grok,
-        ))),
-        _ => {}
-    }
-    merge_watch_roots(roots)
+    crate::providers::sweep_adapter(source)
+        .map(|adapter| merge_watch_roots((adapter.watch_roots)(provider_roots)))
+        .unwrap_or_default()
 }
 
 /// One entry per path, at the widest depth any claim asked for.

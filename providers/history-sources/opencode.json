@@ -4,7 +4,6 @@
   "variant": "OpenCode",
   "order": 4,
   "aliases": [],
-  "legacy": true,
   "fixtures": [
     {
       "source": "opencode",
@@ -65,6 +64,12 @@
       "files": [
         "opencode/legacy-json-user-turn-blocks"
       ]
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "SQLite and legacy JSON",
+      "coverage": "Both layouts retain messages, tool outcomes and parent session IDs. SQLite assistant messages include model and token data when present."
     }
   ],
   "population": {

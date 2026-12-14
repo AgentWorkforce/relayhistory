@@ -1108,7 +1108,7 @@ mod tests {
     #[test]
     fn the_opencode_root_admits_only_its_stores() {
         let home = PathBuf::from("/home/u");
-        let roots = crate::discover::provider_watch_roots(
+        let roots = crate::ingest::source_watch_roots(
             "opencode",
             &crate::ProviderRoots::from_home(home.clone(), home.join("my-opencode.sqlite")),
         );
@@ -1151,7 +1151,7 @@ mod tests {
     fn the_opencode_filter_matches_the_configured_name_exactly() {
         let home = PathBuf::from("/home/u");
         let mut roots_for = crate::ProviderRoots::from_home(home.clone(), home.join("state-wal"));
-        let roots = crate::discover::provider_watch_roots("opencode", &roots_for);
+        let roots = crate::ingest::source_watch_roots("opencode", &roots_for);
         for store in ["state-wal", "state-wal-wal", "state-wal-shm", "opencode.db"] {
             assert!(
                 event_matches_roots(&home.join(store), &roots),
@@ -1162,7 +1162,7 @@ mod tests {
 
         roots_for.opencode_db = home.join("pinned.db");
         roots_for.opencode_db_pinned = true;
-        let pinned = crate::discover::provider_watch_roots("opencode", &roots_for);
+        let pinned = crate::ingest::source_watch_roots("opencode", &roots_for);
         for store in ["pinned.db", "pinned.db-wal", "pinned.db-journal"] {
             assert!(
                 event_matches_roots(&home.join(store), &pinned),
@@ -1184,7 +1184,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let home = PathBuf::from("/home/u");
         let name = std::ffi::OsStr::from_bytes(b"open\xffcode.db");
-        let roots = crate::discover::provider_watch_roots(
+        let roots = crate::ingest::source_watch_roots(
             "opencode",
             &crate::ProviderRoots::from_home(home.clone(), home.join(name)),
         );

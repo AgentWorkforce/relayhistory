@@ -4905,14 +4905,14 @@ fn claude_discovery_ignores_the_opencode_wrapper_transcripts_root() {
 
     let roots =
         crate::ProviderRoots::from_home(home.path().to_path_buf(), home.path().join("opencode.db"));
-    let watched: Vec<PathBuf> = provider_watch_roots("claude", &roots)
+    let watched: Vec<PathBuf> = crate::ingest::source_watch_roots("claude", &roots)
         .into_iter()
         .map(|root| root.path)
         .collect();
     assert_eq!(
         watched,
-        vec![home.path().join(".claude/projects")],
-        "Claude watches only <claude root>/projects; transcripts/ is excluded on \
+        vec![roots.claude.join("history.jsonl"), roots.claude.join("projects")],
+        "Claude watches its history file and projects tree. transcripts/ is excluded on \
          purpose (#208, see the claude bullet in docs/session-catalog.md)"
     );
 }

@@ -38,7 +38,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
 pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     generation: "codebuddy_jsonl_v1",
     acquire,
-    sweep,
+    sweep: super::Sweep::Snapshot(sweep),
     resolve_roots: roots::resolve,
     watch_roots: |r| {
         r.for_provider(ID)

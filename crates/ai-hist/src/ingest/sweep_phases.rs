@@ -15,7 +15,7 @@
 //! last sweep that ran them left it.
 
 use super::*;
-use crate::providers::{sweep_adapter, SweepContext};
+use crate::providers::{sweep_adapter, Sweep, SweepContext};
 
 pub(crate) mod lifecycle;
 
@@ -184,9 +184,6 @@ pub(super) fn note_total(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-const SWEEP_PHASE_SOURCES: &[&str] = &["claude", "codex", "cursor", "opencode"];
-
 /// One sweep's per-source phases and the state they share. Each phase
 /// reports its own outcome through `report`, checkpoints `state` when it
 /// advanced it, and adds what it inserted to `inserted`.
@@ -232,145 +229,45 @@ impl SweepPhases<'_, '_> {
     }
 
     fn run_source(&mut self, source: &'static str, scope: &SweepScope) -> Result<()> {
-        match source {
-            "claude" => return self.claude(scope),
-            "codex" => return self.codex(scope),
-            "cursor" => return self.cursor(scope),
-            "opencode" => return self.opencode(),
-            _ => {}
-        }
         let Some(adapter) = sweep_adapter(source) else {
             return Ok(());
         };
-        if adapter.uses_catalog_parser() {
-            capture_progress(source, 0, None);
-        }
-        check_capture_cancelled()?;
-        let result = (adapter.sweep)(SweepContext {
+        let paths = scope.paths();
+        let ctx = SweepContext {
             conn: self.conn,
             state: self.state,
             roots: self.roots,
             repairs: self.repairs,
-            paths: scope.paths(),
-        });
-        if result.as_ref().is_ok_and(|pass| pass.unread > 0) {
-            self.coverage.note_unread();
-        }
-        self.counted(source, result.map(|pass| pass.inserted));
+            paths,
+        };
+        let result = match adapter.sweep {
+            Sweep::Snapshot(run) => {
+                check_capture_cancelled()?;
+                run(ctx).map(|pass| {
+                    if pass.unread > 0 {
+                        self.coverage.note_unread();
+                    }
+                    pass.inserted
+                })
+            }
+            Sweep::Parser(run) => {
+                capture_progress(source, 0, None);
+                check_capture_cancelled()?;
+                run(ctx, self.coverage)
+            }
+            // Each phase owns its progress, cancellation and checkpoint boundary.
+            Sweep::Phased(run) => return run(self, paths),
+        };
+        self.counted(source, result);
         Ok(())
     }
 
     /// Count a phase that returns rows inserted, checkpointing its state.
-    fn counted(&mut self, source: &str, result: Result<usize>) {
+    pub(super) fn counted(&mut self, source: &str, result: Result<usize>) {
         if let Some(inserted) = self.report.capture(source, result) {
             self.inserted += inserted;
             self.checkpoints.save(self.state);
         }
-    }
-
-    fn claude(&mut self, scope: &SweepScope) -> Result<()> {
-        let history_path = self.roots.claude.join("history.jsonl");
-        // One file. A transcript tick does not open it; the backstop does.
-        if super::path_scope::file_in_scope(scope.paths(), &history_path) {
-            capture_progress("claude-history", 0, None);
-            check_capture_cancelled()?;
-            let checkpoints = &mut *self.checkpoints;
-            let history = sync_jsonl_incremental(
-                self.conn,
-                self.state,
-                "claude",
-                &history_path,
-                parse_claude_line,
-                &mut |in_progress| checkpoints.save(in_progress),
-            );
-            self.counted("claude", history);
-        }
-        capture_progress("claude", 0, None);
-        check_capture_cancelled()?;
-        // A full walk reads the unchanged-file evidence keys once. A
-        // path-scoped tick keeps the point probe. Drop disarms the walk,
-        // including when it unwinds.
-        let projects = self.roots.claude.join("projects");
-        let _guard = super::evidence_probe::Guard::arm_when_full(
-            self.conn,
-            scope.paths(),
-            std::slice::from_ref(&projects),
-        );
-        let metadata = sync_claude_session_metadata_with_repairs_and_coverage(
-            self.conn,
-            self.state,
-            &self.roots.claude.join("projects"),
-            self.repairs,
-            self.coverage,
-            scope.paths(),
-        );
-        if self.report.capture("claude-metadata", metadata).is_some() {
-            self.checkpoints.save(self.state);
-        }
-        Ok(())
-    }
-
-    fn codex(&mut self, scope: &SweepScope) -> Result<()> {
-        capture_progress("codex", 0, None);
-        check_capture_cancelled()?;
-        let result = sync_codex_with_repairs_and_coverage(
-            self.conn,
-            self.state,
-            self.roots,
-            self.repairs,
-            self.coverage,
-            scope.paths(),
-        );
-        self.counted("codex", result);
-        Ok(())
-    }
-
-    fn cursor(&mut self, scope: &SweepScope) -> Result<()> {
-        capture_progress("cursor", 0, None);
-        check_capture_cancelled()?;
-        let projects = self.roots.home.join(".cursor/projects");
-        let result = sync_cursor_in(
-            self.conn,
-            self.state,
-            &projects,
-            self.coverage,
-            scope.paths(),
-        )
-        .and_then(|transcripts| {
-            // Chats Cursor kept only in its own chat store, after the
-            // transcripts so a chat that has both is read from its transcript.
-            super::cursor_store::sync_chat_stores_in(
-                self.conn,
-                self.state,
-                &self.roots.home,
-                self.coverage,
-                scope.paths(),
-            )
-            .map(|stores| transcripts + stores)
-        })
-        .and_then(|read| {
-            // Conversations the Cursor editor kept only in its own database,
-            // last: a transcript or a chat store reads a composer first.
-            super::cursor_store::editor::sync_editor_composers_in(
-                self.conn,
-                self.state,
-                &self.roots.home,
-                self.coverage,
-                scope.paths(),
-            )
-            .map(|composers| read + composers)
-        });
-        self.counted("cursor", result);
-        Ok(())
-    }
-
-    fn opencode(&mut self) -> Result<()> {
-        capture_progress("opencode", 0, None);
-        check_capture_cancelled()?;
-        let result =
-            opencode_sweep::sync_opencode_sources(self.conn, self.state, self.roots, self.repairs);
-        self.counted("opencode", result);
-        Ok(())
     }
 }
 
@@ -408,13 +305,10 @@ mod tests {
         for source in crate::store::SOURCE_CHOICES {
             // Capy transcripts are uploaded to hosted History. This computer
             // has no files for a sweep to read.
-            if *source == "capy" {
-                continue;
-            }
-            assert_ne!(
-                SWEEP_PHASE_SOURCES.contains(source),
+            assert_eq!(
                 sweep_adapter(source).is_some(),
-                "{source} must have exactly one sweep phase"
+                *source != "capy",
+                "unexpected sweep registration for {source}"
             );
         }
     }
@@ -495,6 +389,64 @@ mod tests {
             codex_log,
             conn,
         }
+    }
+
+    #[test]
+    fn claude_history_is_checkpointed_before_metadata_can_be_cancelled() {
+        use std::{cell::RefCell, rc::Rc};
+        let f = fixture();
+        let scope = SweepScope::only(["claude"]);
+        let progress = Rc::new(RefCell::new(Vec::new()));
+        let observed = progress.clone();
+        let stop = progress.clone();
+        let error = with_capture_observer(
+            move |p| observed.borrow_mut().push(p.source),
+            || {
+                with_capture_stop(
+                    move || stop.borrow().last().is_some_and(|s| s == "claude"),
+                    || sync_basic(&f.conn, &f.db, &f.roots, true, &scope),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.is::<CaptureCancelled>());
+        assert_eq!(*progress.borrow(), ["claude-history", "claude"]);
+        assert_eq!(history_rows(&f.conn, "claude"), 1);
+        assert_eq!(
+            stored_state(&f.db)["claude"]["offset"],
+            fs::metadata(f.claude_log).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn claude_reports_history_and_metadata_failures_independently() {
+        let f = fixture();
+        // Make the log unreadable and the transcript cursor lookup fail.
+        fs::remove_file(&f.claude_log).unwrap();
+        fs::create_dir(&f.claude_log).unwrap();
+        fs::create_dir(f.roots.claude.join("projects")).unwrap();
+        f.conn
+            .execute_batch("DROP TABLE transcript_cursors")
+            .unwrap();
+        let mut report = SyncSourceReport::new(&f.db);
+        let path = f.db.with_file_name(".sync-state.json");
+        let mut state = Map::new();
+        let mut checkpoints = SweepCheckpoints::new(&path, &state, None);
+        SweepPhases {
+            conn: &f.conn,
+            state: &mut state,
+            roots: &f.roots,
+            repairs: &SweepRepairs::default(),
+            coverage: &mut SweepCoverage::default(),
+            report: &mut report,
+            checkpoints: &mut checkpoints,
+            inserted: 0,
+        }
+        .run_source("claude", &SweepScope::everything())
+        .unwrap();
+        assert_eq!(report.succeeded, 0);
+        let keys: Vec<_> = report.failures.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(keys, ["claude", "claude-metadata"]);
     }
 
     /// A scoped sweep reads its sources and nothing else, and leaves every

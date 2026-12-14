@@ -1,7 +1,7 @@
 //! Internal admission seam for provider-owned acquisition. No runtime loading.
 use crate::discover::WatchRoot;
 use crate::hydrate::HydrateSessionOptions;
-use crate::sources::catalog::{local_source, Discovery, LocalSource};
+use crate::sources::catalog::{Discovery, LocalSource};
 use crate::{MessageIdOrigin, NormalizedUsage, ProviderRoots, UsageAccounting, UsageError};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -50,6 +50,17 @@ pub(crate) struct UsageRegistration {
     pub splits_requests: bool,
 }
 
+/// Snapshot readers return coverage counts. Catalog parsers also record
+/// individual sessions rederived from byte zero in the live coverage tracker.
+#[derive(Clone, Copy)]
+pub(super) enum Sweep {
+    Snapshot(fn(SweepContext<'_>) -> Result<SweepResult>),
+    Parser(fn(SweepContext<'_>, &mut super::SweepCoverage) -> Result<usize>),
+    Phased(
+        fn(&mut super::SweepPhases<'_, '_>, Option<&super::path_scope::PathScope>) -> Result<()>,
+    ),
+}
+
 /// All registered sweeps share one dispatch and checkpoint contract.
 #[derive(Clone, Copy)]
 pub(crate) struct ProviderAdapter {
@@ -61,22 +72,19 @@ pub(crate) struct ProviderAdapter {
     /// Resolved exactly once when ProviderRoots is constructed.
     pub resolve_roots: fn(&Path, bool) -> ResolvedProviderRoots,
     /// Full or source-scoped sync. Writes only through the existing store APIs.
-    pub sweep: fn(SweepContext<'_>) -> Result<SweepResult>,
+    pub(super) sweep: Sweep,
     /// Watch roots using the same root resolver as discovery/acquisition.
     pub watch_roots: fn(&ProviderRoots) -> Vec<WatchRoot>,
 }
 
 impl ProviderAdapter {
     pub(crate) fn uses_catalog_parser(&self) -> bool {
-        self.generation.is_empty()
+        !matches!(self.sweep, Sweep::Snapshot(_))
     }
 
-    /// An empty generation keeps the catalog parser's native snapshots, frozen
-    /// root fields and repair policy. Only adapter-owned snapshots use acquire.
-    const fn with_parser(
-        sweep: fn(SweepContext<'_>) -> Result<SweepResult>,
-        watch_roots: fn(&ProviderRoots) -> Vec<WatchRoot>,
-    ) -> Self {
+    /// Catalog parsers keep their native snapshots, frozen root fields and
+    /// repair policy. Only adapter-owned snapshots use acquire.
+    const fn with_parser(sweep: Sweep, watch_roots: fn(&ProviderRoots) -> Vec<WatchRoot>) -> Self {
         Self {
             generation: "",
             acquire: |_, _, _| anyhow::bail!("session uses its catalog parser"),
@@ -122,16 +130,6 @@ pub(crate) struct SweepResult {
     pub inserted: usize,
     /// Partial per-file failure forbids caching a complete-source fingerprint.
     pub unread: u64,
-}
-// Keep the private ingest coverage tracker behind the adapter boundary.
-fn with_coverage(
-    read: impl FnOnce(&mut super::SweepCoverage) -> Result<usize>,
-) -> Result<SweepResult> {
-    let mut coverage = super::SweepCoverage::default();
-    Ok(SweepResult {
-        inserted: read(&mut coverage)?,
-        unread: coverage.unread,
-    })
 }
 
 struct Registration {
@@ -249,16 +247,6 @@ pub(crate) fn resolve_roots(home: &Path, use_env: bool) -> ProviderRootMaps {
     (paths, defaults, errors)
 }
 
-pub(crate) fn legacy_watch_roots(source: &str, roots: &ProviderRoots) -> Vec<WatchRoot> {
-    if source == "codex" {
-        return codex::watch_roots(&roots.codex, roots.codex_sqlite_root());
-    }
-    if let Some(adapter) = sweep_adapter(source) {
-        return (adapter.watch_roots)(roots);
-    }
-    local_source(source).map_or_else(Vec::new, |local| discovery_watch_roots(local, roots))
-}
-
 fn discovery_watch_roots(local: &LocalSource, roots: &ProviderRoots) -> Vec<WatchRoot> {
     let Discovery::Provider(build) = local.discovery;
     crate::discover::watch_roots(
@@ -287,11 +275,22 @@ pub(crate) fn generation_changed(source: &str, previous: Option<&str>) -> bool {
 #[test]
 fn catalog_parser_sweeps_watch_the_frozen_roots_and_sidecars() {
     use super::source_watch_roots;
-    let r = ProviderRoots::from_home("home".into(), "db".into());
+    let r = ProviderRoots::from_home("home".into(), "db".into())
+        .with_codex_sqlite_home("sqlite".into());
     let watches = |id| source_watch_roots(id, &r);
     let log = WatchRoot::file(r.grok.join("logs/unified.jsonl"));
     let sessions = WatchRoot::tree(r.grok.join("sessions"));
     let exports = WatchRoot::directory(r.devin.join("transcripts"));
+    assert_eq!(
+        watches("codex"),
+        [
+            WatchRoot::tree(r.codex.join("archived_sessions")),
+            WatchRoot::file(r.codex.join("history.jsonl")),
+            WatchRoot::file(r.codex.join("session_index.jsonl")),
+            WatchRoot::tree(r.codex.join("sessions")),
+            WatchRoot::directory_of("sqlite", crate::discover::WatchEntries::CodexStores),
+        ]
+    );
     assert_eq!(watches("grok"), [log, sessions]);
     assert_eq!(watches("muse"), [WatchRoot::tree(&r.muse)]);
     assert_eq!(watches("devin"), [WatchRoot::directory(&r.devin), exports]);

@@ -225,9 +225,97 @@ source without deciding which one fails the test.
 
 | Fixture | Recorded behavior |
 | --- | --- |
+| claude/simple-turn | one user turn and one complete assistant turn with full usage, preceded by a `permission-mode` control record |
+| claude/multi-block-turn | four assistant records share one `message.id` and one `requestId`; only the first carries the usage payload |
+| claude/multi-block-turn-no-request-id | assistant records omit `requestId` but share one `message.id`, which is the fallback request identity |
+| claude/padded-request-id | two request ids differ only by surrounding whitespace and must remain distinct grouping keys |
+| claude/multi-record-request | two assistant records copy one request's usage, which prompt attribution must charge exactly once |
+| claude/multi-record-bad-copy | one request has a readable usage copy and an unreadable sibling, so its measurement is disputed |
+| claude/multi-record-broken-sibling | one request record has broken ancestry while a sibling establishes both ownership and usage |
+| claude/interleaved-turns | two assistant messages interleave their blocks instead of arriving contiguously |
+| claude/incomplete-then-complete | a complete assistant message is followed by an in-progress one (`stop_reason: null`) |
+| claude/files-touched | two Read tool uses and a Grep in one assistant message — three calls, no file mutated |
+| claude/retry-loop | the same Bash command is retried four times, every attempt returning `is_error: true` |
+| claude/consecutive-failures | three different tools fail back to back, each with its own errored tool_result |
+| claude/edit-revert | an Edit is applied and then reverted; tool_results carry pre/post file hashes |
+| claude/missing-output-tokens | usage carries `input_tokens` only — `output_tokens` is absent, which is not the same as zero |
+| claude/user-turn-blocks | user records carrying tool_result blocks of very different sizes, one of them errored |
+| claude/compact-boundary | a `system` record with `subtype: compact_boundary` splits the transcript |
+| claude/sidechain-turn | every record is `isSidechain: true` in a primary `<session>.jsonl` — inline Task traffic, still its session's transcript |
+| claude/sidechain-leading-then-main | sidechain records precede the first main-chain record in the same file |
+| claude/nested-subagent | a subagent spawns a subagent, in one file, joined by `agentId` |
+| claude/system-subagent-notification | a `system`/`subagent_completed` record reports a child session id the transcript never contains |
+| claude/task-notification | Task tool notifications arrive as their own records |
+| claude/slash-command-triad | a slash command expands into a `<command-name>`/`<command-message>`/`<command-args>` triad of user records |
+| claude/replacement-meta | edit metadata only reaches the log on the tool_result, not on the tool_use |
+| claude/oversized-bash-output | an 80 KB Bash tool_result — the byte size is the fact, and no record is pretty-printed |
+| claude/resume-marker | the first user record is a `/resume <sessionId>` marker naming the prior session |
+| claude/parent-chain-out-of-order | records arrive out of `parentUuid` order, so turn grouping cannot rely on file order |
+| claude/parent-chain-interrupt-resume | an interrupted turn is resumed, and both halves hang off the same parent record |
+| claude/original-session | the root transcript that the fork and continuation fixtures point back at |
+| claude/cross-file-parent-reconciliation | a continuation whose first record's `parentUuid` only exists in the other file — the link is cross-file, not in-file |
+| claude/explicit-continuation-reconciliation | a continuation that states `continuedFromSessionId` on the record itself |
+| claude/fork-reconciliation | two transcripts share one source session id: a fork, not a continuation |
+| claude/inherited-history-fork | a forked transcript named after its own session opens with a copy of its origin's records under the origin's `sessionId` |
+| claude/settings-reference | burn's Claude settings input that sets the Bash output cap; relayhistory reads no settings file, so it is kept for provenance only |
+| claude/summary-record | a `type: "summary"` record with a `leafUuid` between two ordinary turns |
+| claude/system-reminder | `<system-reminder>` blocks injected into user content, as a block of their own, inline in a string prompt, and alone on an `isMeta` record |
+| claude/hook-and-passthrough | a `<user-prompt-submit-hook>` row flagged `isMeta`, a `<bash-input>` / `<bash-stdout>` pass-through pair, and a bare `isMeta` bookkeeping row between two prompts |
+| claude/sidecar-subagent | a subagent transcript in `<sessionId>/subagents/agent-<id>.jsonl` with its `agent-<id>.meta.json` sidecar, carrying the PARENT's sessionId |
+| claude/nested-sidecars | two `subagents/` sidecars whose meta files name no model: `a1` spawned from the main transcript, `a2` spawned by a tool use inside `a1` (`spawnDepth` 2); the spawn results carry `toolUseResult.agentId` on the record |
+| codex/simple-turn | one turn: `session_meta`, `turn_context`, `task_started`, a null `token_count`, a populated one, `task_complete` |
+| codex/multi-turn | two turns in one rollout, each with its own cumulative `total_token_usage` |
+| codex/with-tool-call | function calls and their outputs as `response_item` records |
+| codex/with-spawn-agent | a `spawn_agent` function call: delegation stated in the tool call, not in session metadata |
+| codex/compaction | a `compacted` record with `replacement_history`, followed by `context_compacted` and a fresh turn |
+| codex/compaction-usage-only | burn's `compaction.jsonl` with its session id renamed so it does not collide with this corpus's `compaction.jsonl`, which adds message records: two turns either side of a `compacted` record whose only usage evidence is their cumulative `token_count`s, with no assistant message |
+| codex/session-meta-relationships | `sourceSessionId` / `forkSessionId` / `continuedFromSessionId` on a repeated `session_meta` |
+| codex/user-turn-blocks | user input arriving as `response_item` message blocks rather than `event_msg` |
+| codex/oversized-shell-output | an 80 KB shell function-call output |
+| codex/parent-thread-id | a subagent rollout naming its root through `parent_thread_id` plus `thread_source: subagent` |
+| codex/archived-session | a rollout under `~/.codex/archived_sessions/`, the second codex discovery root |
+| codex/compressed-rollout | the `multi-turn` rollout as Codex stores a finished one, zstd-compressed to `rollout-….jsonl.zst` |
+| codex/counter-regressed | a cached-input counter grows faster than total input, making the cumulative delta unnormalizable |
+| codex/counter-negative | a cumulative snapshot contains a negative input counter that must be preserved and refused |
+| codex/counter-fractional | a cumulative snapshot contains a fractional output counter that must be preserved and refused |
+| codex/counter-above-i64 | a valid cumulative counter exceeds `i64::MAX` and must survive parsing as a `u64` |
+| codex/counter-recovers | an unreadable cumulative snapshot is superseded by a later valid snapshot for the same waiting turn |
+| codex/counter-unusable-then-new-turn | a later advancing delta covers an earlier unreadable snapshot and clears only refusals in that span |
+| codex/reasoning-then-unreadable | a reasoning row waits through an unreadable snapshot before a valid delta measures the turn |
+| codex/refusal-across-baseline-reinstall | a refusal predating a cumulative-baseline reinstall must not be cleared by a later delta |
+| codex/refusal-overwritten-after-reinstall | two refusals for one turn straddle a baseline reinstall and remain tied to their own generations |
+| codex/resume-baseline-corrupt | a resumed rollout starts with an unreadable baseline, so carried-over totals cannot become one request's delta |
+| codex/two-unreadable-turns | two unrecovered turns each retain their own unreadable usage refusal |
+| codex/one-request-three-rows | one API call written as reasoning, a tool call and a message is one request, not three |
+| codex/recovered-span-covers-two-turns | a readable snapshot recovers a span an unreadable one left open, so its delta measures both turns as one request |
+| codex/context-wrapper | an `<environment_context>` wrapper the app injects as a user `response_item` ahead of the human's mirrored turn |
+| codex/two-requests-one-turn | a tool loop makes two API calls inside one turn_id, so the turn is not the request |
+| codex/fork-human | a human fork (`forked_from_id`, `thread_source: user`) whose rollout replays the parent's `session_meta`, both turns and their cumulative `token_count` before its own turn |
+| codex/fork-paginated | a Codex 0.144 human fork (`history_mode: paginated`) whose rollout copies both parent turns and their cumulative `token_count` straight after its own `session_meta`, without the parent's |
+| codex/fork-subagent | a spawned subagent naming its parent in `source.subagent.thread_spawn.parent_thread_id`, replaying the parent's open turn (with a tool call) and starting its own turn in the thread id's own millisecond |
+| codex/subagent-unpaginated | a Codex 0.95 subagent spawned without fork mode (`source.subagent.thread_spawn.parent_thread_id`, no `history_mode`): it copies no parent history, persists no `task_started`, and its `turn_context` carries no `turn_id`, so nothing orders its own turn against the spawn |
+| codex/guardian-review | a Codex 0.150+ `thread_source: guardian_review` rollout with `parent_thread_id` that opens on a `compaction` item rather than a replay |
+| codex/sqlite-pruned-all-items | A pruned paginated rollout leaves every native item type, a failed command and a turn error in paired SQLite stores. |
+| codex/sqlite-rollout-primary | A complete rollout is primary even when SQLite contains conflicting text for the same thread. |
+| codex/sqlite-truncated-rollout | A truncated rollout overlaps one native user item with SQLite, which supplies the missing assistant item once. |
+| codex/sqlite-legacy-no-items | A legacy thread has no paginated items and is excluded from SQLite fallback. |
+| codex/sqlite-subagent-edge | A child thread names its parent in source JSON and thread_spawn_edges while remaining outside the root catalog. |
+| codex/sqlite-archived-thread | An archived paginated thread with no rollout still appears in the catalog and ledger. |
+| cursor/prompt-transcript | `agent-transcripts/<id>/<id>.jsonl` with string, block-array and `<user_query>`-wrapped prompts, assistant text, a tool_use and a tool_result; the provider records no timestamps |
+| cursor/subagent-transcript | a subagent transcript at `agent-transcripts/<parent>/subagents/<child>.jsonl` beside its parent's; the child is its own session under its file stem, linked to the parent by its location because neither file names the other |
+| cursor/chat-store-only | a chat Cursor kept only in its own chat store, `~/.cursor/chats/<workspace>/<id>/store.db`, with no agent transcript: content-addressed message blobs listed by a protobuf root, a system prompt and `<user_info>` preamble the transcript would omit, `reasoning`, tool calls with ids and their tool results |
+| cursor/observed-3-13-25 | the reported Cursor IDE 3.13.25 record shape: id-less `tool_use`, a `turn_ended` marker and `<timestamp>`/`<user_query>` framing; staged by the ai-hist cursor parser tests rather than by this harness |
+| cursor/legacy-string-content | the older row shape, `message.content` as a bare string with no framing; staged by the ai-hist cursor parser tests rather than by this harness |
+| cursor/extended-unverified | an **unverified** build that also writes `message.model`, `message.usage`, `thinking` blocks, `tool_use` ids and `tool_result` blocks; it proves the parser records them when present, not that Cursor writes them |
 | grok/full-session | older Claude-shaped grok directory: per-record timestamps, `tool_use` blocks in `content`, `updates.jsonl` as `file_changed` rows, plus `prompt_context.json`, `signals.json` and `subagents/` |
 | grok/events-session | documented Grok Build layout: `chat_history.jsonl` with `tool_calls[]`, ACP `updates.jsonl` with real `agentTimestampMs` times, `compaction_checkpoints/`, `subagents/`, `signals.json` and `prompt_context.json` |
 | grok/unified-usage | two Grok Build sessions under one Grok home: one covered by the process-wide `logs/unified.jsonl` per-inference usage log (a repeated `eventId`, a pid-scoped model, top-level counters, an exact duplicate row, a row with no session and one for an unindexed session), one not covered and with no `summary.json`, so its model and start time come from `events.jsonl` |
+| opencode/sqlite-store | the current SQLite store: two sessions (one a child through `parent_id`), text/tool/step-finish parts, provider+model and token payloads on the assistant messages |
+| opencode/legacy-json-simple | legacy `storage/{session,message,part}` JSON layout: one session, three parts |
+| opencode/legacy-json-multi-turn | legacy layout with a `ses_child` session carrying `parentID` |
+| opencode/legacy-json-with-tool | legacy layout with a `tool` part and its completed state |
+| opencode/legacy-json-with-compaction | legacy layout with a summarized/compacted message |
+| opencode/legacy-json-user-turn-blocks | legacy layout with several tool parts of different sizes, one errored |
 | muse/cli-capture | a transcript the real `muse` CLI (0.2.1) wrote, trimmed to its conversation, tool and lifecycle records: three runs across two resumes, `read_file` calls with one failed outcome, per-step `model_completed` usage, and mirrored reminder task records |
 | muse/tools-session | authored from the documented shape: a permission frame before the metadata, encrypted and readable reasoning, `edit_file`/`write_file` edits, a `bash` result that exits 101, a mirrored subagent task stream, a mid-session model switch, and `subagent/` logs — a worker with its own nested child, and a reminder — linked as delegated children rather than catalogued as sessions |
 | devin/sqlite-store | the SQLite store: epoch-second timestamps, `chat_message` JSON per node, ACP `tool_call_state` with a completed read and a failed edit, a `summarized_from` node marker and a transcript `agent` envelope |
