@@ -12,6 +12,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- CLI help and getting-started documentation now disclose local Antigravity transcript marker limits and Agent Relay Desktop team upload, hide, and delete controls.
 - Factory session history now bounds oversized canonical messages and tool results (>16 KB fields inside >1 MB records) to deterministic byte-length and SHA-256 omission summaries while preserving native record identities and raw capture.
 - Moved `@modelcontextprotocol/sdk` and `zod` from mandatory `ai-hist` dependencies into `ai-hist-mcp` (and removed them from `ai-hist` peer dependencies to avoid `npm ERESOLVE` conflicts in non-MCP projects), cutting `ai-hist` production lockfile dependencies from 94 to 1. Direct imports of `ai-hist/mcp-server` without those packages now return actionable install instructions.
 

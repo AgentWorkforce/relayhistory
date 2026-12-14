@@ -86,7 +86,7 @@ the native JSON `media` array. Before storing markers locally, RelayHistory
 limits string lengths and the number of entries in arrays and objects.
 Referenced files stay on disk. See the [step validation](../crates/ai-hist/src/providers/antigravity/format.rs#L33),
 [marker serialization](../crates/ai-hist/src/providers/antigravity/normalize.rs#L348),
-and [local marker limits](../crates/ai-hist/src/ingest.rs#L7168).
+and [local marker limits](../crates/ai-hist/src/ingest.rs#L7113).
 
 `ai-hist sync` ingests evidence into the local store. Agent Relay Desktop runs
 its own capture and can send eligible evidence to the configured team history
