@@ -47,12 +47,19 @@ pub enum RemoteState {
     /// acknowledgment it never saw (e.g. a crash after the PUT). Adopt it,
     /// including the epoch, before reading the source again.
     Extended { new_chunks: u64, new_epochs: u32 },
+    /// `raw` extends the acknowledged state and includes an exporter's
+    /// backfill epoch. Adopt it as the new `ack`, then read the source from
+    /// `Raw::live_next_offset`, and call [`resume_epoch`] if it is still the tail.
+    Backfilled { new_chunks: u64, new_epochs: u32 },
 }
 
 impl RemoteState {
     /// Whether this client may write `raw` on top of the remote copy.
     pub fn may_write(&self) -> bool {
-        matches!(self, Self::Unchanged | Self::Extended { .. })
+        matches!(
+            self,
+            Self::Unchanged | Self::Extended { .. } | Self::Backfilled { .. }
+        )
     }
 }
 
@@ -94,11 +101,21 @@ pub fn classify(remote: &Manifest, owner: &str, ack: Option<&ClientAck>) -> Remo
             reason: format!("epoch {} < acknowledged {}", remote.raw.epoch, ack.epoch),
         };
     }
+    let backfilled = remote
+        .raw
+        .epochs
+        .iter()
+        .skip(ack.epoch as usize + 1)
+        .any(|e| e.reason == EpochReason::Backfill);
     match (
         remote.raw.chunk_count - ack.chunk_count,
         remote.raw.epoch - ack.epoch,
     ) {
         (0, 0) => RemoteState::Unchanged,
+        (new_chunks, new_epochs) if backfilled => RemoteState::Backfilled {
+            new_chunks,
+            new_epochs,
+        },
         (new_chunks, new_epochs) => RemoteState::Extended {
             new_chunks,
             new_epochs,
@@ -128,11 +145,21 @@ pub struct NewChunk {
     pub last_ts: Option<String>,
 }
 
+fn ensure_appendable(raw: &Raw) -> Result<()> {
+    if raw.at_backfill_tail() {
+        return Err(Error::InvalidArgument(
+            "the current epoch is a sealed backfill epoch; resume_epoch first".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Assign `seq` and `epoch` to new chunks of the current epoch, in order,
 /// continuing from `raw`. Upload each chunk under the key built from the
 /// returned entry (`layout::SessionLocation::raw_chunk`) **before** writing
 /// the manifest. Offsets must continue from `raw.next_offset`.
 pub fn plan_chunks(raw: &Raw, chunks: Vec<NewChunk>) -> Result<Vec<ChunkEntry>> {
+    ensure_appendable(raw)?;
     let mut next_offset = raw.next_offset;
     let mut out = Vec::with_capacity(chunks.len());
     for (i, c) in chunks.into_iter().enumerate() {
@@ -179,20 +206,25 @@ pub fn plan_chunks(raw: &Raw, chunks: Vec<NewChunk>) -> Result<Vec<ChunkEntry>> 
 
 /// Append planned chunks and recompute every derived `raw` field.
 ///
-/// Fails if `entries` were planned against a different `raw` (their `seq`
-/// does not continue `raw.chunk_count`): re-plan, re-upload under the new
-/// keys, and leave the old uploads as harmless orphans.
+/// Rejects a sealed backfill or any entry that does not continue the current
+/// epoch, sequence and offset. On a lost race, re-plan against the new copy
+/// and upload under the new keys. No entry is applied on error.
 pub fn apply_chunks(raw: &mut Raw, entries: &[ChunkEntry]) -> Result<()> {
-    if let Some(first) = entries.first() {
-        if first.seq != raw.chunk_count
-            || first.epoch != raw.epoch
-            || first.start_offset != raw.next_offset
+    ensure_appendable(raw)?;
+    let mut offset = raw.next_offset;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.epoch != raw.epoch
+            || raw.chunk_count.checked_add(i as u64) != Some(entry.seq)
+            || entry.start_offset != offset
         {
             return Err(Error::InvalidArgument(format!(
-                "chunks were planned for seq {} epoch {} offset {}, but raw is at seq {} epoch {} offset {}; re-plan",
-                first.seq, first.epoch, first.start_offset, raw.chunk_count, raw.epoch, raw.next_offset
+                "chunk {i} does not continue epoch {} at offset {offset}; re-plan",
+                raw.epoch
             )));
         }
+        offset = offset.checked_add(entry.bytes).ok_or_else(|| {
+            Error::InvalidArgument(format!("chunk {i} overflows the offset space"))
+        })?;
     }
     raw.chunks.extend_from_slice(entries);
     recompute(raw);
@@ -204,9 +236,35 @@ pub fn apply_chunks(raw: &mut Raw, entries: &[ChunkEntry]) -> Result<()> {
 /// edited, which the compare-and-swap write then pins. Only the raw owner may
 /// call this, and only after observing the source truncated or rewritten.
 pub fn open_epoch(raw: &mut Raw, reason: EpochReason) -> Result<u32> {
-    if reason == EpochReason::Initial {
-        return Err(Error::InvalidArgument("only epoch 0 is \"initial\"".into()));
+    match reason {
+        EpochReason::Truncated | EpochReason::Rewritten => {}
+        EpochReason::Initial => {
+            return Err(Error::InvalidArgument("only epoch 0 is \"initial\"".into()))
+        }
+        EpochReason::Backfill | EpochReason::Resumed | EpochReason::Adopted => {
+            return Err(Error::InvalidArgument(format!(
+                "open_epoch only accepts source changes, got {reason:?}"
+            )))
+        }
     }
+    Ok(push_epoch(raw, reason, None))
+}
+
+/// Continue the live stream after a backfill epoch: same source, same offsets,
+/// no re-upload. Only the raw owner calls this, once it has adopted the
+/// backfill epoch ([`RemoteState::Backfilled`]). Opening `truncated` or
+/// `rewritten` instead is also valid if the source changed.
+pub fn resume_epoch(raw: &mut Raw) -> Result<u32> {
+    if !raw.at_backfill_tail() {
+        return Err(Error::InvalidArgument(
+            "only the epoch right after a backfill epoch is \"resumed\"".into(),
+        ));
+    }
+    let live = raw.live_epoch();
+    Ok(push_epoch(raw, EpochReason::Resumed, Some(live)))
+}
+
+fn push_epoch(raw: &mut Raw, reason: EpochReason, resumes_epoch: Option<u32>) -> u32 {
     let epoch = raw.epoch + 1;
     raw.epochs.push(EpochRecord {
         epoch,
@@ -214,12 +272,13 @@ pub fn open_epoch(raw: &mut Raw, reason: EpochReason) -> Result<u32> {
         reason,
         first_seq: raw.chunk_count,
         opened_by: raw.owner.clone(),
+        resumes_epoch,
         extra: Default::default(),
     });
     raw.epoch = epoch;
-    raw.next_offset = 0;
+    raw.next_offset = raw.epoch_base(epoch);
     raw.updated_at = now_rfc3339();
-    Ok(epoch)
+    epoch
 }
 
 /// Record that chunks scrubbed with `ruleset` `version` are listed. Call it
@@ -292,12 +351,7 @@ fn recompute(raw: &mut Raw) {
         .iter()
         .fold(0u64, |a, c| a.saturating_add(c.stored_bytes));
     raw.content_sha256 = content_sha256(&raw.chunks);
-    raw.next_offset = raw
-        .chunks
-        .iter()
-        .rev()
-        .find(|c| c.epoch == raw.epoch)
-        .map_or(0, |c| c.start_offset.saturating_add(c.bytes));
+    raw.next_offset = raw.epoch_end(raw.epoch);
 }
 
 /// Everything needed for revision 1.
@@ -331,6 +385,7 @@ pub fn new_manifest(params: NewManifest) -> Manifest {
             reason: EpochReason::Initial,
             first_seq: 0,
             opened_by: owner,
+            resumes_epoch: None,
             extra: Default::default(),
         }],
         next_offset: 0,

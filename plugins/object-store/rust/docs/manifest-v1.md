@@ -5,7 +5,7 @@
   rule and chunk fields are still pending review.
 - **Implementations:** Rust `relayhistory_object_store::manifest` (types,
   validation, `update_manifest`, client and server helpers); TypeScript
-  `parseManifest` in relayhistory-cloud's `@relayhistory/object-store`.
+  `parseManifest` in relayhistory-pipeline's `@relayhistory/object-store`.
 - **Object:** `{prefix}/v1/ws={workspace_id}/m={machine_id}/h={harness}/d={yyyy}/{mm}/{dd}/s={session_id}/manifest.json`,
   built by `layout::SessionLocation::manifest()`
 - **Writers:** two of them, each owning its own sections
@@ -13,6 +13,9 @@
   - the **client**: the desktop's local delivery coordinator for that machine
   - the **server**: the storage-event handler, the normalize transform and the
     lifecycle sweeper
+
+  A one-time exporter also appends one epoch to `raw`
+  ([Backfill](#backfill)). The client retains ownership of `raw`.
 - **Readers:** the server-side `storage.event` handler, the normalize transform,
   the Supabase `sessions` pointer upsert, and `fetch`.
 
@@ -42,7 +45,7 @@ through unchanged.
 | Fields | Owner | Notes |
 | ------ | ----- | ----- |
 | `session.*` | client | Only the client sees the harness metadata. |
-| `raw` (everything in it, including `raw.state`, `raw.epoch`, `raw.epochs`, `raw.owner`, `raw.updated_at`) | client | The server has no raw bytes and never writes this section. |
+| `raw` (everything in it, including `raw.state`, `raw.epoch`, `raw.epochs`, `raw.owner`, `raw.updated_at`) | client | The server has no raw bytes and never writes this section. The exporter may append exactly its own epoch ([Backfill](#backfill)). |
 | `writer.*` | client | Which client delivery instance last wrote. |
 | `server` (everything in it: `normalized`, `lifecycle`, `retention`, `updated_at`) | server | The client never writes this section. |
 | `schema_v`, `layout`, `trace_id` | first writer | Set once on creation, normally by the client, and never changed. |
@@ -122,7 +125,7 @@ missing or the clone is shallow).
 | `content_sha256` | string (64 hex) | required | Hash chain over the ordered chunk list ([definition](#content_sha256)). |
 | `epoch` | integer ≥ 0 | required | The current source epoch: the epoch counter ([Epochs](#epochs)). |
 | `epochs` | array of [epoch records](#epoch-records) | required | One record per epoch ever opened, `epochs[i].epoch == i`, so `epochs.length == epoch + 1`. |
-| `next_offset` | integer ≥ 0 | required | `start_offset + bytes` of the last chunk in the current epoch, or `0` if the current epoch has no chunks yet. The client resumes reading the source here. |
+| `next_offset` | integer ≥ 0 | required | `start_offset + bytes` of the last chunk in the current epoch, or that epoch's base offset ([Epoch invariants](#epoch-invariants-readers-check)) if it has no chunks yet. Clients use `Raw::live_next_offset()` to skip a [backfill](#backfill) tail. |
 | `chunks` | array of [chunk](#chunk-entries) | required | Every chunk of every epoch, ordered by `seq`. |
 | `scrub` | object | optional | `{ ruleset, version }`: the scrub rule set the stored chunks went through ([Scrubbing](#scrubbing)). `version` is the **lowest** version applied to any listed chunk. Absent means the chunks are unscrubbed, and every reader quarantines the manifest. |
 
@@ -131,10 +134,11 @@ missing or the clone is shallow).
 | Field | Type | Req. | Meaning |
 | ----- | ---- | ---- | ------- |
 | `epoch` | integer ≥ 0 | required | Equal to its index in `raw.epochs`. |
-| `opened_at` | string (RFC 3339) | required | When the client opened it. |
-| `reason` | `"initial"`, `"truncated"` or `"rewritten"` | required | `"initial"` only for epoch 0. `"truncated"`: the source shrank. `"rewritten"`: bytes before `next_offset` changed. |
+| `opened_at` | string (RFC 3339) | required | When the client or exporter opened it. |
+| `reason` | `"initial"`, `"truncated"`, `"rewritten"`, `"backfill"`, `"resumed"` or `"adopted"` | required | Epoch 0 is always `"initial"`. A shrink or rewrite opens `"truncated"` or `"rewritten"`. See [Backfill](#backfill) for historical records and resumption, and [Cold exports](#cold-exports) for reader support for `"adopted"`. |
 | `first_seq` | integer ≥ 0 | required | `seq` of the epoch's first chunk, which equals `raw.chunk_count` at the moment it was opened. |
-| `opened_by` | string | required | `raw.owner` at the time it was opened. |
+| `opened_by` | string | required | `raw.owner` at the time it was opened, or for a `"backfill"` epoch `migration:{grant_id}`, the exporter's identity. |
+| `resumes_epoch` | integer ≥ 0 | required on `"resumed"` | The newest live (non-backfill) epoch this one continues. Absent on every other reason. |
 
 ### `server`
 
@@ -144,7 +148,7 @@ missing or the clone is shallow).
 | `normalized` | object or `null` | required | `null` until the first transform succeeds. |
 | `normalized.version` | integer ≥ 1 | required | Transform version `N`. Output lives under `normalized/v{N}/`. |
 | `normalized.source_content_sha256` | string (64 hex) | required | The `raw.content_sha256` the transform actually read. |
-| `normalized.source_epoch` | integer ≥ 0 | required | The `raw.epoch` it read. By default a transform reads only the current epoch. |
+| `normalized.source_epoch` | integer ≥ 0 | required | The `raw.epoch` it read. A current-stream transform follows the live epochs described in [Backfill](#backfill). |
 | `normalized.built_at` | string (RFC 3339) | required | When the transform finished. |
 | `normalized.manifest_key` | string | optional | The transform's own output index, e.g. `normalized/v{N}/manifest.json`. |
 | `lifecycle` | `"active"`, `"idle"`, `"abandoned"` or `"archived"` | required | The server's view of liveness ([State](#state-and-normalized_version)). |
@@ -211,7 +215,7 @@ Every manifest write, by either side, follows the same steps:
 
 ## Epochs
 
-An epoch is one contiguous reading of the harness source from offset `0`.
+An epoch is a contiguous range of one source. Its base offset is zero unless it resumes an earlier epoch.
 Harness logs are normally append-only, so most sessions only ever have epoch 0.
 
 **The counter.** `raw.epoch` lives in the manifest and is the only source of
@@ -221,32 +225,35 @@ Because the write is conditional on that exact copy, two writers can never
 commit the same number or skip one.
 
 **Who may open an epoch.** Only the client that is `raw.owner`, and only when
-it observes that the source shrank below `next_offset` (`"truncated"`) or that
-bytes before `next_offset` changed (`"rewritten"`). It detects the second case
-by re-hashing the source range of the last acknowledged chunk and comparing it
-with `chunks[-1].sha256`. **The server never opens an epoch.** It has no access
-to the source, and it never writes `raw`.
+it observes that the source shrank below its live end (`"truncated"`), that
+bytes before it changed (`"rewritten"`), or that an exporter's epoch is the
+current one (`"resumed"`). It detects the second case by re-hashing the source
+range of the last acknowledged live chunk and comparing it with that chunk's
+`sha256`. The exporter opens one `"backfill"` epoch ([Backfill](#backfill)).
+**The server never opens an epoch.** It has no access to the source, and it
+never writes `raw`.
 
-**Opening an epoch** is one manifest write that does all of the following:
+**Opening a live epoch** takes one manifest write. The client
 
 - sets `raw.epoch = remote.raw.epoch + 1`
 - appends an `epochs` record (`first_seq = remote.raw.chunk_count`,
   `opened_by = raw.owner`)
-- appends the new epoch's first chunks (`start_offset` starting at `0`; it may
-  be zero chunks if the source is now empty)
+- appends the new epoch's first chunks (`start_offset` starting at the epoch's
+  base offset; it may be zero chunks if the source is now empty)
 - sets `next_offset` to the new epoch's end
 
 Earlier epochs and their chunks stay listed forever, because raw is canonical.
 
 **`seq` across epochs.** `seq` is global and dense: it continues from
-`raw.chunk_count` and never resets. Object keys therefore never collide, even
-though `start_offset` restarts at `0`.
+`raw.chunk_count` and never resets. This keeps keys distinct even when `start_offset` restarts at `0`.
 
 **On `PreconditionFailed` when the client was opening an epoch:**
 
 - If the other write came from the **server**, the remote `raw` is unchanged.
   Re-apply the same epoch open on the fresh copy: same number, same chunks.
-- If the remote `raw` changed (another client instance wrote): apply
+- If the exporter added a backfill, follow [Backfill](#backfill) and re-plan
+  against the new sequence numbers.
+- If another client instance changed `raw`, apply
   [Stale writers](#stale-writers) first. If this instance is still `raw.owner`
   and the remote already opened epoch `e + 1`, compare the remote's new-epoch
   chunks with the current source.
@@ -254,20 +261,93 @@ though `start_offset` restarts at `0`.
     rest.
   - Otherwise open `remote.raw.epoch + 1`.
 
-  The number is still always derived from the remote copy. Both sides "opening
-  an epoch" at once cannot happen, because only the raw owner opens epochs.
-
 ### Epoch invariants (readers check)
 
 1. `epochs[i].epoch == i`, `raw.epoch == epochs.length - 1`, and
    `epochs[0].reason == "initial"`.
 2. For every chunk, `chunk.epoch` is non-decreasing along `chunks`, and the
    first chunk of epoch `e` has `seq == epochs[e].first_seq` and
-   `start_offset == 0`.
+   `start_offset` equal to the epoch's **base offset**: `0`, or for a
+   `"resumed"` epoch the end of `resumes_epoch`.
 3. Within an epoch, offsets are contiguous:
    `chunks[i].start_offset == chunks[i-1].start_offset + chunks[i-1].bytes`.
-4. `next_offset` = end of the last chunk whose epoch is `raw.epoch`, or `0` if
-   that epoch has no chunks.
+4. `next_offset` = end of the last chunk whose epoch is `raw.epoch`, or that
+   epoch's base offset if it has no chunks.
+5. At most one epoch is `"backfill"`. It is not epoch 0, it lists at least one
+   chunk, its `opened_by` matches `^migration:[A-Za-z0-9._:-]{1,255}$`, and `raw.format` is
+   `"ndjson"`.
+6. A `"resumed"` epoch directly follows the backfill epoch, and its
+   `resumes_epoch` names the newest non-backfill epoch before it.
+7. Only a `"resumed"` epoch carries `resumes_epoch`. A manifest may contain
+   at most one `"adopted"` epoch, subject to the [cold export rules](#cold-exports).
+
+## Backfill
+
+An exporter can add records from before a cutover to an existing live
+`ndjson` session. It appends one complete `"backfill"` epoch in a single
+compare-and-swap write. Its chunks start at source offset zero, continue the
+global `seq` from `raw.chunk_count` and use the session's format and scrubbing
+rules. The exporter sets `opened_by` to its verified `migration:{grant_id}`.
+
+The exporter updates the epoch counter, chunk list, byte totals, chunk count,
+hash chain, `next_offset`, manifest revision and manifest timestamp. It may
+record its own export marker in `extensions`. It preserves the client's
+`raw.owner`, `raw.state` and `raw.updated_at` so historical data cannot
+reactivate a session. It preserves the session, writer and server sections.
+
+**Sealing.** Once written, the backfill is complete. Both `plan_chunks` and
+`apply_chunks` refuse to append while it is the tail. On each attempt
+`update_manifest` checks that the stored epoch and chunk lists are unchanged
+prefixes of the merged lists. New chunks may extend the prior live tail or
+belong to new epochs. Earlier epochs and a backfill tail stay sealed, even
+when the same edit opens another epoch. A single document cannot prove this
+property on its own.
+
+**Exporter obligations.** The caller must authenticate the exporter and
+check that deployed clients and readers understand the new reasons before
+backfilling. The Rust adapter validates the manifest structure and history.
+It does not authorize exporters, issue grants or advertise activation.
+
+After a lost race, read the winning copy and re-plan chunk keys under the new
+sequence numbers. For an idempotent retry, compare the [hash chain](#content_sha256)
+of just the backfill chunks with each epoch number set to zero. An equal
+digest means the export already landed. A different digest requires
+investigation. Never replace the existing backfill or add a second one.
+
+**Live client.** `classify` reports `RemoteState::Backfilled` when a new
+backfill appears after the acknowledged epoch and the ownership and rollback
+checks pass. Save the remote copy as the new acknowledgment. On every read,
+including after a restart, use `Raw::live_next_offset()` for the client source.
+
+For example, suppose live chunks end at byte 150 and the backfill ends at
+byte 500. While the backfill is the tail, `raw.next_offset` is 500 and the
+live offset is 150. Call `resume_epoch` before appending. It records the
+previous live epoch in `resumes_epoch` and sets `next_offset` to 150, even
+before the first new chunk. If the source shrank or changed, use `open_epoch`
+with `Truncated` or `Rewritten` instead and restart from zero. If a competing
+write already resumed, continue from its live offset.
+
+**Reading.** For the current live stream, follow `resumes_epoch` from the
+newest non-backfill epoch and read the linked ranges in source order. For a
+full RelayHistory record view, merge all epochs by `(origin_id, record_id)`.
+Keep the highest revision of each record and honor deletes. Equal revisions
+with different content are an error. Sort by event time and identity.
+Backfilling changes the hash chain and epoch, invalidating normalized output.
+
+## Cold exports
+
+A cold export begins with a migration identity in `epochs[0].opened_by`.
+An externally authorized client may have taken ownership in an `"adopted"`
+epoch. Readers require a `migration:` prefix on that initial opener and
+reject the prefix on either the adopting opener or the current `raw.owner`.
+The adopted epoch starts a new live stream at offset zero.
+
+Rust parses and validates this history and preserves unknown writer fields
+such as `capabilities`. The TypeScript fixtures demonstrate wire compatibility
+only. A migration-owned manifest fences a live client, even with a prior
+acknowledgment. The adapter cannot introduce an adopted epoch or transfer
+ownership of a cold export. Live takeover requires separate authorization
+and coordination outside this adapter.
 
 ## Stale writers
 
@@ -288,13 +368,16 @@ On every read before a write, the client classifies the remote copy:
 | `revision < ack.revision`, or `raw.chunk_count < ack.chunk_count`, or `ack.content_sha256` is not on the remote hash chain at position `ack.chunk_count` | The manifest went backwards: restored from backup, or corrupted | **Stop and alert** (`ManifestRolledBack`). Do not overwrite. |
 | `raw` identical to `ack` (only `server` / `revision` moved) | The server wrote | Re-apply and continue. |
 | `raw.epoch < ack.epoch` | The manifest went backwards | **Stop and alert**, as above. |
+| `raw` extends `ack` and an epoch added since `ack` is `"backfill"` | An exporter appended ([Backfill](#backfill)) | Adopt it as the new `ack`, and continue from the live end, not `next_offset`. |
 | `raw` extends `ack` (more chunks and/or a newer epoch, even with no new chunks) and this instance is the owner | Its own earlier write that it did not see acknowledged, e.g. a crash after the PUT | Adopt it as the new `ack`, including the epoch, and append only what is missing. Never open the epoch a second time. |
 
-**Ownership transfer.** A new client instance takes over only through an
+**Ownership transfer between live clients.** A new client instance takes over only through an
 explicit takeover write: it sets `raw.owner` to itself under compare-and-swap,
 which is recorded in `writer`. It does this only when it holds the source, for
 example a reinstalled desktop re-reading the same logs. The previous owner
 detects it on its next read and fences itself.
+
+The exporter never changes `raw.owner` and never takes over.
 
 The server is never "stale" in a harmful way. Its writes only replace its own
 section, and it recomputes that section from the copy it just read.

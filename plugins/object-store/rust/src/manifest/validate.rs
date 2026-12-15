@@ -1,5 +1,5 @@
-//! Invariant checks for manifest v1, identical to the TypeScript
-//! `validateManifest` in relayhistory-cloud's `@relayhistory/object-store`.
+//! Reader-side checks for manifest v1, shared with the TypeScript format
+//! in relayhistory-pipeline's `@relayhistory/object-store`.
 
 use sha2::{Digest, Sha256};
 
@@ -103,6 +103,7 @@ pub fn validate(m: &Manifest, key: Option<&ObjectKey>) -> Vec<Issue> {
     v.session(m);
     v.raw_totals(m);
     v.epochs(m);
+    v.epoch_reasons(m);
     v.chunks(m);
     v.scrub(m);
     v.server(m);
@@ -113,12 +114,12 @@ pub fn validate(m: &Manifest, key: Option<&ObjectKey>) -> Vec<Issue> {
 }
 
 #[derive(Default)]
-struct Checker {
+pub(super) struct Checker {
     issues: Vec<Issue>,
 }
 
 impl Checker {
-    fn issue(&mut self, path: impl Into<String>, message: impl Into<String>) {
+    pub(super) fn issue(&mut self, path: impl Into<String>, message: impl Into<String>) {
         self.issues.push(Issue {
             path: path.into(),
             message: message.into(),
@@ -342,7 +343,7 @@ impl Checker {
         self.epoch_start(raw, &at, c, first_of_epoch);
         let expected = match prev {
             Some(p) if !first_of_epoch => p.start_offset.checked_add(p.bytes),
-            _ => Some(0),
+            _ => Some(raw.epoch_base(c.epoch)),
         };
         let Some(expected) = expected else {
             self.issue(
@@ -384,7 +385,10 @@ impl Checker {
             .iter()
             .rev()
             .find(|c| c.epoch == raw.epoch)
-            .map_or(Some(0), |c| c.start_offset.checked_add(c.bytes));
+            .map_or_else(
+                || Some(raw.epoch_base(raw.epoch)),
+                |c| c.start_offset.checked_add(c.bytes),
+            );
         let Some(expected) = expected else {
             self.issue("raw.next_offset", "end of the current epoch overflows u64");
             return;
