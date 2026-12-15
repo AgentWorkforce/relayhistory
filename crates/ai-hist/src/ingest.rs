@@ -171,6 +171,7 @@ mod sweep_preflight;
 pub(crate) use path_capture::{reconcile_pending, sync_facade_tick};
 // After `sync_note!`, which it uses.
 mod codex_history;
+use codex_history::backfill_codex_metadata;
 // After `sync_note!`, which an unreadable rollout reports through.
 #[cfg(test)]
 mod catalog_time_tests;
@@ -4570,6 +4571,7 @@ fn codex_session_events_exist(conn: &Connection, session_id: &str) -> Result<boo
 }
 
 pub(crate) struct CodexSessionMeta {
+    repo_url: Option<String>,
     pub(crate) session_id: String,
     cwd: String,
     git_branch: Option<String>,
@@ -5375,43 +5377,6 @@ fn backfill_codex_metadata_scoped(
         .filter_map(|id| cwds.get(id).map(|cwd| (id.clone(), cwd.clone())))
         .collect();
     backfill_codex_metadata(conn, &scoped, branches)
-}
-
-fn backfill_codex_metadata(
-    conn: &Connection,
-    cwds: &HashMap<String, String>,
-    branches: &HashMap<String, String>,
-) -> Result<usize> {
-    let mut updated = 0;
-    for (session_id, cwd) in cwds {
-        check_capture_cancelled()?;
-        let branch = branches.get(session_id);
-        updated += conn.execute(
-            "UPDATE history SET project = COALESCE(project, ?), git_branch = COALESCE(git_branch, ?) WHERE source = 'codex' AND session_id = ? AND (project IS NULL OR git_branch IS NULL)",
-            params![cwd, branch, session_id],
-        )?;
-        let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
-            "SELECT MIN(timestamp_ms), MAX(timestamp_ms) FROM history WHERE source = 'codex' AND session_id = ?",
-            [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if let Some(first) = first {
-            upsert_session(
-                conn,
-                &SessionCatalogRow {
-                    session_id,
-                    source: "codex",
-                    cwd: Some(cwd),
-                    git_branch: branch.map(String::as_str),
-                    first_ts: first,
-                    last_ts: last.unwrap_or(first),
-                    last_assistant_text: None,
-                    raw_path: None,
-                },
-            )?;
-        }
-    }
-    Ok(updated)
 }
 
 #[cfg(test)]
@@ -8312,7 +8277,7 @@ pub(crate) struct SessionCatalogRow<'a> {
 /// Shallow discovery writes through [`discover::upsert_shallow_session`]
 /// instead and never downgrades a `'full'` row.
 pub(crate) fn upsert_session(conn: &Connection, row: &SessionCatalogRow<'_>) -> Result<()> {
-    upsert_session_inner(conn, row, ActivityWindow::Expand)
+    upsert_session_inner(conn, row, ActivityWindow::Expand, None)
 }
 
 /// How an upsert reconciles the activity window it carries with the one the
@@ -8331,13 +8296,14 @@ pub(crate) enum ActivityWindow {
 }
 
 pub(crate) fn upsert_session_rebuilt(conn: &Connection, row: &SessionCatalogRow<'_>) -> Result<()> {
-    upsert_session_inner(conn, row, ActivityWindow::Replace)
+    upsert_session_inner(conn, row, ActivityWindow::Replace, None)
 }
 
 fn upsert_session_inner(
     conn: &Connection,
     row: &SessionCatalogRow<'_>,
     window: ActivityWindow,
+    recorded: Option<&str>,
 ) -> Result<()> {
     let SessionCatalogRow {
         session_id,
@@ -8380,15 +8346,12 @@ fn upsert_session_inner(
     // Canonical project identity, derived once per session from the cwd the
     // provider recorded. Resolution is cached per directory, so the repeated
     // upserts a growing transcript produces cost one filesystem walk in total.
-    let (project_key, project_key_method) = match crate::project_identity::identity_for(cwd, None) {
-        Some((key, method)) => (Some(key), Some(method.as_str().to_string())),
-        None => (None, None),
-    };
+    let identity = crate::project_identity::CatalogIdentity::observe(source, cwd, recorded);
     let project_key_merge = crate::store::project_key_merge_sql();
     conn.prepare_cached(
         &format!("INSERT INTO sessions \
-         (session_id, source, cwd, git_branch, first_activity_ms, last_activity_ms, last_assistant_text, raw_path, parser_version, project_key, project_key_method, discovery_state) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'full') \
+         (session_id, source, cwd, git_branch, first_activity_ms, last_activity_ms, last_assistant_text, raw_path, parser_version, project_key, project_key_method, repo_url, project_key_origin, discovery_state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'full') \
          ON CONFLICT(session_id, source) DO UPDATE SET \
          {project_key_merge}, \
          cwd = COALESCE(excluded.cwd, sessions.cwd), \
@@ -8411,8 +8374,10 @@ fn upsert_session_inner(
             (last_ts > 0).then_some(last_ts),
             last_assistant_text,
             raw_path,
-            project_key,
-            project_key_method,
+            identity.key,
+            identity.method,
+            identity.url,
+            identity.origin,
         ],
     )?;
     // Events earlier in this unit may have cached a miss or a weaker key.

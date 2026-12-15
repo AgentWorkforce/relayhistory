@@ -50,7 +50,9 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+mod catalog;
 mod git_config;
+pub(crate) use catalog::CatalogIdentity;
 
 use git_config::{apply_insteadof, load_git_config, remote_url};
 #[cfg(test)]
@@ -158,22 +160,11 @@ pub fn identity_for(
     cwd: Option<&str>,
     repo_url: Option<&str>,
 ) -> Option<(String, ProjectKeyMethod)> {
-    if let Some(key) = repo_url
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .and_then(canonicalize_remote_url)
-    {
-        return Some((key, ProjectKeyMethod::Remote));
-    }
-    let cwd = cwd.map(str::trim).filter(|cwd| !cwd.is_empty())?;
-    // Before any canonicalize. A discovery pass can refuse to read a
-    // protected user folder; the raw trimmed directory is the path fallback.
-    // The recorded remote above already returned without consulting `cwd`.
-    if crate::protected_folder::keeping_raw_path(cwd) {
-        return Some((cwd.to_string(), ProjectKeyMethod::PathFallback));
-    }
-    let resolved = resolve_project_identity(cwd);
-    Some((resolved.project_key, resolved.method))
+    let identity = CatalogIdentity::observe("", cwd, repo_url);
+    Some((
+        identity.key?,
+        ProjectKeyMethod::parse(identity.method.as_deref()?)?,
+    ))
 }
 
 /// Cached resolver. Construct one per scope to avoid sharing a process-global

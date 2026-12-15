@@ -141,6 +141,16 @@ fn discovery_upgrades_a_path_key_once_the_checkout_gains_a_remote() {
         "the streamed row and the stored row must not disagree"
     );
 
+    assert_eq!(
+        emitted.repo_url.as_deref(),
+        Some("git@github.com:Org/Repo.git")
+    );
+    let origin: String = conn.query_row(
+        "SELECT project_key_origin FROM sessions WHERE source = 'codex' AND session_id = 'later'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(origin, "checkout");
+
     // --- and the same for a borrowed key ---------------------------------
     //
     // An inherited key is a stand-in for a child whose own directory resolved
@@ -155,7 +165,8 @@ fn discovery_upgrades_a_path_key_once_the_checkout_gains_a_remote() {
     // would be testing the fixture.
     let parent_key = "github.com/acme/parent";
     conn.execute(
-        "UPDATE sessions SET project_key = ?, project_key_method = 'inherited' \
+        "UPDATE sessions SET project_key = ?, project_key_method = 'inherited', \
+         repo_url = NULL, project_key_origin = NULL \
          WHERE source = 'codex' AND session_id = 'later'",
         rusqlite::params![parent_key],
     )

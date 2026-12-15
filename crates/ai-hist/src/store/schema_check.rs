@@ -156,6 +156,28 @@ pub(super) fn schema_has_required_indexes(conn: &Connection, indexes: &[&[&str]]
     Schema::check(conn, |schema| schema.core_current(conn, indexes))
 }
 
+// Local provenance is required only by writers. Older read-only stores
+// can still serve the public projection without migrating.
+pub(crate) fn has_project_origin(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM pragma_table_info('sessions') WHERE name='project_key_origin'",
+        )?
+        .exists([])?)
+}
+
+pub(super) fn ensure_session_columns(conn: &Connection) -> Result<()> {
+    super::ensure_text_columns(conn, "sessions", REQUIRED_SESSIONS_COLUMNS)?;
+    if !has_project_origin(conn)? {
+        // The existing index gains the final tie-breaker of the catalog order.
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN project_key_origin TEXT;
+                            DROP INDEX IF EXISTS idx_sessions_project_key;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Usage reads require the event indexes too.
 pub(crate) fn session_read_current(conn: &Connection) -> Result<bool> {
     schema_has_required_indexes(

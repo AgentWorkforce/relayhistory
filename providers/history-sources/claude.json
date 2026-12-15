@@ -394,7 +394,7 @@
   "capture": [
     {
       "evidence": "Requests and subagents",
-      "coverage": "Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available."
+      "coverage": "Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available. Catalog fixtures cover sanitized Git origins, linked worktrees and checkout changes."
     }
   ],
   "population": {

@@ -29,6 +29,7 @@ pub(crate) use tx::{
     read_snapshot_if_autocommit, with_savepoint, with_write_savepoint,
 };
 mod schema_check;
+#[cfg(test)]
 use schema_check::REQUIRED_SESSIONS_COLUMNS;
 mod query_filter;
 pub use query_filter::QueryFilter;
@@ -36,7 +37,7 @@ mod user_turn_page;
 use crate::ingest::evidence_reconcile::{record_history_presence, record_marker_presence};
 pub(crate) use event_row::row_to_session_event;
 use schema_check::schema_has_required_indexes;
-pub(crate) use schema_check::{session_read_current, Schema};
+pub(crate) use schema_check::{has_project_origin, session_read_current, Schema};
 use user_turn_page::UserTurnHeader;
 
 pub use crate::relationship_graph::{
@@ -906,7 +907,7 @@ const REQUIRED_SCHEMA_MIGRATIONS: &[&str] = &[
     "session_events_fts_write_unit_v1",
 ];
 
-/// Whether this database already has everything [`init_db`] would add.
+/// Whether the database meets the CLI's shared read requirements.
 ///
 /// Read-only handles skip `init_db`, so an older database would otherwise be
 /// queried against tables and columns that do not exist -- a user upgrading
@@ -1009,6 +1010,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 fn needs_migration(conn: &Connection) -> Result<bool> {
     Schema::check(conn, |schema| {
         Ok(!schema.writable_current(conn)?
+            || !has_project_origin(conn)?
             || schema.has("table", "discovery_skips")
             || retired_indexes_present(schema)
             || retired_capture_objects()
@@ -1411,7 +1413,7 @@ END;
     // above, so both paths converge on the same shape.
     ensure_text_columns(conn, "session_relationships", &["origin_session_id"])?;
     history_identity::ensure_schema(conn)?;
-    ensure_text_columns(conn, "sessions", REQUIRED_SESSIONS_COLUMNS)?;
+    schema_check::ensure_session_columns(conn)?;
     ensure_text_columns(conn, "session_presences", REQUIRED_SESSION_PRESENCE_COLUMNS)?;
     ensure_columns(conn, "session_markers", REQUIRED_SESSION_MARKER_COLUMNS)?;
     conn.execute_batch(
@@ -1543,11 +1545,11 @@ VALUES ('session_presences_local_backfill_v1');
         [],
     )?;
     // Grouping and filtering by canonical project is the point of the column:
-    // `(source, project_key, last_activity_ms)` answers "this project's
+    // `(source, project_key, last_activity_ms, session_id)` answers "this project's
     // sessions, newest first" without a sort, and its `project_key IS NULL`
     // prefix is what [`refresh_project_identity`] scans for unresolved rows.
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_project_key ON sessions(source, project_key, last_activity_ms DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_project_key ON sessions(source, project_key, last_activity_ms DESC, session_id)",
         [],
     )?;
     conn.execute(
@@ -3788,6 +3790,8 @@ pub fn stats_scoped_by(
 fn project_key_rank_sql(alias: &str) -> String {
     format!(
         "CASE WHEN {alias}.project_key IS NULL THEN 0 \
+              WHEN {alias}.project_key_method = 'remote' AND {alias}.source = 'codex' \
+                   AND {alias}.project_key_origin IS NOT 'checkout' THEN 4 \
               WHEN {alias}.project_key_method = 'remote' THEN 3 \
               WHEN {alias}.project_key_method = 'inherited' THEN 2 \
               ELSE 1 END"
@@ -3800,12 +3804,11 @@ fn project_key_rank_sql(alias: &str) -> String {
 pub(crate) fn project_key_merge_sql() -> String {
     let incoming = project_key_rank_sql("excluded");
     let stored = project_key_rank_sql("sessions");
-    format!(
-        "project_key = CASE WHEN ({incoming}) >= ({stored}) \
-            THEN excluded.project_key ELSE sessions.project_key END, \
-         project_key_method = CASE WHEN ({incoming}) >= ({stored}) \
-            THEN excluded.project_key_method ELSE sessions.project_key_method END"
-    )
+    // One winner for every field, including a NULL URL. An unclassified
+    // legacy Codex remote has the same protection as recorded metadata.
+    ["project_key", "project_key_method", "project_key_origin", "repo_url"]
+        .map(|column| format!("{column} = CASE WHEN ({incoming}) >= ({stored}) THEN excluded.{column} ELSE sessions.{column} END"))
+        .join(", ")
 }
 
 /// How many times the inheritance pass is repeated.
@@ -4113,12 +4116,21 @@ pub(crate) fn refresh_session_project_identity(
         if !seen.insert(id.clone()) {
             continue;
         }
-        let row=conn.query_row("SELECT cwd,repo_url,project_key,project_key_method FROM sessions WHERE source=? AND session_id=?",params![source,id],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
-        let (key, method) = if let Some((cwd, repo_url, key, method)) = row {
-            let (key, method) =
-                reconsidered_session_key(conn, source, &id, cwd, repo_url, key, method)?;
-            written+=conn.execute("UPDATE sessions SET project_key=?3,project_key_method=?4 WHERE source=?1 AND session_id=?2 AND (project_key IS NOT ?3 OR project_key_method IS NOT ?4)",params![source,id,key,method])?;
-            (key, method)
+        let row = conn
+            .query_row(
+                "SELECT source, session_id, cwd, repo_url, project_key, project_key_method
+             FROM sessions WHERE source=? AND session_id=?",
+                params![source, id],
+                project_identity_resolver::StoredIdentity::read,
+            )
+            .optional()?;
+        let (key, method) = if let Some(row) = row {
+            if let Some(next) = row.reconsider(Some(conn))? {
+                written += row.update(conn, &next)?;
+                (next.key, next.method)
+            } else {
+                (row.key, row.method)
+            }
         } else {
             (
                 lendable_ancestor_key_for(conn, source, &id)?,
@@ -4136,43 +4148,6 @@ pub(crate) fn refresh_session_project_identity(
         }
     }
     Ok(written)
-}
-
-/// Whether a session's key is still open to reconsideration: none yet, or one
-/// that is provisional (`path`) or borrowed (`inherited`).
-fn project_key_is_unsettled(key: Option<&str>, method: Option<&str>) -> bool {
-    key.is_none() || matches!(method, Some("path" | "inherited"))
-}
-
-/// A session's key after reconsidering an unsettled one: its own identity
-/// where that outranks what it holds, else a lendable ancestor's key.
-fn reconsidered_session_key(
-    conn: &Connection,
-    source: &str,
-    id: &str,
-    cwd: Option<String>,
-    repo_url: Option<String>,
-    mut key: Option<String>,
-    mut method: Option<String>,
-) -> Result<(Option<String>, Option<String>)> {
-    if !project_key_is_unsettled(key.as_deref(), method.as_deref()) {
-        return Ok((key, method));
-    }
-    if let Some((own, how)) =
-        crate::project_identity::identity_for(cwd.as_deref(), repo_url.as_deref())
-    {
-        if key.is_none() || how.as_str() == "remote" || method.as_deref() == Some("path") {
-            key = Some(own);
-            method = Some(how.as_str().to_string());
-        }
-    }
-    if project_key_is_unsettled(key.as_deref(), method.as_deref()) {
-        if let Some(parent) = lendable_ancestor_key_for(conn, source, id)? {
-            key = Some(parent);
-            method = Some("inherited".into());
-        }
-    }
-    Ok((key, method))
 }
 
 fn project_key_method_rank(method: Option<&str>) -> i32 {

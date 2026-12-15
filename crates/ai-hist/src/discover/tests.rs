@@ -3894,6 +3894,18 @@ fn the_catalog_listing_is_served_by_an_index_not_a_table_scan() {
             .join(" | ")
     };
 
+    let newest = plan(&CatalogListOptions {
+        sources: vec!["codex".into()],
+        project_key: Some("example.com/Org/Common".into()),
+        limit: Some(1),
+        ..Default::default()
+    });
+    assert!(
+        newest.contains("SEARCH sessions USING INDEX idx_sessions_project_key")
+            && !newest.contains("TEMP B-TREE"),
+        "newest project session must be an ordered index seek: {newest}"
+    );
+
     let unfiltered = plan(&CatalogListOptions::default());
     assert!(
         unfiltered.contains("idx_sessions_recency"),
@@ -5474,4 +5486,42 @@ fn pages_match_single_read_across_scopes_and_timestamp_boundaries() -> Result<()
         }
     }
     Ok(())
+}
+
+#[test]
+fn discovery_streams_the_backfilled_claude_remote_on_a_cache_hit() {
+    let conn = catalog();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("checkout");
+    write(
+        &cwd.join(".git/config"),
+        "[remote \"origin\"]\nurl = ssh://fixture-user@origin.test:2222/Org/App.git\n",
+    );
+    let body = CLAUDE_BODY.replace("/work/app", &cwd.to_string_lossy());
+    claude_session(home.path(), "claude-1", &body, 1_750_000_000_000);
+
+    let discover_row = || discover(&conn, home.path(), &only(&["claude"]));
+    let first = discover_row();
+    let row = first.row("claude-1");
+    assert_eq!(row.repo_url.as_deref(), Some("ssh://origin.test:2222/Org/App.git"));
+    assert_eq!(row.project_key.as_deref(), Some("origin.test/Org/App"));
+    assert_eq!(row.project_key_method.as_deref(), Some("remote"));
+    conn.execute("UPDATE sessions SET repo_url = NULL", []).unwrap();
+
+    let cached = discover_row();
+    let row = cached.row("claude-1");
+    assert!(row.from_cache);
+    assert_eq!(row.repo_url, first.row("claude-1").repo_url);
+    assert_eq!(row.project_key, first.row("claude-1").project_key);
+
+    conn.execute("UPDATE sessions SET repo_url = NULL", []).unwrap();
+    write(
+        &cwd.join(".git/config"),
+        "[remote \"origin\"]\nurl = https://origin.test/Org/Other.git\n",
+    );
+    let changed = discover_row();
+    let row = changed.row("claude-1");
+    assert!(row.from_cache);
+    assert_eq!(row.repo_url, None);
+    assert_eq!(row.project_key.as_deref(), Some("origin.test/Org/App"));
 }
