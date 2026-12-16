@@ -50,8 +50,11 @@ impl CatalogIdentity {
     /// No checkout access on catalog reads. A recorded Codex URL can
     /// correct a legacy checkout key. Claude's settled key is authoritative.
     pub fn settled(source: &str, key: &str, url: Option<&str>) -> Self {
-        let clean = key
-            .split_once(['?', '#'])
+        // Without the original address a delimiter could be part of a
+        // literal SCP path. Only a URI establishes a query or fragment.
+        let clean = url
+            .and_then(|raw| strip_url_scheme(raw.trim()))
+            .and_then(|_| key.split_once(['?', '#']))
             .map(|(base, _)| strip_dot_git(base.trim_end_matches('/')));
         let clean = clean.as_deref().unwrap_or(key);
         let mut result = Self {

@@ -219,6 +219,14 @@ fn reconcile_legacy_remote_identities(conn: &Connection) -> Result<()> {
             }
         };
         if next_key != key || next_method != method || next_url.as_deref() != Some(url.as_str()) {
+            if next_key != key || next_method != method {
+                conn.execute(
+                    "UPDATE session_events SET project_key=?1, project_key_method=?2
+                     WHERE source=?3 AND session_id=?4
+                       AND (project_key IS NOT ?1 OR project_key_method IS NOT ?2)",
+                    rusqlite::params![next_key, next_method, source, session_id],
+                )?;
+            }
             update.execute(rusqlite::params![
                 next_key,
                 next_method,

@@ -1413,7 +1413,6 @@ END;
     // above, so both paths converge on the same shape.
     ensure_text_columns(conn, "session_relationships", &["origin_session_id"])?;
     history_identity::ensure_schema(conn)?;
-    schema_check::ensure_session_columns(conn)?;
     ensure_text_columns(conn, "session_presences", REQUIRED_SESSION_PRESENCE_COLUMNS)?;
     ensure_columns(conn, "session_markers", REQUIRED_SESSION_MARKER_COLUMNS)?;
     conn.execute_batch(
@@ -1434,6 +1433,8 @@ END;
     // existing database gains them here, a fresh one already has them from the
     // CREATE TABLE, and both paths converge.
     ensure_columns(conn, "session_events", REQUIRED_SESSION_EVENT_COLUMNS)?;
+    // Remote identity migration also updates the keys on existing messages.
+    schema_check::ensure_session_columns(conn)?;
     // The raw-facts marker records that the columns exist; the rows are
     // backfilled by re-parsing, which HYDRATION_PARSER_VERSION forces once and
     // which a plain `sync` does once per provider.

@@ -326,8 +326,11 @@ Current catalogs filter on the indexed key written during acquisition.
 Read-only catalogs predating provenance can recover a recorded key from
 the URL before applying the page limit. This compatibility read may scan
 candidates in recency order. A writable upgrade extends the existing
-project index with the session ID tie-breaker. Discovery or sync repairs
-legacy identities without a migration-time rewrite of session rows.
+project index with the session ID tie-breaker. It reconciles recorded URLs
+and updates affected session and message keys together, without accessing
+checkouts. Discovery or sync can then fill missing checkout URLs when the
+origin matches the stored identity. Without an original address, a legacy
+key retains literal SCP path delimiters.
 
 For this cache-only operation, top-level `scope` is the filter applied to the
 ledger. `locations` contains observed presences only; legacy rows that predate

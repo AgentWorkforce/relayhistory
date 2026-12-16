@@ -14,7 +14,7 @@ pub(super) fn resolve_missing_project_keys(conn: &Connection) -> Result<usize> {
          WHERE ((project_key IS NULL OR project_key_method IN ('path','inherited'))
                 AND (cwd IS NOT NULL OR repo_url IS NOT NULL))
             OR (project_key_method = 'remote' AND
-                ((source = 'claude' AND repo_url IS NULL AND cwd IS NOT NULL)
+                ((source IN ('claude','codex') AND repo_url IS NULL AND cwd IS NOT NULL)
                  OR (source = 'codex' AND repo_url IS NOT NULL AND project_key_origin IS NULL)
                  OR repo_url GLOB '*://*@*' OR repo_url GLOB '*://*[?#]*'
                  OR project_key GLOB '*[?#]*'))",
@@ -56,6 +56,30 @@ impl StoredIdentity {
         })
     }
 
+    fn remote_identity(&self, key: &str) -> CatalogIdentity {
+        let source = self.source.as_str();
+        let settled = CatalogIdentity::settled(source, key, self.url.as_deref());
+        if settled.url.is_some()
+            || !matches!(source, "claude" | "codex")
+            || (source == "codex" && self.url.is_some())
+        {
+            return settled;
+        }
+        // A checkout can supply a missing URL only for the same repository.
+        // A different origin must never override a recorded Codex identity.
+        let checkout = CatalogIdentity::observe(source, self.cwd.as_deref(), None);
+        let Some(url) = checkout.url.as_deref() else {
+            return settled;
+        };
+        if checkout.key == self.key
+            || crate::project_identity::canonicalize_remote_url(url).as_deref() == Some(key)
+        {
+            checkout
+        } else {
+            settled
+        }
+    }
+
     pub(crate) fn reconsider(
         &self,
         parents: Option<&Connection>,
@@ -65,18 +89,7 @@ impl StoredIdentity {
         let url = self.url.as_deref();
         let method = self.method.as_deref();
         let mut next = if let (Some("remote"), Some(key)) = (method, self.key.as_deref()) {
-            let mut settled = CatalogIdentity::settled(source, key, url);
-            if source == "claude" && settled.url.is_none() {
-                let checkout = CatalogIdentity::observe(source, cwd, None);
-                if checkout.url.is_some() {
-                    let via_checkout =
-                        CatalogIdentity::settled(source, key, checkout.url.as_deref());
-                    if via_checkout.url.is_some() {
-                        settled = via_checkout;
-                    }
-                }
-            }
-            settled
+            self.remote_identity(key)
         } else {
             CatalogIdentity::observe(source, cwd, url)
         };

@@ -653,6 +653,7 @@ fn writable_open_reconciles_legacy_project_filters_before_discovery_or_sync() {
                 .discovered,
             1
         );
+        store.sync(SyncOptions::default()).unwrap();
     }
     let raw = Connection::open(&db).unwrap();
     raw.execute(
@@ -660,6 +661,14 @@ fn writable_open_reconciles_legacy_project_filters_before_discovery_or_sync() {
         [],
     )
     .unwrap();
+    let updated = raw
+        .execute(
+            "UPDATE session_events SET project_key='origin.test/Org/Worktree'
+         WHERE session_id='codex-precedence'",
+            [],
+        )
+        .unwrap();
+    assert!(updated > 0);
     raw.execute_batch("ALTER TABLE sessions DROP COLUMN project_key_origin")
         .unwrap();
     drop(raw);
@@ -683,10 +692,20 @@ fn writable_open_reconciles_legacy_project_filters_before_discovery_or_sync() {
     let rw = open(home, &db);
     assert_eq!(list_for(&rw, "recorded.test/Org/App"), ["codex-precedence"]);
     assert!(list_for(&rw, "origin.test/Org/Worktree").is_empty());
+    let raw = Connection::open(&db).unwrap();
+    let repaired: usize = raw
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE session_id='codex-precedence'
+         AND project_key='recorded.test/Org/App' AND project_key_method='remote'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(repaired, updated);
 }
 
 #[test]
-fn unchanged_full_sync_after_upgrade_backfills_claude_repo_url_then_skips() {
+fn unchanged_full_sync_after_upgrade_backfills_checkout_urls_then_skips() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let checkout = home.join("checkout");
@@ -697,6 +716,7 @@ fn unchanged_full_sync_after_upgrade_backfills_claude_repo_url_then_skips() {
     )
     .unwrap();
     claude(home, "claude-upgrade", &checkout);
+    write_codex_rollout(home, "codex-upgrade", &checkout, None);
 
     let db = home.join("upgrade.db");
     let store = open(home, &db);
@@ -711,7 +731,7 @@ fn unchanged_full_sync_after_upgrade_backfills_claude_repo_url_then_skips() {
     // Simulate a pre-upgrade DB: null repo_url and an older sweep fingerprint.
     let raw = Connection::open(&db).unwrap();
     raw.execute(
-        "UPDATE sessions SET repo_url = NULL WHERE session_id = 'claude-upgrade'",
+        "UPDATE sessions SET repo_url = NULL, project_key_origin = NULL WHERE session_id IN ('claude-upgrade','codex-upgrade')",
         [],
     )
     .unwrap();
@@ -731,6 +751,12 @@ fn unchanged_full_sync_after_upgrade_backfills_claude_repo_url_then_skips() {
         "origin.test/Org/Upgrade",
     );
 
+    assert_repo(
+        &store,
+        "codex-upgrade",
+        "git@origin.test:Org/Upgrade.git",
+        "origin.test/Org/Upgrade",
+    );
     // Second unchanged plain sync still takes the fast path.
     let second = store.sync(SyncOptions::default()).unwrap();
     assert!(!second.swept);
@@ -766,6 +792,27 @@ fn legacy_claude_scp_path_with_query_delimiter_upgrades_key_and_url() {
         [],
     )
     .unwrap();
+
+    let config = checkout.join(".git/config");
+    let original = fs::read(&config).unwrap();
+    fs::remove_file(&config).unwrap();
+    let literal = "origin.test/Org/App?draft";
+    assert_eq!(
+        row(&store, "claude-scp").project_key.as_deref(),
+        Some(literal)
+    );
+    store
+        .discover(DiscoveryOptions::default().sources([Source::Claude]))
+        .unwrap();
+    let stored: String = raw
+        .query_row(
+            "SELECT project_key FROM sessions WHERE session_id='claude-scp'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, literal);
+    fs::write(config, original).unwrap();
 
     assert_eq!(
         store
