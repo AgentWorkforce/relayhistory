@@ -327,7 +327,13 @@ fn native_image_measurements_survive_projection() {
 fn omitted_private_fields_preserve_native_block_indices() {
     let home = tempfile::tempdir().unwrap();
     let (roots, _, path) = stage(home.path());
-    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let db = home.path().join("index.db");
+    let store = crate::SessionStore::open(crate::StoreOptions {
+        db_path: Some(db.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let conn = crate::store::open_db(&db).unwrap();
     let chat = CHAT.replace(
         r#"{"type":"text","text":"Blue."}"#,
         r#"{"type":"thinking","thinking":"SENTINEL","signature":"SENTINEL"},{"type":"other","private":"SENTINEL"},{"type":"text","text":"Blue."},{"type":"tool_use","name":"read","id":"call1","input":{"nested":[{"emailAddress":"SENTINEL","accountName":"SENTINEL"}]}}"#,
@@ -357,5 +363,30 @@ fn omitted_private_fields_preserve_native_block_indices() {
             )
             .unwrap();
         assert_eq!(tool, ("a1:3".into(), "call1".into()));
+        assert_private_fields_absent_from_serialized_feed(&store);
     }
+}
+
+// Serialize complete changes, including both typed evidence and stored columns.
+// Replaying from START also covers reconciliation that emitted no new revisions.
+fn assert_private_fields_absent_from_serialized_feed(store: &crate::SessionStore) {
+    use crate::{ChangeKind, ChangeQuery, Watermark};
+    let changes = store
+        .changes_since(Watermark::START, ChangeQuery::default())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for (kind, key) in [
+        (ChangeKind::SessionEvent, "a1:0"),
+        (ChangeKind::SessionEvent, "a1:3"),
+        (ChangeKind::ToolCall, "call1"),
+    ] {
+        assert!(changes.iter().any(|change| change.kind == kind
+            && change.record_key == key
+            && change.columns.is_some()));
+    }
+    let wire = serde_json::to_string(&changes).unwrap();
+    assert!(wire.contains("Blue."));
+    assert!(wire.contains("call1"));
+    assert!(!wire.contains("SENTINEL"));
 }
