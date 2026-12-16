@@ -174,6 +174,59 @@ pub(super) fn ensure_session_columns(conn: &Connection) -> Result<()> {
             "ALTER TABLE sessions ADD COLUMN project_key_origin TEXT;
                             DROP INDEX IF EXISTS idx_sessions_project_key;",
         )?;
+        reconcile_legacy_remote_identities(conn)?;
+    }
+    Ok(())
+}
+
+// Reconcile stored remote keys with the catalog projection before direct
+// indexed project filtering replaces the legacy compatibility scan.
+fn reconcile_legacy_remote_identities(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT source, session_id, project_key, project_key_method, repo_url
+         FROM sessions WHERE repo_url IS NOT NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut update = conn.prepare(
+        "UPDATE sessions SET project_key = ?1, project_key_method = ?2, repo_url = ?3
+         WHERE source = ?4 AND session_id = ?5",
+    )?;
+    for (source, session_id, key, method, url) in rows {
+        let (next_key, next_method, next_url) = if let (Some("remote"), Some(stored_key)) =
+            (method.as_deref(), key.as_deref())
+        {
+            let identity =
+                crate::project_identity::CatalogIdentity::settled(&source, stored_key, Some(&url));
+            (identity.key, method.clone(), identity.url)
+        } else {
+            let identity =
+                crate::project_identity::CatalogIdentity::observe(&source, None, Some(&url));
+            if identity.key.is_some() {
+                (identity.key, identity.method, identity.url)
+            } else {
+                (key.clone(), method.clone(), identity.url)
+            }
+        };
+        if next_key != key || next_method != method || next_url.as_deref() != Some(url.as_str()) {
+            update.execute(rusqlite::params![
+                next_key,
+                next_method,
+                next_url,
+                source,
+                session_id
+            ])?;
+        }
     }
     Ok(())
 }

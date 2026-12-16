@@ -629,3 +629,155 @@ fn claude_switch_to_unicode_host_clears_the_previous_repository_url() {
     discover();
     assert_eq!(stored(), expected);
 }
+
+#[test]
+fn writable_open_reconciles_legacy_project_filters_before_discovery_or_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let checkout = home.join("checkout");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        "[remote \"origin\"]\nurl = git@origin.test:Org/Worktree.git\n",
+    )
+    .unwrap();
+    codex(home, "codex-precedence", &checkout);
+
+    let db = home.join("legacy.db");
+    {
+        let store = open(home, &db);
+        assert_eq!(
+            store
+                .discover(DiscoveryOptions::default().sources([Source::Codex]))
+                .unwrap()
+                .discovered,
+            1
+        );
+    }
+    let raw = Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE sessions SET project_key = 'origin.test/Org/Worktree' WHERE session_id = 'codex-precedence'",
+        [],
+    )
+    .unwrap();
+    raw.execute_batch("ALTER TABLE sessions DROP COLUMN project_key_origin")
+        .unwrap();
+    drop(raw);
+
+    let list_for = |store: &SessionStore, key: &str| {
+        let mut query = CatalogQuery::default();
+        query.project_key = Some(key.into());
+        store
+            .sessions(query)
+            .map(|row| row.unwrap().session_id)
+            .collect::<Vec<_>>()
+    };
+
+    // Read-only filter before writable migration.
+    let ro = SessionStore::open(StoreOptions::default().db_path(&db).read_only(true)).unwrap();
+    assert_eq!(list_for(&ro, "recorded.test/Org/App"), ["codex-precedence"]);
+    assert!(list_for(&ro, "origin.test/Org/Worktree").is_empty());
+    drop(ro);
+
+    // Immediately after writable open, with NO discovery or sync in between.
+    let rw = open(home, &db);
+    assert_eq!(list_for(&rw, "recorded.test/Org/App"), ["codex-precedence"]);
+    assert!(list_for(&rw, "origin.test/Org/Worktree").is_empty());
+}
+
+#[test]
+fn unchanged_full_sync_after_upgrade_backfills_claude_repo_url_then_skips() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let checkout = home.join("checkout");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        "[remote \"origin\"]\nurl = git@origin.test:Org/Upgrade.git\n",
+    )
+    .unwrap();
+    claude(home, "claude-upgrade", &checkout);
+
+    let db = home.join("upgrade.db");
+    let store = open(home, &db);
+    store.sync(SyncOptions::default()).unwrap();
+    assert_repo(
+        &store,
+        "claude-upgrade",
+        "git@origin.test:Org/Upgrade.git",
+        "origin.test/Org/Upgrade",
+    );
+
+    // Simulate a pre-upgrade DB: null repo_url and an older sweep fingerprint.
+    let raw = Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE sessions SET repo_url = NULL WHERE session_id = 'claude-upgrade'",
+        [],
+    )
+    .unwrap();
+    let state_path = home.join(".sync-state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["source_fingerprint"] = serde_json::Value::String("g0000000000000000/pre-602".into());
+    fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+
+    // First plain sync after upgrade runs and backfills repo_url even though sources did not change.
+    let first = store.sync(SyncOptions::default()).unwrap();
+    assert!(first.swept);
+    assert_repo(
+        &store,
+        "claude-upgrade",
+        "git@origin.test:Org/Upgrade.git",
+        "origin.test/Org/Upgrade",
+    );
+
+    // Second unchanged plain sync still takes the fast path.
+    let second = store.sync(SyncOptions::default()).unwrap();
+    assert!(!second.swept);
+}
+
+#[test]
+fn legacy_claude_scp_path_with_query_delimiter_upgrades_key_and_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let checkout = home.join("checkout");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        "[remote \"origin\"]\nurl = git@origin.test:Org/App?draft.git\n",
+    )
+    .unwrap();
+    claude(home, "claude-scp", &checkout);
+
+    let db = home.join("scp.db");
+    let store = open(home, &db);
+    assert_eq!(
+        store
+            .discover(DiscoveryOptions::default().sources([Source::Claude]))
+            .unwrap()
+            .discovered,
+        1
+    );
+
+    // Simulate a legacy Claude catalog row holding the unescaped SCP key without repo_url.
+    let raw = Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE sessions SET project_key = 'origin.test/Org/App?draft', repo_url = NULL WHERE session_id = 'claude-scp'",
+        [],
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .discover(DiscoveryOptions::default().sources([Source::Claude]))
+            .unwrap()
+            .skipped_unchanged,
+        1
+    );
+    assert_repo(
+        &store,
+        "claude-scp",
+        "git@origin.test:Org/App?draft.git",
+        "origin.test/Org/App%3Fdraft",
+    );
+}

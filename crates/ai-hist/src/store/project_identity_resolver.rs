@@ -68,8 +68,12 @@ impl StoredIdentity {
             let mut settled = CatalogIdentity::settled(source, key, url);
             if source == "claude" && settled.url.is_none() {
                 let checkout = CatalogIdentity::observe(source, cwd, None);
-                if checkout.key == settled.key {
-                    settled.url = checkout.url;
+                if checkout.url.is_some() {
+                    let via_checkout =
+                        CatalogIdentity::settled(source, key, checkout.url.as_deref());
+                    if via_checkout.url.is_some() {
+                        settled = via_checkout;
+                    }
                 }
             }
             settled
