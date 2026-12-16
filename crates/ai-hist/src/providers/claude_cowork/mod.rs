@@ -12,7 +12,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 const ID: &str = "claude-cowork";
-const GENERATION: &str = "claude_cowork_v2";
+const GENERATION: &str = "claude_cowork_v3";
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
     id: ID,
     discovery: Discovery::Provider(|| Box::new(Provider)),
@@ -23,7 +23,7 @@ pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
     fixtures: Fixtures::Dir(ID),
 };
 pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
-    markers: false,
+    markers: true,
     message_ids: MessageIdOrigin::Provider,
     usage: None,
 };
@@ -56,7 +56,14 @@ fn resolve_roots(home: &Path, use_env: bool) -> ResolvedProviderRoots {
     };
     let root = base.join("Claude/local-agent-mode-sessions");
     ResolvedProviderRoots {
-        paths: vec![root.clone()],
+        paths: if use_env
+            && std::env::var_os("AI_HIST_CLAUDE_COWORK").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            vec![root.clone()]
+        } else {
+            Vec::new()
+        },
         default_root: Some(root),
         error: None,
     }
@@ -71,6 +78,7 @@ impl ShallowSessionProvider for Provider {
             EvidenceKind::History,
             EvidenceKind::SessionEvent,
             EvidenceKind::ToolCall,
+            EvidenceKind::SessionMarker,
         ]
     }
     fn enumerate(&self, env: &DiscoveryEnv<'_>, _: Option<usize>) -> Result<Vec<Candidate>> {
@@ -214,9 +222,8 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             }
         }
     }
-    if ctx.paths.is_none() && result.unread == 0 {
-        crate::providers::file_history::retire_missing(ctx.conn, ID, ctx.roots)?;
-    }
+    // A missing local transcript may be evicted while the chat survives.
+    // Only a validated replacement snapshot can retire evidence.
     ctx.state.insert(cache_key.into(), Value::Object(cache));
     Ok(result)
 }

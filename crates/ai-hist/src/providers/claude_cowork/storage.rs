@@ -29,8 +29,8 @@ fn children(dir: &Path, dirs: bool) -> Result<Vec<PathBuf>> {
     };
     for entry in entries {
         crate::ingest::check_capture_cancelled()?;
-        let entry = entry?;
-        let ty = entry.file_type()?;
+        let Ok(entry) = entry else { continue };
+        let Ok(ty) = entry.file_type() else { continue };
         if (dirs && ty.is_dir() && entry.file_name() != "skills-plugin") || (!dirs && ty.is_file())
         {
             paths.push(entry.path());
@@ -48,24 +48,7 @@ pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
                 if env.path_scope().is_some_and(|s| !s.mentions(&user)) {
                     continue;
                 }
-                for file in children(&user, false)? {
-                    if file.extension().is_none_or(|e| e != "json")
-                        || !file
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|s| s.starts_with("local_"))
-                    {
-                        continue;
-                    }
-                    let session = file.with_extension("");
-                    if env
-                        .path_scope()
-                        .is_some_and(|s| !s.mentions(&file) && !s.mentions(&session))
-                    {
-                        continue;
-                    }
-                    candidates_for_manifest(&file, &session, &mut out)?;
-                }
+                enumerate_user(env, &user, &mut out)?;
             }
         }
     }
@@ -90,7 +73,9 @@ fn candidates_for_manifest(file: &Path, session: &Path, out: &mut Vec<Candidate>
             if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
                 continue;
             }
-            let (stamp, modified) = crate::file_stamp_and_modified(&path)?;
+            let Ok((stamp, modified)) = crate::file_stamp_and_modified(&path) else {
+                continue;
+            };
             out.push(Candidate {
                 source: ID,
                 locator: path.to_string_lossy().into_owned(),
@@ -154,8 +139,14 @@ pub(super) fn shallow(scan: &ScanEnv<'_>, c: &Candidate) -> Result<ShallowSessio
 }
 
 pub(super) fn snapshot(path: &Path, ctx: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
+    ctx.validate(path)?;
+    let before = revision(path)?;
     let (m, file, size) = manifest(ctx, path)?;
     let bytes = ctx.read(path)?;
+    anyhow::ensure!(
+        before == revision(path)?,
+        "Cowork files changed during capture"
+    );
     let mut fold = crate::ingest::ClaudeMetaFold::for_path(path);
     let mut entries = Vec::new();
     let mut partial = false;
@@ -180,8 +171,11 @@ pub(super) fn snapshot(path: &Path, ctx: &AcquisitionContext<'_>) -> Result<Acqu
         {
             continue;
         }
+        if entry["isSidechain"] == true {
+            continue;
+        }
         fold.observe(&entry);
-        entries.push(entry);
+        entries.push(project(&entry));
     }
     anyhow::ensure!(!entries.is_empty(), "No Cowork messages");
     let meta = fold.finish(path).context("Missing Cowork identity")?;
@@ -195,12 +189,85 @@ pub(super) fn snapshot(path: &Path, ctx: &AcquisitionContext<'_>) -> Result<Acqu
         "entries": entries,
         "partial": partial,
         "firstPrompt": meta.first_prompt,
-        "cwd": meta.cwd,
+        "lastAssistant": meta.last_assistant_text,
     });
-    Ok(AcquiredSession::new(
+    let mut acquired = AcquiredSession::new(
         payload,
         (bytes.len() + size) as i64,
         count as i64,
         vec![path.into(), file],
-    ))
+    );
+    // Local concurrency token, deliberately outside the content hash.
+    acquired.payload["revision"] = before.into();
+    Ok(acquired)
+}
+
+pub(super) fn revision(path: &Path) -> Result<String> {
+    let file = path
+        .ancestors()
+        .nth(4)
+        .context("Missing Cowork directory")?
+        .with_extension("json");
+    let manifest = crate::file_stamp_and_modified(&file)?.0;
+    let transcript = crate::file_stamp_and_modified(path)?.0;
+    Ok(format!("{transcript}:{manifest}"))
+}
+
+fn project(entry: &Value) -> Value {
+    let message = &entry["message"];
+    serde_json::json!({
+        "type": entry["type"].as_str(),
+        "uuid": entry["uuid"].as_str(),
+        "parentUuid": entry["parentUuid"].as_str(),
+        "timestamp": time(&entry["timestamp"]),
+        "isMeta": entry["isMeta"].as_bool(),
+        "origin": {"kind": crate::ingest::control::origin_kind(entry.as_object().unwrap()).filter(|k| *k=="task-notification")},
+        "attachment": {"commandMode": crate::ingest::control::command_mode(entry.as_object().unwrap()).filter(|k| *k=="task-notification")},
+        "message": {
+            "role": message["role"].as_str(),
+            "model": message["model"].as_str(),
+            "content": content(&message["content"],true)
+        }
+    })
+}
+
+fn content(value: &Value, tools: bool) -> Value {
+    use serde_json::json;
+    let Some(blocks) = value.as_array() else {
+        return json!(value.as_str());
+    };
+    Value::Array(blocks.iter().filter_map(|b| Some(match b["type"].as_str()? {
+        "text" => json!({"type":"text","text":b["text"].as_str()}),
+        "image" => json!({"type":"image"}),
+        "tool_use" if tools => json!({"type":"tool_use","id":b["id"].as_str(),"name":b["name"].as_str(),"input":b["input"]}),
+        "tool_result" if tools => json!({"type":"tool_result","tool_use_id":b["tool_use_id"].as_str(),"is_error":b["is_error"].as_bool(),"content":content(&b["content"],false)}),
+        _ => return None,
+    })).collect())
+}
+
+fn enumerate_user(env: &DiscoveryEnv<'_>, user: &Path, out: &mut Vec<Candidate>) -> Result<()> {
+    for file in children(user, false)? {
+        if file.extension().is_none_or(|e| e != "json")
+            || !file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("local_"))
+        {
+            continue;
+        }
+        let session = file.with_extension("");
+        if env
+            .path_scope()
+            .is_some_and(|s| !s.mentions(&file) && !s.mentions(&session))
+        {
+            continue;
+        }
+        if let Err(error) = candidates_for_manifest(&file, &session, out) {
+            crate::ingest::check_capture_cancelled()?;
+            if error.downcast_ref::<std::io::Error>().is_none() {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }

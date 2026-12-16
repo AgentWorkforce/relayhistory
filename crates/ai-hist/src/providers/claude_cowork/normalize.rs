@@ -40,11 +40,17 @@ impl Transcript for Cowork {
         };
         let mut controls = vec![None; blocks.len()];
         let mut extra = Vec::new();
+        let mut inside = false;
         for (index, block) in blocks.iter_mut().enumerate() {
             if block["type"] != "text" {
                 continue;
             }
-            let part = split_system_reminders(block["text"].as_str().unwrap_or_default());
+            let text = block["text"].as_str().unwrap_or_default();
+            if !inside && !text.contains("<system-reminder>") {
+                controls[index] = kind.map(ControlKind::as_str);
+                continue;
+            }
+            let part = reminder_fragment(text, &mut inside);
             let mut reminders = part.reminders.into_iter();
             if part.prompt.is_empty() && reminders.len() > 0 {
                 block["text"] = reminders.next()?.into();
@@ -85,6 +91,10 @@ pub(super) fn check_identity(conn: &Connection, sid: &str, path: &Path) -> Resul
 }
 
 pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<usize> {
+    anyhow::ensure!(
+        payload["revision"] == storage::revision(path)?,
+        "Stale Cowork snapshot"
+    );
     let entries = payload["entries"]
         .as_array()
         .context("Cowork entries missing")?;
@@ -93,7 +103,7 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     let sid = m["cliSessionId"].as_str().context("Missing CLI id")?;
     check_identity(conn, sid, path)?;
     let shared = Snapshot::capture(conn, ID, sid)?;
-    let cwd = payload["cwd"].as_str();
+    let cwd = None;
     let mut keys = Keys::default();
     let written = uuid_transcript::write_rows::<Cowork>(conn, sid, cwd, entries, &mut keys)?;
     let complete = payload["partial"] == false;
@@ -122,8 +132,13 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
             cwd,
             git_branch: None,
             first_ts: first,
-            last_ts: m["lastActivityAt"].as_i64().unwrap_or(written.last),
-            last_assistant_text: complete.then_some(written.assistant.as_deref()).flatten(),
+            last_ts: m["lastActivityAt"]
+                .as_i64()
+                .unwrap_or_default()
+                .max(written.last),
+            last_assistant_text: complete
+                .then_some(payload["lastAssistant"].as_str())
+                .flatten(),
             raw_path: Some(&path.to_string_lossy()),
         },
     )?;
@@ -142,4 +157,25 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
         file_history::retire_locator_sessions(conn, ID, path, Some(sid))?;
     }
     Ok(written.inserted)
+}
+
+// Carry an open wrapper across native blocks, without synthesizing tag bytes
+// in the evidence or moving tool results to different slots.
+fn reminder_fragment(text: &str, inside: &mut bool) -> crate::ingest::control::ReminderSplit {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let joined;
+    let input = if *inside {
+        joined = format!("{OPEN}{text}");
+        &joined
+    } else {
+        text
+    };
+    let mut part = split_system_reminders(input);
+    let continued = *inside;
+    *inside = part.reminders.last().is_some_and(|r| !r.ends_with(CLOSE));
+    if continued {
+        part.reminders[0].drain(..OPEN.len());
+    }
+    part
 }

@@ -390,6 +390,8 @@ fn capture(fixture: &Fixture, home: &Path) -> Value {
     // layout has to win over whatever the machine running the tests sets.
     std::env::remove_var("XDG_DATA_HOME");
 
+    let cowork = fixture.source == "claude-cowork";
+    std::env::set_var("AI_HIST_CLAUDE_COWORK", if cowork { "1" } else { "0" });
     let db = home.join("ai-history.db");
     let mut notes: Vec<String> = Vec::new();
     if let Err(error) = sync_scoped_at(&db, SessionScope::Local) {
@@ -400,7 +402,11 @@ fn capture(fixture: &Fixture, home: &Path) -> Value {
     let mut diagnostics = Vec::new();
     {
         let conn = open_db(&db).expect("open history database");
-        let env = DiscoveryEnv::with_roots(&conn, home.to_path_buf(), opencode_db.clone());
+        let env = if cowork {
+            DiscoveryEnv::new(&conn)
+        } else {
+            DiscoveryEnv::with_roots(&conn, home.to_path_buf(), opencode_db.clone())
+        };
         let options = DiscoverOptions {
             scope: SessionScope::Local,
             sources: Vec::new(),
@@ -427,16 +433,17 @@ fn capture(fixture: &Fixture, home: &Path) -> Value {
     for (source, session_id) in &discovered {
         // Hydrate against the same explicit fixture roots used for discovery.
         // A workspace-scoped provider need not declare those roots in process env.
-        let result = hydrate_session_at_with_home(
-            &db,
-            &HydrateSessionOptions {
-                source: source.clone(),
-                session_id: session_id.clone(),
-                scope: SessionScope::Local,
-                include_related: true,
-            },
-            home,
-        );
+        let options = HydrateSessionOptions {
+            source: source.clone(),
+            session_id: session_id.clone(),
+            scope: SessionScope::Local,
+            include_related: true,
+        };
+        let result = if cowork {
+            ai_hist::hydrate_session_at(&db, &options)
+        } else {
+            hydrate_session_at_with_home(&db, &options, home)
+        };
         // Only what hydration *decided* is snapshotted. `capability`,
         // `discovery_state` and the `evidence` counters are derived bookkeeping
         // about one call, they duplicate what the evidence tables below already

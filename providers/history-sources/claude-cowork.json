@@ -17,11 +17,11 @@
   "capture": [
     {
       "evidence": "Local Cowork chats",
-      "coverage": "Manifest title and activity times joined by cliSessionId to Claude JSONL messages and inline tools. Account fields, audit logs and plugin trees are excluded. No usage or delegation inferred."
+      "coverage": "Off by default. Set AI_HIST_CLAUDE_COWORK=1 for environment discovery or configure explicit provider roots. Manifest title and times join main-thread text, inline calls and results, and image markers by cliSessionId. Control text is excluded from prompts. No account metadata, cwd, image bytes, sidechains, audit logs, plugin trees, usage or delegation."
     }
   ],
   "population": {
-    "evidence": ["history", "session_event", "tool_call"],
+    "evidence": ["history", "session_event", "tool_call", "session_marker"],
     "usage_accounting": "none"
   }
 }

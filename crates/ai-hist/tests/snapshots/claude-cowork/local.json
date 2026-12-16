@@ -107,7 +107,7 @@
       "repo_url": null,
       "session_id": "cli-demo",
       "source": "claude-cowork",
-      "source_stamp": "claude_cowork_v2:sha256:02cb11f122f9d1dd73ba<n>ced8bcda0500f4d03948432ffdec03921",
+      "source_stamp": "claude_cowork_v3:sha256:957c2b90cce8b139669feea05f5b6036cbb20556c04cee3d37c6f4604f15573f",
       "title": "Synthetic plan",
       "workspace_roots_json": null
     }

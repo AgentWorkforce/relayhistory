@@ -6,7 +6,12 @@ const MANIFEST: &str =
 const CHAT:&str=include_str!("../../../tests/fixtures/claude-cowork/local/org/user/local_demo/.claude/projects/-demo/cli-demo.jsonl");
 
 fn stage(home: &Path) -> (ProviderRoots, PathBuf, PathBuf) {
-    let roots = ProviderRoots::from_home(home.into(), home.join("opencode.db"));
+    let mut roots = ProviderRoots::from_home(home.into(), home.join("opencode.db"));
+    assert!(roots.for_provider(ID).is_empty());
+    roots.provider_roots.insert(
+        ID.into(),
+        vec![resolve_roots(home, false).default_root.unwrap()],
+    );
     let user = roots.for_provider(ID)[0].join("org/user");
     let path = user.join("local_demo/.claude/projects/-demo/cli-demo.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -88,7 +93,9 @@ fn controls_are_evidence_but_never_prompts_or_user_turns() {
     let (roots, _, path) = stage(home.path());
     let ctx = AcquisitionContext::new(ID, &roots);
     let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
-    let chat = r#"{"type":"user","uuid":"meta","sessionId":"cli-demo","timestamp":"2026-04-20T00:01:00Z","isMeta":true,"message":{"role":"user","content":"harnessnote"}}
+    let chat = r#"{"type":"user","uuid":"side","isSidechain":true,"sessionId":"cli-demo","timestamp":"2026-04-20T00:00:00Z","message":{"role":"user","content":"harnessnote"}}
+{"type":"user","uuid":"task","sessionId":"cli-demo","timestamp":"2026-04-20T00:00:00Z","message":{"role":"user","content":"<task-notification>harnessnote</task-notification>"}}
+{"type":"user","uuid":"meta","sessionId":"cli-demo","timestamp":"2026-04-20T00:01:00Z","isMeta":true,"message":{"role":"user","content":"harnessnote"}}
 {"type":"user","uuid":"only","sessionId":"cli-demo","timestamp":"2026-04-20T00:02:00Z","message":{"role":"user","content":"<system-reminder>harnessnote</system-reminder>"}}
 {"type":"user","uuid":"human","sessionId":"cli-demo","timestamp":"2026-04-20T00:03:00Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>harnessnote</system-reminder>"},{"type":"text","text":"Real question <system-reminder>harnessnote</system-reminder>"}]}}
 "#;
@@ -131,12 +138,164 @@ fn controls_are_evidence_but_never_prompts_or_user_turns() {
         assert_eq!(turns[0].blocks[0].byte_len, 13);
         let counts: (i64, i64) = conn
             .query_row(
-                "SELECT SUM(control_kind='meta'), SUM(control_kind='system_reminder')
+                "SELECT SUM(control_kind IN ('meta','task_notification')), SUM(control_kind='system_reminder')
                  FROM session_events WHERE source=?",
                 [ID],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(counts, (1, 3));
+        assert_eq!(counts, (2, 3));
     }
+}
+
+#[test]
+fn default_off_and_explicit_opt_in() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let off = ProviderRoots::from_home(home.path().into(), home.path().join("opencode.db"));
+    let conn = Connection::open_in_memory().unwrap();
+    for (roots, enabled) in [(off, false), (roots, true)] {
+        let env = DiscoveryEnv::with_provider_roots(&conn, roots.clone());
+        assert_eq!(
+            Provider.enumerate(&env, None).unwrap().len(),
+            usize::from(enabled)
+        );
+        assert_eq!(
+            snapshot(&path, &AcquisitionContext::new(ID, &roots)).is_ok(),
+            enabled
+        );
+        assert_eq!(!(ADAPTER.unwrap().watch_roots)(&roots).is_empty(), enabled);
+    }
+}
+
+#[test]
+fn unrelated_record_fields_do_not_change_content_stamp() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let ctx = AcquisitionContext::new(ID, &roots);
+    let baseline = snapshot(&path, &ctx).unwrap();
+    let changed = CHAT
+        .replace(
+            "\"uuid\":",
+            r#""emailAddress":"SENTINEL","cwd":"SENTINEL","uuid":"#,
+        )
+        .replace("\"role\":", r#""accountName":"SENTINEL","role":"#)
+        .replace("\"text\":", r#""extra":"SENTINEL","text":"#);
+    fs::write(&path, changed).unwrap();
+    let captured = snapshot(&path, &ctx).unwrap();
+    assert!(!captured.payload.to_string().contains("SENTINEL"));
+    assert_eq!(captured.stamp, baseline.stamp);
+}
+
+#[test]
+fn mixed_blocks_preserve_bytes_and_cross_block_reminders() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let original = "    keep indentation  \n";
+    for (first, second) in [
+        ("<system-reminder>x</system-reminder>", original),
+        ("<system-reminder>x", "y</system-reminder>human"),
+    ] {
+        let chat = serde_json::json!({"type":"user","uuid":"mixed","sessionId":"cli-demo","timestamp":1776643260000_i64,"message":{"role":"user","content":[{"type":"text","text":first},{"type":"text","text":second}]}});
+        fs::write(&path, chat.to_string()).unwrap();
+        let snapshot = snapshot(&path, &AcquisitionContext::new(ID, &roots)).unwrap();
+        write_snapshot(&conn, &snapshot.payload, &path).unwrap();
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM session_events WHERE control_kind IS NULL AND message_id='mixed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            text,
+            if second == original {
+                original
+            } else {
+                "human"
+            }
+        );
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM session_events WHERE control_kind='system_reminder'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1 + i64::from(second != original));
+    }
+}
+
+#[test]
+fn stale_and_missing_transcripts_preserve_newer_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, manifest, path) = stage(home.path());
+    let ctx = AcquisitionContext::new(ID, &roots);
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let old = snapshot(&path, &ctx).unwrap();
+    fs::write(
+        &manifest,
+        MANIFEST.replace("Synthetic plan", "Updated plan"),
+    )
+    .unwrap();
+    assert!(write_snapshot(&conn, &old.payload, &path).is_err());
+    let old = snapshot(&path, &ctx).unwrap();
+    let extra = r#"{"type":"assistant","uuid":"new","sessionId":"cli-demo","timestamp":1888000000000,"message":{"role":"assistant","content":"new answer"}}
+{"type":"assistant","uuid":"notice","sessionId":"cli-demo","timestamp":1888000000001,"message":{"role":"assistant","model":"<synthetic>","content":"notice"}}
+{"type":"assistant","uuid":"child","isSidechain":true,"sessionId":"cli-demo","timestamp":1888000000002,"message":{"role":"assistant","content":"side answer"}}"#;
+    fs::write(&path, format!("{CHAT}\n{extra}")).unwrap();
+    let run = || {
+        sweep(SweepContext {
+            conn: &conn,
+            roots: &roots,
+            state: &mut Default::default(),
+            paths: None,
+            repairs: &Default::default(),
+        })
+        .unwrap()
+    };
+    assert_eq!(run().unread, 0);
+    assert!(write_snapshot(&conn, &old.payload, &path).is_err());
+    fs::remove_file(&path).unwrap();
+    run();
+    let row:(String,i64,i64)=conn.query_row("SELECT last_assistant_text,last_activity_ms,(SELECT count(*) FROM session_events) FROM sessions",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row, ("new answer".into(), 1888000000001, 4));
+}
+
+#[test]
+fn tool_results_and_image_markers_survive_reconciliation() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let tools = r#"{"type":"assistant","uuid":"calls","sessionId":"cli-demo","timestamp":1776643260000,"message":{"role":"assistant","content":[{"type":"tool_use","id":"ok","name":"read","input":{}},{"type":"tool_use","id":"bad","name":"read","input":{}}]}}
+{"type":"user","uuid":"results","sessionId":"cli-demo","timestamp":1776643260001,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ok","content":[{"type":"text","text":"done","extra":"SENTINEL"}],"is_error":false},{"type":"tool_result","tool_use_id":"bad","content":"failed","is_error":true},{"type":"image","source":{"data":"SENTINEL"}}]}}"#;
+    fs::write(&path, format!("{CHAT}\n{tools}")).unwrap();
+    let captured = snapshot(&path, &AcquisitionContext::new(ID, &roots)).unwrap();
+    assert!(!captured.payload.to_string().contains("SENTINEL"));
+    for _ in 0..2 {
+        write_snapshot(&conn, &captured.payload, &path).unwrap();
+        for (id, text, status, error) in [
+            ("ok", "done", "completed", false),
+            ("bad", "failed", "errored", true),
+        ] {
+            let row:(String,String,bool)=conn.query_row("SELECT e.text,e.result_status,t.is_error FROM session_events e JOIN tool_calls t USING(tool_use_id) WHERE e.kind='tool_result' AND e.tool_use_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(row, (text.into(), status.into(), error));
+        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM session_markers WHERE subkind='image'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
+fn write_snapshot(conn: &Connection, payload: &Value, path: &Path) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    normalize::write(&tx, payload, path)?;
+    tx.commit()?;
+    Ok(())
 }
