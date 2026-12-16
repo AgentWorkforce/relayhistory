@@ -17,7 +17,7 @@
   "capture": [
     {
       "evidence": "Local Cowork chats",
-      "coverage": "Off by default. Set AI_HIST_CLAUDE_COWORK=1 for environment discovery or configure explicit provider roots. Manifest title and times join main-thread text, inline calls and results, and image markers by cliSessionId. Control text is excluded from prompts. No account metadata, cwd, image bytes, sidechains, audit logs, plugin trees, usage or delegation."
+      "coverage": "Off by default. Set AI_HIST_CLAUDE_COWORK=1 for environment discovery or configure explicit provider roots. Manifest title and times join main-thread text, inline tool names, IDs and results, and image markers by cliSessionId. Control text is excluded from prompts. No tool arguments, private thinking, account metadata, cwd, image bytes, sidechains, audit logs, plugin trees, usage or delegation."
     }
   ],
   "population": {

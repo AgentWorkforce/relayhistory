@@ -328,9 +328,16 @@ fn omitted_private_fields_preserve_native_block_indices() {
     let home = tempfile::tempdir().unwrap();
     let (roots, _, path) = stage(home.path());
     let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
-    let chat = CHAT.replace(r#"{"type":"text","text":"Blue."}"#,r#"{"type":"thinking","thinking":"SENTINEL","signature":"SENTINEL"},{"type":"other","private":"SENTINEL"},{"type":"text","text":"Blue."}"#);
+    let chat = CHAT.replace(
+        r#"{"type":"text","text":"Blue."}"#,
+        r#"{"type":"thinking","thinking":"SENTINEL","signature":"SENTINEL"},{"type":"other","private":"SENTINEL"},{"type":"text","text":"Blue."},{"type":"tool_use","name":"read","id":"call1","input":{"nested":[{"emailAddress":"SENTINEL","accountName":"SENTINEL"}]}}"#,
+    );
+    let ctx = AcquisitionContext::new(ID, &roots);
+    fs::write(&path, chat.replace("SENTINEL", "changed")).unwrap();
+    let baseline = snapshot(&path, &ctx).unwrap();
     fs::write(&path, chat).unwrap();
     let snap = snapshot(&path, &AcquisitionContext::new(ID, &roots)).unwrap();
+    assert_eq!(snap.stamp, baseline.stamp);
     assert!(!snap.payload.to_string().contains("SENTINEL"));
     for _ in 0..2 {
         write_snapshot(&conn, &snap.payload, &path).unwrap();
@@ -342,5 +349,13 @@ fn omitted_private_fields_preserve_native_block_indices() {
             )
             .unwrap();
         assert_eq!(uid, "a1:2");
+        let tool: (String, String) = conn
+            .query_row(
+                "SELECT event_uid,tool_use_id FROM session_events WHERE kind='tool_use'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tool, ("a1:3".into(), "call1".into()));
     }
 }

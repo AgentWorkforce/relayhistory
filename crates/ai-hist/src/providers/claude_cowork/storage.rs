@@ -242,9 +242,10 @@ fn content(value: &Value, tools: bool) -> Value {
             .filter_map(|b| match b["type"].as_str().unwrap_or_default() {
                 "text" => Some(json!({"type":"text","text":b["text"].as_str()})),
                 "image" => Some(json!({"type":"image"})),
+                // Tool arguments have no bounded schema and can contain account metadata.
                 "tool_use" if tools => Some(json!({
                     "type":"tool_use", "id":b["id"].as_str(),
-                    "name":b["name"].as_str(), "input":b["input"]
+                    "name":b["name"].as_str()
                 })),
                 "tool_result" if tools => Some(tool_result(b)),
                 // Preserve native indices without carrying private reasoning,
