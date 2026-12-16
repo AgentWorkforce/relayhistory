@@ -425,3 +425,30 @@ fn unreadable_sibling_does_not_block_sync() {
     assert_eq!(result.unread, 1);
     assert_eq!(result.inserted, 1);
 }
+
+#[test]
+fn root_listing_failure_requires_a_readable_store() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut roots, _, path) = stage(home.path());
+    let valid = roots.for_provider(ID)[0].clone();
+    let missing = home.path().join("absent");
+    let bad = home.path().join("not-a-directory");
+    fs::write(&bad, "fixture").unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    let mut scan = |paths| {
+        roots.provider_roots.insert(ID.into(), paths);
+        Provider.enumerate(
+            &DiscoveryEnv::with_provider_roots(&conn, roots.clone()),
+            None,
+        )
+    };
+    assert!(scan(vec![missing.clone()]).unwrap().is_empty());
+    assert!(scan(vec![bad.clone()]).is_err());
+    assert!(scan(vec![missing, bad.clone()]).is_err());
+    let candidates = scan(vec![bad, valid]).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().any(|c| c.session_id.is_none()));
+    assert!(candidates
+        .iter()
+        .any(|c| c.locator == path.to_string_lossy()));
+}

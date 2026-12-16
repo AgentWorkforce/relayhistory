@@ -48,10 +48,19 @@ pub(super) fn readable<T>(
 }
 
 fn children(dir: &Path, dirs: bool, out: &mut Vec<Candidate>) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
     let Some(entries) = readable(dir, fs::read_dir(dir).map_err(Into::into), out)? else {
-        return Ok(paths);
+        return Ok(Vec::new());
     };
+    collect_paths(dir, entries, dirs, out)
+}
+
+fn collect_paths(
+    dir: &Path,
+    entries: fs::ReadDir,
+    dirs: bool,
+    out: &mut Vec<Candidate>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     for entry in entries {
         crate::ingest::check_capture_cancelled()?;
         let Some(entry) = readable(dir, entry.map_err(Into::into), out)? else {
@@ -68,17 +77,43 @@ fn children(dir: &Path, dirs: bool, out: &mut Vec<Candidate>) -> Result<Vec<Path
     Ok(paths)
 }
 
+// Missing roots are normal on machines without Cowork. A failure to list
+// every available store is a provider failure, not an empty discovery.
+fn organizations(roots: &[PathBuf], out: &mut Vec<Candidate>) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut listed = false;
+    let mut failure = None;
+    for root in roots {
+        match fs::read_dir(root) {
+            Ok(entries) => {
+                listed = true;
+                paths.extend(collect_paths(root, entries, true, out)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let error = anyhow::Error::from(e).context("Cannot list Cowork root");
+                failure = Some(format!("{error:#}"));
+                readable::<()>(root, Err(error), out)?;
+            }
+        }
+    }
+    if !listed {
+        if let Some(reason) = failure {
+            anyhow::bail!(reason);
+        }
+    }
+    Ok(paths)
+}
+
 pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     env.provider_roots.ensure_provider_roots(ID)?;
     let mut out = Vec::new();
-    for root in env.provider_roots.for_provider(ID) {
-        for org in children(root, true, &mut out)? {
-            for user in children(&org, true, &mut out)? {
-                if env.path_scope().is_some_and(|s| !s.mentions(&user)) {
-                    continue;
-                }
-                enumerate_user(env, &user, &mut out)?;
+    for org in organizations(env.provider_roots.for_provider(ID), &mut out)? {
+        for user in children(&org, true, &mut out)? {
+            if env.path_scope().is_some_and(|s| !s.mentions(&user)) {
+                continue;
             }
+            enumerate_user(env, &user, &mut out)?;
         }
     }
     out.sort_by(|a, b| a.locator.cmp(&b.locator));
