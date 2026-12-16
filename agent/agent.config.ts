@@ -44,9 +44,11 @@ export default defineLayeredAgent({
   lead: { harness: "codex", model: "gpt-6.3-astra", openaiKeyParam: `/relaycast-agent-host/${stage}/openai-api-key-relayhistory` },
   // The Agent Relay sessions MCP, registered for Codex in ~/.codex/config.toml
   // (and for Claude Code in ~/.claude.json). Read by name only.
-  // Kit 0.1.57: dev runs on the staging Relay. profile "staging" renders the
-  // staging sessions MCP URL and RELAY_PROFILE=staging; prod keeps the kit's
-  // production defaults (no lines).
+  // Dev runs on the staging Relay only. profile "staging" renders the staging
+  // sessions MCP URL and RELAY_PROFILE=staging, and since kit 0.1.59 the lead
+  // also registers and replies on the staging Desktop's socket; before that it
+  // used production's, and staging refused its join_relay. Prod keeps the
+  // kit's production defaults (no lines).
   relaySessions: {
     tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory`,
     ...(stage === "dev" ? { profile: "staging" as const } : {}),
