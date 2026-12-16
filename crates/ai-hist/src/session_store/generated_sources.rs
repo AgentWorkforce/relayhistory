@@ -61,6 +61,8 @@ pub enum Source {
     OpenClaw,
     #[serde(rename = "capy")]
     Capy,
+    #[serde(rename = "claude-cowork")]
+    ClaudeCowork,
     #[cfg(test)]
     #[serde(rename = "test-fixture")]
     TestFixture,
@@ -97,6 +99,7 @@ impl Source {
         Self::GrokBot,
         Self::OpenClaw,
         Self::Capy,
+        Self::ClaudeCowork,
         #[cfg(test)]
         Self::TestFixture,
     ];
@@ -133,6 +136,7 @@ impl Source {
             "grok-bot",
             "openclaw",
             "capy",
+            "claude-cowork",
             #[cfg(test)]
             "test-fixture",
         ];
@@ -173,6 +177,7 @@ impl Source {
             ("grok-bot", Source::GrokBot),
             ("openclaw", Source::OpenClaw),
             ("capy", Source::Capy),
+            ("claude-cowork", Source::ClaudeCowork),
             #[cfg(test)]
             ("test-fixture", Source::TestFixture),
             #[cfg(test)]
@@ -214,6 +219,7 @@ impl Source {
             &crate::providers::grok_bot::METADATA,
             &crate::providers::openclaw::METADATA,
             &crate::providers::capy::METADATA,
+            &crate::providers::claude_cowork::METADATA,
             #[cfg(test)]
             &crate::providers::test_fixture::METADATA,
         ];

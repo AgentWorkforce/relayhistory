@@ -1,0 +1,117 @@
+{
+  "corpus_files": [
+    "claude-cowork/local"
+  ],
+  "discovery_diagnostics": [],
+  "file_edits": [],
+  "fixture": "claude-cowork/local",
+  "history": [
+    {
+      "project": null,
+      "prompt": "Suggest a color.",
+      "session_id": "cli-demo",
+      "source": "claude-cowork",
+      "timestamp_ms": 1776643260000
+    }
+  ],
+  "hydration": [
+    {
+      "related_session_ids": [],
+      "session_id": "cli-demo",
+      "source": "claude-cowork",
+      "status": "hydrated"
+    }
+  ],
+  "layout": "ProviderTree",
+  "notes": [],
+  "origin": "relayhistory",
+  "quirk": "Synthetic desktop manifest with distinct local and CLI IDs, account fields and control records.",
+  "session_events": [
+    {
+      "agent_id": null,
+      "call_index": null,
+      "control_kind": null,
+      "cwd": null,
+      "error_signal": null,
+      "event_index": null,
+      "event_source": null,
+      "event_uid": "u1:0",
+      "git_branch": null,
+      "kind": "text",
+      "message_id": "u1",
+      "model": null,
+      "parent_id": null,
+      "payload_bytes": null,
+      "payload_hash": null,
+      "payload_truncated": null,
+      "project": null,
+      "request_id": null,
+      "result_status": null,
+      "role": "user",
+      "session_id": "cli-demo",
+      "source": "claude-cowork",
+      "stop_reason": null,
+      "subagent_session_id": null,
+      "text": "Suggest a color.",
+      "token_json": null,
+      "tool_use_id": null,
+      "ts_ms": 1776643260000
+    },
+    {
+      "agent_id": null,
+      "call_index": null,
+      "control_kind": null,
+      "cwd": null,
+      "error_signal": null,
+      "event_index": null,
+      "event_source": null,
+      "event_uid": "a1:0",
+      "git_branch": null,
+      "kind": "text",
+      "message_id": "a1",
+      "model": "synthetic",
+      "parent_id": "u1",
+      "payload_bytes": null,
+      "payload_hash": null,
+      "payload_truncated": null,
+      "project": null,
+      "request_id": null,
+      "result_status": null,
+      "role": "assistant",
+      "session_id": "cli-demo",
+      "source": "claude-cowork",
+      "stop_reason": null,
+      "subagent_session_id": null,
+      "text": "Blue.",
+      "token_json": null,
+      "tool_use_id": null,
+      "ts_ms": 1776643320000
+    }
+  ],
+  "session_markers": [],
+  "session_relationships": [],
+  "sessions": [
+    {
+      "agent_version": null,
+      "cwd": null,
+      "discovery_state": "full",
+      "first_activity_ms": 1776643200000,
+      "first_prompt": "Suggest a color.",
+      "git_branch": null,
+      "initial_commit": null,
+      "last_activity_ms": 1776643800000,
+      "last_assistant_text": "Blue.",
+      "models_json": null,
+      "originator": null,
+      "raw_path": "<home>/<claude-user-data>/local-agent-mode-sessions/org/user/local_demo/.claude/projects/-demo/cli-demo.jsonl",
+      "repo_url": null,
+      "session_id": "cli-demo",
+      "source": "claude-cowork",
+      "source_stamp": "claude_cowork_v3:sha256:957c2b90cce8b139669feea05f5b6036cbb20556c04cee3d37c6f4604f15573f",
+      "title": "Synthetic plan",
+      "workspace_roots_json": null
+    }
+  ],
+  "source": "claude-cowork",
+  "tool_calls": []
+}

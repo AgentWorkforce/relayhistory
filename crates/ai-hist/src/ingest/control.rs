@@ -303,7 +303,7 @@ pub(crate) fn local_command_output_bytes(text: &str) -> usize {
 /// User text with its `<system-reminder>` blocks separated out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReminderSplit {
-    /// What remains once every reminder is removed, trimmed. Empty when the
+    /// What remains once every reminder is removed. Empty when the
     /// text was nothing but reminders.
     pub prompt: String,
     /// Each reminder block verbatim, tags included, in text order. Kept whole
@@ -317,6 +317,13 @@ pub(crate) struct ReminderSplit {
 /// A reminder that never closes runs to the end of the text: the wrapper
 /// opened, so what follows is the harness's, not the human's.
 pub(crate) fn split_system_reminders(text: &str) -> ReminderSplit {
+    let mut split = split_reminder_evidence(text);
+    split.prompt = split.prompt.trim().to_string();
+    split
+}
+
+/// Retain whitespace around human text when writing native event evidence.
+pub(crate) fn split_reminder_evidence(text: &str) -> ReminderSplit {
     let mut split = ReminderSplit::default();
     let mut prompt = String::new();
     let mut rest = text;
@@ -336,7 +343,7 @@ pub(crate) fn split_system_reminders(text: &str) -> ReminderSplit {
         }
     }
     prompt.push_str(rest);
-    split.prompt = prompt.trim().to_string();
+    split.prompt = prompt;
     split
 }
 

@@ -1,0 +1,27 @@
+{
+  "id": "claude-cowork",
+  "rust_id": "claude_cowork",
+  "variant": "ClaudeCowork",
+  "order": 520,
+  "aliases": [],
+  "fixtures": [
+    {
+      "source": "claude-cowork",
+      "name": "local",
+      "layout": "ProviderTree",
+      "origin": "RelayHistory",
+      "files": ["claude-cowork/local"],
+      "quirk": "Synthetic desktop manifest with distinct local and CLI IDs, account fields and control records."
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Local Cowork chats",
+      "coverage": "Off by default. Set AI_HIST_CLAUDE_COWORK=1 for environment discovery or configure explicit provider roots. Manifest title and times join main-thread text, inline tool names, IDs and results, and image markers by cliSessionId. Control text is excluded from prompts. No tool arguments, private thinking, account metadata, cwd, image bytes, sidechains, audit logs, plugin trees, usage or delegation."
+    }
+  ],
+  "population": {
+    "evidence": ["history", "session_event", "tool_call", "session_marker"],
+    "usage_accounting": "none"
+  }
+}

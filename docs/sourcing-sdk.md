@@ -1083,6 +1083,7 @@ handle.
 | antigravity | ✓ | ✓ | — | — | ✓ | none |
 | capy | — | — | — | — | — | none |
 | claude | ✓ | ✓ | ✓ | ✓ | ✓ | per-message |
+| claude-cowork | ✓ | ✓ | ✓ | — | — | none |
 | cline | ✓ | ✓ | ✓ | — | — | none |
 | codebuddy | ✓ | ✓ | ✓ | — | — | per-message |
 | codex | ✓ | ✓ | ✓ | ✓ | ✓ | cumulative-delta |
