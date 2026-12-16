@@ -81,3 +81,62 @@ fn partial_tail_preserves_messages_and_mismatched_records_are_excluded() {
     fs::write(&path, other).unwrap();
     assert!(snapshot(&path, &ctx).is_err());
 }
+
+#[test]
+fn controls_are_evidence_but_never_prompts_or_user_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let ctx = AcquisitionContext::new(ID, &roots);
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let chat = r#"{"type":"user","uuid":"meta","sessionId":"cli-demo","timestamp":"2026-04-20T00:01:00Z","isMeta":true,"message":{"role":"user","content":"harnessnote"}}
+{"type":"user","uuid":"only","sessionId":"cli-demo","timestamp":"2026-04-20T00:02:00Z","message":{"role":"user","content":"<system-reminder>harnessnote</system-reminder>"}}
+{"type":"user","uuid":"human","sessionId":"cli-demo","timestamp":"2026-04-20T00:03:00Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>harnessnote</system-reminder>"},{"type":"text","text":"Real question <system-reminder>harnessnote</system-reminder>"}]}}
+"#;
+    let filter = crate::QueryFilter {
+        limit: 10,
+        ..Default::default()
+    };
+    for tail in ["{", "", ""] {
+        fs::write(&path, format!("{chat}{tail}")).unwrap();
+        let acquired = snapshot(&path, &ctx).unwrap();
+        assert_eq!(acquired.payload["firstPrompt"], "Real question");
+        let tx = conn.unchecked_transaction().unwrap();
+        normalize::write(&tx, &acquired.payload, &path).unwrap();
+        tx.commit().unwrap();
+
+        if tail.is_empty() {
+            let preview: String = conn
+                .query_row(
+                    "SELECT first_prompt FROM sessions WHERE source=? AND session_id='cli-demo'",
+                    [ID],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(preview, "Real question");
+        }
+        assert!(
+            crate::store::search(&conn, &["harnessnote".into()], false, &filter)
+                .unwrap()
+                .is_empty()
+        );
+        let hits = crate::store::search(&conn, &["question".into()], false, &filter).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].prompt, "Real question");
+        let turns = crate::store::session_user_turns_page(&conn, ID, "cli-demo", 10, None)
+            .unwrap()
+            .user_turns;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].message_id.as_deref(), Some("human"));
+        assert_eq!(turns[0].blocks.len(), 1);
+        assert_eq!(turns[0].blocks[0].byte_len, 13);
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT SUM(control_kind='meta'), SUM(control_kind='system_reminder')
+                 FROM session_events WHERE source=?",
+                [ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 3));
+    }
+}

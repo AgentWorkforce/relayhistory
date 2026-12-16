@@ -10,7 +10,19 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::borrow::Cow;
 
+/// A provider can split injected text from human input. Replay and initial
+/// capture must use identical block indexes for stable event identities.
+pub(crate) struct UserContent {
+    pub content: Value,
+    pub controls: Vec<Option<&'static str>>,
+    pub prompt: Option<String>,
+}
+
 pub(crate) trait Transcript {
+    fn user_content(_entry: &Value) -> Option<UserContent> {
+        None
+    }
+
     const SOURCE: &'static str;
     const CODE: &'static str;
     fn time(entry: &Value) -> Result<Option<i64>>;
@@ -97,7 +109,10 @@ fn ordered_events<T: Transcript>(entries: &[Value]) -> Result<Vec<(i64, String)>
         let timestamp = T::time(entry)?
             .with_context(|| format!("{}_INVALID_RECORD: message timestamp", T::CODE))?;
         let id = blocks::string(T::CODE, entry, "uuid")?;
-        let content = &entry["message"]["content"];
+        let user = T::user_content(entry);
+        let content = user
+            .as_ref()
+            .map_or(&entry["message"]["content"], |u| &u.content);
         let blocks = content.as_array();
         if let Some(blocks) = blocks {
             if blocks.is_empty() {
@@ -183,13 +198,16 @@ pub(crate) fn message<T: Transcript>(
         ..Default::default()
     };
     T::timestamp_marker(conn, &base, entry, keys)?;
+    let user = T::user_content(entry);
+    let content = user.as_ref().map_or(&msg["content"], |u| &u.content);
+    let controls = user.as_ref().map_or(&[][..], |u| u.controls.as_slice());
     blocks::content(
         conn,
         &base,
-        &msg["content"],
+        content,
         keys,
         T::CODE,
-        blocks::Tools::Anthropic,
+        blocks::Tools::Anthropic(controls),
         result::<T>,
     )?;
     if role != "user"
@@ -199,7 +217,11 @@ pub(crate) fn message<T: Transcript>(
     {
         return Ok(0);
     }
-    blocks::prompt(conn, &base, T::text(&msg["content"]), keys)
+    let prompt = match user {
+        Some(u) => u.prompt.unwrap_or_default(),
+        None => T::text(content),
+    };
+    blocks::prompt(conn, &base, prompt, keys)
 }
 
 fn result<T: Transcript>(

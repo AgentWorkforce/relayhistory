@@ -12,7 +12,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 const ID: &str = "claude-cowork";
-const GENERATION: &str = "claude_cowork_v1";
+const GENERATION: &str = "claude_cowork_v2";
 pub(crate) const LOCAL_SOURCE: LocalSource = LocalSource {
     id: ID,
     discovery: Discovery::Provider(|| Box::new(Provider)),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ingest::control::{claude_record_control_kind, split_system_reminders, ControlKind};
 use crate::ingest::{upsert_session_rebuilt, SessionCatalogRow, ToolResultFacts};
 use crate::providers::file_history::{
     self,
@@ -17,6 +18,52 @@ impl Transcript for Cowork {
 
     fn text(content: &Value) -> String {
         crate::ingest::claude_user_text(content)
+    }
+
+    fn user_content(entry: &Value) -> Option<uuid_transcript::UserContent> {
+        let message = &entry["message"];
+        if message["role"] != "user" {
+            return None;
+        }
+        let content = &message["content"];
+        let split = split_system_reminders(&Self::text(content));
+        let kind = claude_record_control_kind(entry.as_object()?, &split.prompt);
+        if kind.is_none() && split.reminders.is_empty() {
+            return None;
+        }
+
+        // Keep non-text blocks in their native slots. Append injected reminders
+        // after the original blocks so tool-result identities do not shift.
+        let mut blocks = match content.as_array() {
+            Some(array) => array.clone(),
+            None => vec![serde_json::json!({"type":"text","text":content})],
+        };
+        let mut controls = vec![None; blocks.len()];
+        let mut extra = Vec::new();
+        for (index, block) in blocks.iter_mut().enumerate() {
+            if block["type"] != "text" {
+                continue;
+            }
+            let part = split_system_reminders(block["text"].as_str().unwrap_or_default());
+            let mut reminders = part.reminders.into_iter();
+            if part.prompt.is_empty() && reminders.len() > 0 {
+                block["text"] = reminders.next()?.into();
+                controls[index] = Some(ControlKind::SystemReminder.as_str());
+            } else {
+                block["text"] = part.prompt.into();
+                controls[index] = kind.map(ControlKind::as_str);
+            }
+            extra.extend(reminders);
+        }
+        for reminder in extra {
+            blocks.push(serde_json::json!({"type":"text","text":reminder}));
+            controls.push(Some(ControlKind::SystemReminder.as_str()));
+        }
+        Some(uuid_transcript::UserContent {
+            content: Value::Array(blocks),
+            controls,
+            prompt: kind.is_none().then_some(split.prompt),
+        })
     }
 
     fn marker_id(entry: &Value, index: usize) -> Result<Cow<'_, str>> {
