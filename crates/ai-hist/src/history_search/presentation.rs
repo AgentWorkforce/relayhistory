@@ -181,8 +181,8 @@ fn choose_occurrence(
             lowered_start == 0 || !folded_chars[lowered_start - 1].is_alphanumeric();
         let ends_token = lowered_start + term_len >= folded_chars.len()
             || !folded_chars[lowered_start + term_len].is_alphanumeric();
-        if prefix && starts_token || !prefix && starts_token && ends_token {
-            return Some((lowered_start, prefix || ends_token));
+        if starts_token && (prefix || ends_token) {
+            return Some((lowered_start, true));
         }
         if chosen.is_none() {
             chosen = Some(lowered_start);
@@ -279,5 +279,30 @@ pub fn compute_snippet(
             (snippet, true, Some(0))
         }
         (false, false) => (text.to_string(), false, Some(0)),
+    }
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    use super::choose_occurrence;
+
+    #[test]
+    fn prefix_prefers_a_token_start_over_an_embedded_match() {
+        let text = "scat catalog cat";
+        let chars: Vec<_> = text.chars().collect();
+        assert_eq!(
+            choose_occurrence(text, &chars, "cat", true),
+            Some((5, true))
+        );
+    }
+
+    #[test]
+    fn exact_match_requires_both_token_boundaries() {
+        let text = "scat catalog cat";
+        let chars: Vec<_> = text.chars().collect();
+        assert_eq!(
+            choose_occurrence(text, &chars, "cat", false),
+            Some((13, true))
+        );
     }
 }

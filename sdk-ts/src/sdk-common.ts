@@ -43,6 +43,7 @@ export const SOURCES = Object.freeze([
   'grok-bot',
   'openclaw',
   'capy',
+  'claude-cowork',
 ] as const);
 // END GENERATED PROVIDER SOURCES
 

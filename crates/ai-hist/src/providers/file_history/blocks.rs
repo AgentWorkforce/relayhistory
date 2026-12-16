@@ -46,9 +46,9 @@ pub(super) fn prompt(
     )
 }
 
-pub(super) enum Tools {
+pub(super) enum Tools<'a> {
     Pi,
-    Anthropic,
+    Anthropic(&'a [Option<&'static str>]),
 }
 
 pub(super) fn content(
@@ -76,12 +76,12 @@ pub(super) fn content(
         let (kind, text, tool_use_id) = match (&tools, kind) {
             (_, "text") => ("text", block["text"].as_str(), None),
             (_, "thinking") => ("thinking", block["thinking"].as_str(), None),
-            (Tools::Pi, "toolCall") | (Tools::Anthropic, "tool_use") => {
+            (Tools::Pi, "toolCall") | (Tools::Anthropic(_), "tool_use") => {
                 let id = call(conn, base, block, keys, code, &tools)?;
                 serialized = serde_json::to_string(block)?;
                 ("tool_use", Some(serialized.as_str()), Some(id))
             }
-            (Tools::Anthropic, "tool_result") => {
+            (Tools::Anthropic(_), "tool_result") => {
                 result(conn, base, block, &uid, keys)?;
                 continue;
             }
@@ -90,6 +90,12 @@ pub(super) fn content(
                 continue;
             }
         };
+        let mut raw_facts = base.raw_facts;
+        if let Tools::Anthropic(controls) = &tools {
+            if let Some(kind) = controls.get(index) {
+                raw_facts.control_kind = *kind;
+            }
+        }
         let facts = ToolResultFacts {
             tool_use_id,
             ..Default::default()
@@ -97,6 +103,7 @@ pub(super) fn content(
         insert_session_event(
             conn,
             &EventRow {
+                raw_facts,
                 event_uid: &uid,
                 kind,
                 tool_result_facts: Some(&facts),
@@ -161,7 +168,7 @@ fn call(
     let name = string(code, block, "name")?;
     let (arguments, path) = match tools {
         Tools::Pi => (&block["arguments"], "path"),
-        Tools::Anthropic => (&block["input"], "file_path"),
+        Tools::Anthropic(_) => (&block["input"], "file_path"),
     };
     let args = serde_json::to_string(arguments)?;
     insert_tool_call(
