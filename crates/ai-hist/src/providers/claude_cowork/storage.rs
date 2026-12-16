@@ -239,7 +239,7 @@ fn content(value: &Value, tools: bool) -> Value {
     Value::Array(
         blocks
             .iter()
-            .filter_map(|b| match b["type"].as_str()? {
+            .filter_map(|b| match b["type"].as_str().unwrap_or_default() {
                 "text" => Some(json!({"type":"text","text":b["text"].as_str()})),
                 "image" => Some(json!({"type":"image"})),
                 "tool_use" if tools => Some(json!({
@@ -247,6 +247,10 @@ fn content(value: &Value, tools: bool) -> Value {
                     "name":b["name"].as_str(), "input":b["input"]
                 })),
                 "tool_result" if tools => Some(tool_result(b)),
+                // Preserve native indices without carrying private reasoning,
+                // signatures or arbitrary unknown fields into the snapshot.
+                "thinking" if tools => Some(json!({"type":"thinking"})),
+                _ if tools => Some(json!({"type":"unknown"})),
                 _ => None,
             })
             .collect(),

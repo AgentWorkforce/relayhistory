@@ -322,3 +322,25 @@ fn native_image_measurements_survive_projection() {
         assert!(hashes.insert(row.1));
     }
 }
+
+#[test]
+fn omitted_private_fields_preserve_native_block_indices() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let chat = CHAT.replace(r#"{"type":"text","text":"Blue."}"#,r#"{"type":"thinking","thinking":"SENTINEL","signature":"SENTINEL"},{"type":"other","private":"SENTINEL"},{"type":"text","text":"Blue."}"#);
+    fs::write(&path, chat).unwrap();
+    let snap = snapshot(&path, &AcquisitionContext::new(ID, &roots)).unwrap();
+    assert!(!snap.payload.to_string().contains("SENTINEL"));
+    for _ in 0..2 {
+        write_snapshot(&conn, &snap.payload, &path).unwrap();
+        let uid: String = conn
+            .query_row(
+                "SELECT event_uid FROM session_events WHERE text='Blue.'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(uid, "a1:2");
+    }
+}
