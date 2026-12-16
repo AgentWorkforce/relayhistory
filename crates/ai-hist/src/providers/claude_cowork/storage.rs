@@ -21,6 +21,22 @@ pub(super) fn time(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str().and_then(crate::parse_iso_ms))
 }
 
+// A file may disappear between listing and stat. Other failures mean
+// discovery was incomplete and must not be recorded as a successful sweep.
+pub(super) fn unless_missing<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn children(dir: &Path, dirs: bool) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let entries = match fs::read_dir(dir) {
@@ -29,8 +45,12 @@ fn children(dir: &Path, dirs: bool) -> Result<Vec<PathBuf>> {
     };
     for entry in entries {
         crate::ingest::check_capture_cancelled()?;
-        let Ok(entry) = entry else { continue };
-        let Ok(ty) = entry.file_type() else { continue };
+        let Some(entry) = unless_missing(entry.map_err(Into::into))? else {
+            continue;
+        };
+        let Some(ty) = unless_missing(entry.file_type().map_err(Into::into))? else {
+            continue;
+        };
         if (dirs && ty.is_dir() && entry.file_name() != "skills-plugin") || (!dirs && ty.is_file())
         {
             paths.push(entry.path());
@@ -73,7 +93,8 @@ fn candidates_for_manifest(file: &Path, session: &Path, out: &mut Vec<Candidate>
             if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
                 continue;
             }
-            let Ok((stamp, modified)) = crate::file_stamp_and_modified(&path) else {
+            let Some((stamp, modified)) = unless_missing(crate::file_stamp_and_modified(&path))?
+            else {
                 continue;
             };
             out.push(Candidate {
@@ -290,12 +311,7 @@ fn enumerate_user(env: &DiscoveryEnv<'_>, user: &Path, out: &mut Vec<Candidate>)
         {
             continue;
         }
-        if let Err(error) = candidates_for_manifest(&file, &session, out) {
-            crate::ingest::check_capture_cancelled()?;
-            if error.downcast_ref::<std::io::Error>().is_none() {
-                return Err(error);
-            }
-        }
+        unless_missing(candidates_for_manifest(&file, &session, out))?;
     }
     Ok(())
 }

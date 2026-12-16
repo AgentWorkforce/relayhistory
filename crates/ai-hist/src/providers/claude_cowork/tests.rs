@@ -135,7 +135,7 @@ fn controls_are_evidence_but_never_prompts_or_user_turns() {
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].message_id.as_deref(), Some("human"));
         assert_eq!(turns[0].blocks.len(), 1);
-        assert_eq!(turns[0].blocks[0].byte_len, 13);
+        assert_eq!(turns[0].blocks[0].byte_len, 14);
         let counts: (i64, i64) = conn
             .query_row(
                 "SELECT SUM(control_kind IN ('meta','task_notification')), SUM(control_kind='system_reminder')
@@ -195,7 +195,7 @@ fn mixed_blocks_preserve_bytes_and_cross_block_reminders() {
     let original = "    keep indentation  \n";
     for (first, second) in [
         ("<system-reminder>x</system-reminder>", original),
-        ("<system-reminder>x", "y</system-reminder>human"),
+        ("<system-reminder>x", "y</system-reminder>    human  \n"),
     ] {
         let chat = serde_json::json!({"type":"user","uuid":"mixed","sessionId":"cli-demo","timestamp":1776643260000_i64,"message":{"role":"user","content":[{"type":"text","text":first},{"type":"text","text":second}]}});
         fs::write(&path, chat.to_string()).unwrap();
@@ -213,7 +213,7 @@ fn mixed_blocks_preserve_bytes_and_cross_block_reminders() {
             if second == original {
                 original
             } else {
-                "human"
+                "    human  \n"
             }
         );
         let n: i64 = conn
@@ -389,4 +389,14 @@ fn assert_private_fields_absent_from_serialized_feed(store: &crate::SessionStore
     assert!(wire.contains("Blue."));
     assert!(wire.contains("call1"));
     assert!(!wire.contains("SENTINEL"));
+}
+
+#[test]
+fn discovery_only_ignores_missing_files() {
+    use std::io::{Error, ErrorKind};
+    let failure = |kind| Err::<(), _>(anyhow::Error::from(Error::from(kind)).context("stat"));
+    assert!(storage::unless_missing(failure(ErrorKind::NotFound))
+        .unwrap()
+        .is_none());
+    assert!(storage::unless_missing(failure(ErrorKind::PermissionDenied)).is_err());
 }

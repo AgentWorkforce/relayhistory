@@ -52,7 +52,7 @@ impl Transcript for Cowork {
             }
             let part = reminder_fragment(text, &mut inside);
             let mut reminders = part.reminders.into_iter();
-            if part.prompt.is_empty() && reminders.len() > 0 {
+            if part.prompt.trim().is_empty() && reminders.len() > 0 {
                 block["text"] = reminders.next()?.into();
                 controls[index] = Some(ControlKind::SystemReminder.as_str());
             } else {
@@ -176,7 +176,7 @@ fn reminder_fragment(text: &str, inside: &mut bool) -> crate::ingest::control::R
     } else {
         text
     };
-    let mut part = split_system_reminders(input);
+    let mut part = crate::ingest::control::split_reminder_evidence(input);
     let continued = *inside;
     *inside = part.reminders.last().is_some_and(|r| !r.ends_with(CLOSE));
     if continued {
