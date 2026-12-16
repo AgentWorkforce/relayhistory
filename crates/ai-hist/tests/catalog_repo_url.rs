@@ -870,3 +870,41 @@ fn cached_legacy_uri_matches_before_query_and_fragment_are_removed() {
         "legacy-uri"
     );
 }
+
+#[test]
+fn a_uri_suffix_cannot_claim_an_unrelated_cached_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let checkout = home.join("checkout");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    let config = checkout.join(".git/config");
+    fs::write(
+        &config,
+        "[remote \"origin\"]\nurl = https://old.test/Org/App.git\n",
+    )
+    .unwrap();
+    claude(home, "cached-origin", &checkout);
+    let db = home.join("checkout.db");
+    let store = open(home, &db);
+    let discover = || {
+        store
+            .discover(DiscoveryOptions::default().sources([Source::Claude]))
+            .unwrap()
+    };
+    assert_eq!(discover().discovered, 1);
+    let raw = Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE sessions SET repo_url=NULL WHERE session_id='cached-origin'",
+        [],
+    )
+    .unwrap();
+    for delimiter in ["?", "#"] {
+        fs::write(&config, format!(
+            "[remote \"origin\"]\nurl = \"https://new.test/Team/Fork.git{delimiter}redirect=https://mirror@old.test/Org/App.git\"\n"
+        )).unwrap();
+        assert_eq!(discover().skipped_unchanged, 1);
+        let cached = row(&store, "cached-origin");
+        assert_eq!(cached.project_key.as_deref(), Some("old.test/Org/App"));
+        assert_eq!(cached.repo_url, None);
+    }
+}

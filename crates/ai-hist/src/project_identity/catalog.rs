@@ -40,7 +40,7 @@ impl CatalogIdentity {
     pub fn matching_checkout(source: &str, cwd: &str, stored: &str) -> Option<Self> {
         let raw = checkout_url(cwd.trim())?;
         let (key, url) = remote(&raw)?;
-        if key != stored && super::canonicalize_remote_url(&raw).as_deref() != Some(stored) {
+        if key != stored && !matches_legacy_key(&raw, &key, stored) {
             return None;
         }
         Some(Self::repository(source, key, Some(url?), "checkout"))
@@ -84,6 +84,22 @@ impl CatalogIdentity {
         }
         result
     }
+}
+
+fn matches_legacy_key(raw: &str, resolved: &str, stored: &str) -> bool {
+    if split_scp_like(raw.trim()).is_some() {
+        return super::canonicalize_remote_url(raw).as_deref() == Some(stored);
+    }
+    // Only the URI path may contribute the legacy suffix. An @ in the path,
+    // query or fragment must never move the authority boundary.
+    let Some((_, path)) = strip_url_scheme(raw.trim()).and_then(|uri| uri.split_once('/')) else {
+        return false;
+    };
+    let Some((host, _)) = resolved.split_once('/') else {
+        return false;
+    };
+    let legacy_path = strip_dot_git(path.trim_end_matches('/'));
+    stored == format!("{host}/{legacy_path}")
 }
 
 fn checkout_url(cwd: &str) -> Option<String> {
