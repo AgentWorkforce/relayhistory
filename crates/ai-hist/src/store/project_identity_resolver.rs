@@ -67,17 +67,10 @@ impl StoredIdentity {
         }
         // A checkout can supply a missing URL only for the same repository.
         // A different origin must never override a recorded Codex identity.
-        let checkout = CatalogIdentity::observe(source, self.cwd.as_deref(), None);
-        let Some(url) = checkout.url.as_deref() else {
-            return settled;
-        };
-        if checkout.key == self.key
-            || crate::project_identity::canonicalize_remote_url(url).as_deref() == Some(key)
-        {
-            checkout
-        } else {
-            settled
-        }
+        self.cwd
+            .as_deref()
+            .and_then(|cwd| CatalogIdentity::matching_checkout(source, cwd, key))
+            .unwrap_or(settled)
     }
 
     pub(crate) fn reconsider(

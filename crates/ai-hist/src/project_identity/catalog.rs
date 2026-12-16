@@ -20,22 +20,30 @@ impl CatalogIdentity {
         let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self::default();
         };
-        if !crate::protected_folder::keeping_raw_path(cwd) {
-            let checkout = resolve_project_identity(cwd);
-            if let Some((key, url)) = checkout.repo_url.as_deref().and_then(remote) {
-                return Self::repository(
-                    source,
-                    key,
-                    url.filter(|_| matches!(source, "claude" | "codex")),
-                    "checkout",
-                );
-            }
+        if let Some((key, url)) = checkout_url(cwd).as_deref().and_then(remote) {
+            return Self::repository(
+                source,
+                key,
+                url.filter(|_| matches!(source, "claude" | "codex")),
+                "checkout",
+            );
         }
         Self {
             key: Some(cwd.into()),
             method: Some("path".into()),
             ..Self::default()
         }
+    }
+
+    /// Match the original address under both encodings before discarding
+    /// URI queries or escaping literal SCP delimiters. Never persist the raw URL.
+    pub fn matching_checkout(source: &str, cwd: &str, stored: &str) -> Option<Self> {
+        let raw = checkout_url(cwd.trim())?;
+        let (key, url) = remote(&raw)?;
+        if key != stored && super::canonicalize_remote_url(&raw).as_deref() != Some(stored) {
+            return None;
+        }
+        Some(Self::repository(source, key, Some(url?), "checkout"))
     }
 
     fn repository(source: &str, key: String, url: Option<String>, origin: &'static str) -> Self {
@@ -76,6 +84,13 @@ impl CatalogIdentity {
         }
         result
     }
+}
+
+fn checkout_url(cwd: &str) -> Option<String> {
+    if cwd.is_empty() || crate::protected_folder::keeping_raw_path(cwd) {
+        return None;
+    }
+    resolve_project_identity(cwd).repo_url
 }
 
 // URI query strings and fragments may contain credentials. SCP paths are

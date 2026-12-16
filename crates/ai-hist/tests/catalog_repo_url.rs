@@ -828,3 +828,45 @@ fn legacy_claude_scp_path_with_query_delimiter_upgrades_key_and_url() {
         "origin.test/Org/App%3Fdraft",
     );
 }
+
+#[test]
+fn cached_legacy_uri_matches_before_query_and_fragment_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let checkout = home.join("checkout");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        "[remote \"origin\"]\nurl = \"https://origin.test/Org/App.git?download=1#part\"\n",
+    )
+    .unwrap();
+    claude(home, "legacy-uri", &checkout);
+    let db = home.join("uri.db");
+    let store = open(home, &db);
+    let discover = || {
+        store
+            .discover(DiscoveryOptions::default().sources([Source::Claude]))
+            .unwrap()
+    };
+    assert_eq!(discover().discovered, 1);
+    let raw = Connection::open(&db).unwrap();
+    raw.execute(
+        "UPDATE sessions SET project_key='origin.test/Org/App.git?download=1#part',
+         repo_url=NULL WHERE session_id='legacy-uri'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(discover().skipped_unchanged, 1);
+    assert_repo(
+        &store,
+        "legacy-uri",
+        "https://origin.test/Org/App.git",
+        "origin.test/Org/App",
+    );
+    let mut query = CatalogQuery::default();
+    query.project_key = Some("origin.test/Org/App".into());
+    assert_eq!(
+        store.sessions(query).next().unwrap().unwrap().session_id,
+        "legacy-uri"
+    );
+}
