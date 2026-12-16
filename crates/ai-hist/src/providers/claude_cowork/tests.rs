@@ -299,3 +299,26 @@ fn write_snapshot(conn: &Connection, payload: &Value, path: &Path) -> Result<()>
     tx.commit()?;
     Ok(())
 }
+
+#[test]
+fn native_image_measurements_survive_projection() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, _, path) = stage(home.path());
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let mut hashes = std::collections::HashSet::new();
+    for data in ["SENTINEL_RED", "SENTINEL_BLUE"] {
+        let native = serde_json::json!([{"type":"image","source":{"type":"base64","data":data}}]);
+        let facts = crate::ingest::ToolResultFacts::from_payload(&native);
+        let result = serde_json::json!({"type":"user","sessionId":"cli-demo","uuid":"photo","timestamp":1776643260001_i64,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"screenshot","content":native}]}});
+        fs::write(&path, format!("{CHAT}\n{result}")).unwrap();
+        let snap = snapshot(&path, &AcquisitionContext::new(ID, &roots)).unwrap();
+        assert!(!snap.payload.to_string().contains("SENTINEL"));
+        write_snapshot(&conn, &snap.payload, &path).unwrap();
+        let row:(i64,String,bool)=conn.query_row("SELECT payload_bytes,payload_hash,payload_truncated FROM session_events WHERE message_id='photo'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(Some(row.0), facts.payload_bytes);
+        assert_eq!(Some(&row.1), facts.payload_hash.as_ref());
+        assert_eq!(Some(row.2), facts.payload_truncated);
+        assert!(hashes.insert(row.1));
+    }
+}

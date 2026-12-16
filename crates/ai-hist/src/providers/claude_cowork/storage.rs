@@ -236,13 +236,36 @@ fn content(value: &Value, tools: bool) -> Value {
     let Some(blocks) = value.as_array() else {
         return json!(value.as_str());
     };
-    Value::Array(blocks.iter().filter_map(|b| Some(match b["type"].as_str()? {
-        "text" => json!({"type":"text","text":b["text"].as_str()}),
-        "image" => json!({"type":"image"}),
-        "tool_use" if tools => json!({"type":"tool_use","id":b["id"].as_str(),"name":b["name"].as_str(),"input":b["input"]}),
-        "tool_result" if tools => json!({"type":"tool_result","tool_use_id":b["tool_use_id"].as_str(),"is_error":b["is_error"].as_bool(),"content":content(&b["content"],false)}),
-        _ => return None,
-    })).collect())
+    Value::Array(
+        blocks
+            .iter()
+            .filter_map(|b| match b["type"].as_str()? {
+                "text" => Some(json!({"type":"text","text":b["text"].as_str()})),
+                "image" => Some(json!({"type":"image"})),
+                "tool_use" if tools => Some(json!({
+                    "type":"tool_use", "id":b["id"].as_str(),
+                    "name":b["name"].as_str(), "input":b["input"]
+                })),
+                "tool_result" if tools => Some(tool_result(b)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+// Measure the native output before dropping opaque data. Never retain the
+// screenshot itself or derive a native hash from an image placeholder.
+fn tool_result(block: &Value) -> Value {
+    let facts = crate::ingest::ToolResultFacts::from_payload(&block["content"]);
+    serde_json::json!({
+        "type":"tool_result",
+        "tool_use_id":block["tool_use_id"].as_str(),
+        "is_error":block["is_error"].as_bool(),
+        "content":content(&block["content"],false),
+        "payload_bytes":facts.payload_bytes,
+        "payload_hash":facts.payload_hash,
+        "payload_truncated":facts.payload_truncated
+    })
 }
 
 fn enumerate_user(env: &DiscoveryEnv<'_>, user: &Path, out: &mut Vec<Candidate>) -> Result<()> {

@@ -77,7 +77,12 @@ impl Transcript for Cowork {
     }
 
     fn result_facts(block: &Value) -> ToolResultFacts {
-        let mut facts = ToolResultFacts::from_payload(&block["content"]);
+        let mut facts = ToolResultFacts {
+            payload_bytes: block["payload_bytes"].as_i64(),
+            payload_hash: block["payload_hash"].as_str().map(str::to_owned),
+            payload_truncated: block["payload_truncated"].as_bool(),
+            ..Default::default()
+        };
         facts.tool_use_id = block["tool_use_id"].as_str().map(str::to_owned);
         let error = block["is_error"].as_bool();
         facts.result_status = error.map(|e| if e { "errored" } else { "completed" }.into());
