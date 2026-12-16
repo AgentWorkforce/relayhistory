@@ -183,6 +183,11 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
     }
     for candidate in candidates {
         crate::ingest::check_capture_cancelled()?;
+        if candidate.session_id.is_none() {
+            result.unread += 1;
+            cache.remove(&candidate.locator);
+            continue;
+        }
         let path = Path::new(&candidate.locator);
         let generation = GENERATION;
         if let Some(previous) = cache.get(&candidate.locator) {

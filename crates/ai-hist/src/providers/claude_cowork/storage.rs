@@ -21,34 +21,43 @@ pub(super) fn time(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str().and_then(crate::parse_iso_ms))
 }
 
-// A file may disappear between listing and stat. Other failures mean
-// discovery was incomplete and must not be recorded as a successful sweep.
-pub(super) fn unless_missing<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+// Report per-path failures through discovery and the sweep without losing
+// healthy siblings. A concurrent removal is ordinary absence.
+pub(super) fn readable<T>(
+    path: &Path,
+    result: Result<T>,
+    out: &mut Vec<Candidate>,
+) -> Result<Option<T>> {
+    let Err(error) = result else {
+        return result.map(Some);
+    };
+    crate::ingest::check_capture_cancelled()?;
+    let Some(io) = error.downcast_ref::<std::io::Error>() else {
+        return Err(error);
+    };
+    if io.kind() != std::io::ErrorKind::NotFound {
+        out.push(Candidate {
+            source: ID,
+            locator: path.to_string_lossy().into_owned(),
+            session_id: None,
+            recency_hint_ms: None,
+            stamp: format!("unreadable:{:?}", io.kind()),
+        });
     }
+    Ok(None)
 }
 
-fn children(dir: &Path, dirs: bool) -> Result<Vec<PathBuf>> {
+fn children(dir: &Path, dirs: bool, out: &mut Vec<Candidate>) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
-        other => other?,
+    let Some(entries) = readable(dir, fs::read_dir(dir).map_err(Into::into), out)? else {
+        return Ok(paths);
     };
     for entry in entries {
         crate::ingest::check_capture_cancelled()?;
-        let Some(entry) = unless_missing(entry.map_err(Into::into))? else {
+        let Some(entry) = readable(dir, entry.map_err(Into::into), out)? else {
             continue;
         };
-        let Some(ty) = unless_missing(entry.file_type().map_err(Into::into))? else {
+        let Some(ty) = readable(&entry.path(), entry.file_type().map_err(Into::into), out)? else {
             continue;
         };
         if (dirs && ty.is_dir() && entry.file_name() != "skills-plugin") || (!dirs && ty.is_file())
@@ -63,8 +72,8 @@ pub(super) fn enumerate(env: &DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
     env.provider_roots.ensure_provider_roots(ID)?;
     let mut out = Vec::new();
     for root in env.provider_roots.for_provider(ID) {
-        for org in children(root, true)? {
-            for user in children(&org, true)? {
+        for org in children(root, true, &mut out)? {
+            for user in children(&org, true, &mut out)? {
                 if env.path_scope().is_some_and(|s| !s.mentions(&user)) {
                     continue;
                 }
@@ -88,12 +97,13 @@ fn candidates_for_manifest(file: &Path, session: &Path, out: &mut Vec<Candidate>
     // Compare a basename rather than joining an untrusted manifest value.
     let expected = format!("{}.jsonl", m.cli_session_id);
     let (manifest_stamp, _) = crate::file_stamp_and_modified(file)?;
-    for project in children(&projects, true)? {
-        for path in children(&project, false)? {
+    for project in children(&projects, true, out)? {
+        for path in children(&project, false, out)? {
             if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
                 continue;
             }
-            let Some((stamp, modified)) = unless_missing(crate::file_stamp_and_modified(&path))?
+            let Some((stamp, modified)) =
+                readable(&path, crate::file_stamp_and_modified(&path), out)?
             else {
                 continue;
             };
@@ -140,6 +150,11 @@ fn manifest(ctx: &AcquisitionContext<'_>, path: &Path) -> Result<(Manifest, Path
 }
 
 pub(super) fn shallow(scan: &ScanEnv<'_>, c: &Candidate) -> Result<ShallowSession> {
+    anyhow::ensure!(
+        c.session_id.is_some(),
+        "Cowork discovery failed: {}",
+        c.stamp
+    );
     let (m, _, size) = manifest(
         &AcquisitionContext::new(ID, scan.provider_roots),
         Path::new(&c.locator),
@@ -295,7 +310,7 @@ fn tool_result(block: &Value) -> Value {
 }
 
 fn enumerate_user(env: &DiscoveryEnv<'_>, user: &Path, out: &mut Vec<Candidate>) -> Result<()> {
-    for file in children(user, false)? {
+    for file in children(user, false, out)? {
         if file.extension().is_none_or(|e| e != "json")
             || !file
                 .file_stem()
@@ -311,7 +326,7 @@ fn enumerate_user(env: &DiscoveryEnv<'_>, user: &Path, out: &mut Vec<Candidate>)
         {
             continue;
         }
-        unless_missing(candidates_for_manifest(&file, &session, out))?;
+        readable(&file, candidates_for_manifest(&file, &session, out), out)?;
     }
     Ok(())
 }

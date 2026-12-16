@@ -395,8 +395,33 @@ fn assert_private_fields_absent_from_serialized_feed(store: &crate::SessionStore
 fn discovery_only_ignores_missing_files() {
     use std::io::{Error, ErrorKind};
     let failure = |kind| Err::<(), _>(anyhow::Error::from(Error::from(kind)).context("stat"));
-    assert!(storage::unless_missing(failure(ErrorKind::NotFound))
-        .unwrap()
-        .is_none());
-    assert!(storage::unless_missing(failure(ErrorKind::PermissionDenied)).is_err());
+    let mut out = Vec::new();
+    let file = Path::new("local_denied.json");
+    storage::readable(file, failure(ErrorKind::NotFound), &mut out).unwrap();
+    assert!(out.is_empty());
+    storage::readable(file, failure(ErrorKind::PermissionDenied), &mut out).unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out[0].session_id.is_none());
+    assert!(out[0].stamp.contains("PermissionDenied"));
+}
+
+#[test]
+fn unreadable_sibling_does_not_block_sync() {
+    let home = tempfile::tempdir().unwrap();
+    let (roots, manifest, _) = stage(home.path());
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let user = manifest.parent().unwrap();
+    fs::write(user.join("local_bad.json"), MANIFEST).unwrap();
+    // A regular file in place of a directory produces an I/O error even as root.
+    fs::write(user.join("local_bad"), "not a directory").unwrap();
+    let result = sweep(SweepContext {
+        conn: &conn,
+        roots: &roots,
+        state: &mut Default::default(),
+        paths: None,
+        repairs: &Default::default(),
+    })
+    .unwrap();
+    assert_eq!(result.unread, 1);
+    assert_eq!(result.inserted, 1);
 }
