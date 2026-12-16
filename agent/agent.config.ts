@@ -47,8 +47,9 @@ export default defineLayeredAgent({
   // Dev runs on the staging Relay only. profile "staging" renders the staging
   // sessions MCP URL and RELAY_PROFILE=staging, and since kit 0.1.59 the lead
   // also registers and replies on the staging Desktop's socket; before that it
-  // used production's, and staging refused its join_relay. Prod keeps the
-  // kit's production defaults (no lines).
+  // used production's, and staging refused its join_relay. Kit 0.1.66 turns off
+  // send_relay_message for this Codex lead, so replies go through that socket.
+  // Prod keeps the kit's production defaults (no lines).
   relaySessions: {
     tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory`,
     ...(stage === "dev" ? { profile: "staging" as const } : {}),
