@@ -236,10 +236,9 @@ arrived at, and the three are not interchangeable:
 | `path` | no remote resolved, so the key is the directory and is only meaningful on the machine that produced it |
 | `inherited` | adopted from the delegating parent session, because the child's own directory resolved to nothing canonical |
 
-The rules match burn's `crates/relayburn-sdk/src/reader/git.rs` vector for
-vector, so `burn --group-by project` and a RelayHistory rollup agree on the
-same checkout. No `git` subprocess is involved: git's configuration is read
-directly, in the scopes and precedence git itself uses — system
+The host and path rules match Burn’s Git canonicalization test vectors.
+Burn consumes the catalog key for remote and inherited identities.
+RelayHistory reads Git configuration directly, starting with system settings
 (`$GIT_CONFIG_SYSTEM` or `/etc/gitconfig`, unless `$GIT_CONFIG_NOSYSTEM`), then
 global (`$GIT_CONFIG_GLOBAL`, else **both** `$XDG_CONFIG_HOME/git/config` and
 `~/.gitconfig`, in that order — git reads both, and `git config --global
@@ -286,8 +285,22 @@ database that predates the columns migrates without inventing keys, and the
 next sync or hydration fills them. `null` means "not resolved", never "no
 project".
 
-A key is resolved from the working directory, or from a remote the provider
-recorded (Codex's `session_meta.payload.git.repository_url`). A `path` key is
+Claude and Codex capture the effective Git `origin` during discovery and full
+ingest. Codex prefers `session_meta.payload.git.repository_url`, its
+`remote_url` alias or the SQLite thread’s recorded remote, even when the
+checkout is missing. A history-only update uses the latest catalog directory.
+It can refresh a checkout-derived key but preserves a recorded or unclassified
+legacy remote. Only the local writer uses `project_key_origin`. The change
+feed carries the resulting identity and omits that bookkeeping column.
+
+The catalog strips URI userinfo, queries and fragments. SCP addresses use
+`git@` and retain literal paths. In SCP keys, `%`, `?` and `#` become `%25`,
+`%3F` and `%23` so distinct names stay distinct. A Unicode host or empty
+port can yield a key with a null URL. A new remote replaces both fields
+together. Cached Claude discovery can fill a missing URL only when the
+checkout matches the stored key. Path and inherited keys supply no URL.
+
+A `path` key is
 never final: full sync and general discovery reconsider eligible catalog rows,
 so a session whose checkout was deleted picks up the canonical key when a
 recorded remote makes one available. Exact-path capture instead observes each
@@ -308,6 +321,16 @@ Filter a listing to one project with `ai-hist sessions list --project <key>`
 key, not a path or a prefix. `ai-hist stats` groups `top_projects` by the key
 and reports `grouped_by`; `--by-cwd` (SDK: `stats({ byCwd: true })`) restores
 the per-directory grouping.
+
+Current catalogs filter on the indexed key written during acquisition.
+Read-only catalogs predating provenance can recover a recorded key from
+the URL before applying the page limit. This compatibility read may scan
+candidates in recency order. A writable upgrade extends the existing
+project index with the session ID tie-breaker. It reconciles recorded URLs
+and updates affected session and message keys together, without accessing
+checkouts. Discovery or sync can then fill missing checkout URLs when the
+origin matches the stored identity. Without an original address, a legacy
+key retains literal SCP path delimiters.
 
 For this cache-only operation, top-level `scope` is the filter applied to the
 ledger. `locations` contains observed presences only; legacy rows that predate
@@ -411,7 +434,7 @@ contract:
 | `models` | observed, best effort | model ids seen inside the bounded read; empty means "not seen cheaply", not "no model" |
 | `originator` | observed | the client that started the session: codex `session_meta.originator`; claude record `entrypoint` (`cli`, `claude-desktop` for the Claude app, `sdk-ts`) |
 | `agent_version` | observed | agent CLI version |
-| `repo_url` | observed | remote URL, when the provider records one |
+| `repo_url` | observed or derived | sanitized recorded remote or Git checkout origin |
 | `initial_commit` | observed | commit the session started from |
 | `workspace_roots` | observed | extra workspace roots, when the provider records them |
 | `raw_path` | observed | provider file this row came from; the session/task URL for remote rows; `null` for database-backed sources |
@@ -496,7 +519,7 @@ evidence through `ai-hist`. Gaps in capture affect every consumer.
 
 | Source | `session_id` | `cwd` | `git_branch` | `first_activity` | `last_activity` | `first_prompt` | `models` | `originator` | `agent_version` | `repo_url` | `initial_commit` | `workspace_roots` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **claude** | ✓ | ✓ | ✓ | ✓ | ✓ (tail) | ✓ | ✓ (head) | ✓ (record `entrypoint`, or the desktop app's fork record matched by `cliSessionId`) | ✓ (record `version`) | – | – | – |
+| **claude** | ✓ | ✓ | ✓ | ✓ | ✓ (tail) | ✓ | ✓ (head) | ✓ (record `entrypoint`, or the desktop app's fork record matched by `cliSessionId`) | ✓ (record `version`) | ✓ (checkout origin) | – | – |
 | **codex** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **cursor** | ✓ (dir name; a subagent's file stem) | ✓ (decoded path) | – (never) | ✓ (injected `<timestamp>`) | ✓ (injected `<timestamp>`, else mtime) | ✓ | ✓ (if a build writes `message.model`) | – | – | – | – | – |
 | **grok** | ✓ | ✓ | ✓ | ✓ (`updates.jsonl`, else `summary.json`) | ✓ (`updates.jsonl`, else `summary.json`) | ✓ | ✓ | – | – | – | – | – |

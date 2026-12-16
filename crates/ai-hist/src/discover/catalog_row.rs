@@ -8,6 +8,34 @@ fn json_string_list(raw: Option<String>) -> Vec<String> {
 }
 
 pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShallowSession> {
+    let mut session = raw_session(row)?;
+    if let (Some("remote"), Some(key)) = (
+        session.project_key_method.as_deref(),
+        session.project_key.as_deref(),
+    ) {
+        let identity = crate::project_identity::CatalogIdentity::settled(
+            &session.source,
+            key,
+            session.repo_url.as_deref(),
+        );
+        session.project_key = identity.key;
+        session.repo_url = identity.url;
+    } else if session.repo_url.is_some() {
+        let identity = crate::project_identity::CatalogIdentity::observe(
+            &session.source,
+            None,
+            session.repo_url.as_deref(),
+        );
+        session.repo_url = identity.url;
+        if identity.key.is_some() {
+            session.project_key = identity.key;
+            session.project_key_method = identity.method;
+        }
+    }
+    Ok(session)
+}
+
+pub(super) fn raw_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShallowSession> {
     let (session_kind, agent_name, lifecycle, locations) = kind_agent_and_locations(row)?;
     Ok(ShallowSession {
         source: row.get(0)?,

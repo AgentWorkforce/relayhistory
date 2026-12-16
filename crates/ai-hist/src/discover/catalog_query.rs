@@ -86,8 +86,9 @@ pub(super) fn catalog_list_query(
         ),
         SessionScope::All => {}
     }
-    let multi_source_after =
-        options.after.is_some() && options.sources.len() > 1 && options.scope != SessionScope::Remote;
+    let multi_source_after = options.after.is_some()
+        && options.sources.len() > 1
+        && options.scope != SessionScope::Remote;
     if !options.sources.is_empty() && !multi_source_after {
         let placeholders = vec!["?"; options.sources.len()].join(", ");
         // For multi-provider remote continuations, keep the IN filter out of
@@ -247,11 +248,30 @@ pub fn list_session_catalog(
     conn: &Connection,
     options: &CatalogListOptions,
 ) -> Result<Vec<ShallowSession>> {
-    let (sql, args) = catalog_list_query(options);
+    // Only pre-provenance archives may need a recorded URL to recover
+    // the key before applying the limit. Current catalogs seek directly.
+    let legacy = options.project_key.is_some() && !crate::store::has_project_origin(conn)?;
+    let mut query;
+    let options_for_sql = if legacy {
+        query = options.clone();
+        query.project_key = None;
+        query.limit = Some(-1);
+        &query
+    } else {
+        options
+    };
+    let (sql, args) = catalog_list_query(options_for_sql);
     let mut stmt = conn.prepare(&sql)?;
     let params = rusqlite::params_from_iter(args.iter().map(|arg| arg.as_ref()));
     let rows = stmt
         .query_map(params, row_to_session)?
+        .filter(|row| {
+            !legacy
+                || row
+                    .as_ref()
+                    .map_or(true, |r| r.project_key == options.project_key)
+        })
+        .take(options.limit.unwrap_or(DEFAULT_CATALOG_LIMIT) as usize)
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

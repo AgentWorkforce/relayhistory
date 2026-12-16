@@ -6,7 +6,8 @@ pub(crate) fn sweep_generation() -> String {
         "{}|tool_result_fidelity={TOOL_RESULT_FIDELITY_GENERATION}\
          |raw_message_facts={RAW_MESSAGE_FACTS_GENERATION}\
          |codex_fork_replay={CODEX_FORK_REPLAY_GENERATION}\
-         |codex_metadata_backfill={CODEX_METADATA_BACKFILL_GENERATION}",
+         |codex_metadata_backfill={CODEX_METADATA_BACKFILL_GENERATION}\
+         |catalog_repo_url=v1",
         SWEEP_PARSER_GENERATIONS
             .iter()
             .map(|s| (*s).to_owned())

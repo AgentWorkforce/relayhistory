@@ -59,6 +59,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+#[cfg(test)]
 use crate::project_identity::ProjectKeyMethod;
 use crate::{
     now_ms, open_db_readonly, upsert_session_presence, EvidenceKind, SessionLocation, SessionScope,
@@ -307,7 +308,7 @@ pub struct ShallowSession {
     /// Agent CLI version (codex `cli_version`, claude record `version`).
     /// Observed.
     pub agent_version: Option<String>,
-    /// Repository remote URL, when the provider records one. Observed.
+    /// Sanitized repository URL from recorded metadata or the Git checkout.
     pub repo_url: Option<String>,
     /// Commit the session started from, when the provider records one. Observed.
     pub initial_commit: Option<String>,
@@ -3109,7 +3110,7 @@ fn fetch_catalog_row(
 ) -> Result<Option<ShallowSession>> {
     Ok(conn
         .prepare_cached(&CATALOG_ROW_SQL)
-        .and_then(|mut stmt| stmt.query_row(params![source, session_id], row_to_session))
+        .and_then(|mut stmt| stmt.query_row(params![source, session_id], catalog_row::raw_session))
         .ok())
 }
 
@@ -3214,113 +3215,33 @@ pub(crate) const OBSERVED_SESSION_BY_LOCATOR_SQL: &str = "SELECT MIN(session_id)
        AND raw_locator=? AND access_state='available' \
      HAVING COUNT(*) > 0";
 
-/// Re-resolve the project identity of a row served straight from the catalog.
-///
-/// The stamp shortcut is right about everything the transcript says and wrong
-/// about the one field derived from the filesystem beside it. A session first
-/// seen before its checkout had an `origin` would otherwise keep its path key
-/// on every later pass, because the transcript never changes and so the row is
-/// never reconsidered.
-///
-/// This runs where the row is read rather than as a sweep at the end of the
-/// pass, because the row is *streamed*: `on_row` hands it to the caller as
-/// soon as the window is decided, so a later correction would fix the catalog
-/// and still have emitted the stale value — the JSONL a consumer parses would
-/// disagree with the database it came from.
-///
-/// For the same reason, the answer it streams must be the answer the
-/// end-of-pass refresh will store, so a cached child that is about to inherit
-/// its parent's repository is given that key here rather than the path its own
-/// directory resolves to.
-///
-/// Only a key that is absent, a path, or inherited can change, and an
-/// inherited one only for the child's own `remote`. A `remote` key is never
-/// touched, and inheritance is never traded for a path. The write is skipped
-/// entirely when the answer is the one already stored, which is the usual
-/// case: these are reconsidered because they *might* be upgradable, and almost
-/// never are.
+/// Upgrade before streaming so cached discovery agrees with maintenance.
 fn upgrade_cached_project_identity(conn: &Connection, row: &mut ShallowSession) -> Result<()> {
     #[cfg(test)]
     crate::store::project_identity_resolver::note_observation();
-    let stored = row.project_key_method.as_deref();
-    if stored == Some(ProjectKeyMethod::Remote.as_str()) {
-        // The strongest answer there is. Nothing this function can learn
-        // improves on it, so do not even touch the filesystem.
-        return Ok(());
-    }
-    let resolved =
-        crate::project_identity::identity_for(row.cwd.as_deref(), row.repo_url.as_deref());
-    let candidate = match resolved {
-        // The session's own repository beats anything borrowed.
-        Some((key, ProjectKeyMethod::Remote)) => Some((key, ProjectKeyMethod::Remote)),
-        // Anything weaker has to be weighed against what the end-of-pass
-        // refresh is about to do to this row. Deciding that here, and not only
-        // in the pass, is what keeps the row this function streams equal to
-        // the row the pass will store: a consumer reading
-        // `sessions discover --json` beside the catalog must not be told two
-        // different projects.
-        //
-        // `inheritable_parent_project_key` is asked even when this row already
-        // holds a borrowed key, because the key it borrowed can go stale — the
-        // same refresh may promote its parent to a `remote` of its own, and
-        // pass 2 then lends the new one down.
-        weaker => {
-            match crate::store::inheritable_parent_project_key(
-                conn,
-                &row.source,
-                &row.session_id,
-            )? {
-                Some(parent) => Some((parent, ProjectKeyMethod::Inherited)),
-                // An inherited key is borrowed, so it outranks a path: a child
-                // whose directory still resolves to nothing canonical keeps
-                // the parent's repository, which is the point of inheriting it.
-                None if stored == Some(ProjectKeyMethod::Inherited.as_str()) => None,
-                None => weaker,
+    let previous = crate::store::project_identity_resolver::StoredIdentity {
+        source: row.source.clone(),
+        id: row.session_id.clone(),
+        cwd: row.cwd.clone(),
+        url: row.repo_url.clone(),
+        key: row.project_key.clone(),
+        method: row.project_key_method.clone(),
+    };
+    if let Some(next) = previous.reconsider(Some(conn))? {
+        if previous.update(conn, &next)? == 0 {
+            if let Some(current) = catalog_row(conn, &row.source, &row.session_id, false)? {
+                row.project_key = current.project_key;
+                row.project_key_method = current.project_key_method;
+                row.repo_url = current.repo_url;
             }
+        } else {
+            row.project_key = next.key;
+            row.project_key_method = next.method;
+            row.repo_url = next.url;
         }
-    };
-    let Some((key, method)) = candidate else {
-        return Ok(());
-    };
-    if row.project_key.as_deref() == Some(key.as_str()) && stored == Some(method.as_str()) {
-        return Ok(());
     }
-    // The same precedence the merge and the refresh pass apply, as a guard:
-    // this runs outside any transaction, so a hydrate or a concurrent sync may
-    // have settled the row since it was read.
-    let changed = conn.execute(
-        "UPDATE sessions SET project_key = ?1, project_key_method = ?2 \
-         WHERE source = ?3 AND session_id = ?4 \
-           AND (project_key IS NULL \
-                OR project_key_method = 'path' \
-                OR (project_key_method = 'inherited' \
-                    AND ?2 IN ('remote', 'inherited')))",
-        params![key, method.as_str(), row.source, row.session_id],
-    )?;
-    if changed == 0 {
-        // Refused: someone else knows better. Stream what the catalog holds
-        // rather than what this function wanted it to hold — an emitted key no
-        // row anywhere agrees with is worse than a stale one, because nothing
-        // downstream can tell it is wrong.
-        if let Some((key, method)) = conn
-            .query_row(
-                "SELECT project_key, project_key_method FROM sessions \
-                 WHERE source = ?1 AND session_id = ?2",
-                params![row.source, row.session_id],
-                |stored| Ok((stored.get(0)?, stored.get(1)?)),
-            )
-            .optional()?
-        {
-            row.project_key = key;
-            row.project_key_method = method;
-        }
-        return Ok(());
-    }
-    row.project_key = Some(key);
-    row.project_key_method = Some(method.as_str().to_string());
     Ok(())
 }
-
 
 /// Write a shallow row into the catalog, returning the merged row as stored.
 ///
@@ -3426,22 +3347,22 @@ fn upsert_shallow_session_in_transaction(
     // preferred over walking the working directory, which may no longer exist
     // by the time the transcript is read. Resolving here rather than in each
     // provider's shallow reader keeps every source on one code path.
-    let resolved = session.project_key.clone().map(|key| {
-        (
-            key,
-            session
-                .project_key_method
-                .clone()
-                .unwrap_or_else(|| ProjectKeyMethod::PathFallback.as_str().to_string()),
+    let identity = if let (Some(key), Some("remote")) =
+        (&session.project_key, session.project_key_method.as_deref())
+    {
+        crate::project_identity::CatalogIdentity::settled(
+            &session.source, key, session.repo_url.as_deref(),
         )
-    });
-    let resolved = resolved.or_else(|| {
-        crate::project_identity::identity_for(session.cwd.as_deref(), session.repo_url.as_deref())
-            .map(|(key, method)| (key, method.as_str().to_string()))
-    });
-    let (project_key, project_key_method) = match resolved {
-        Some((key, method)) => (Some(key), Some(method)),
-        None => (None, None),
+    } else if let Some(key) = &session.project_key {
+        crate::project_identity::CatalogIdentity {
+            key: Some(key.clone()),
+            method: Some(session.project_key_method.clone().unwrap_or_else(|| "path".into())),
+            ..Default::default()
+        }
+    } else {
+        crate::project_identity::CatalogIdentity::observe(
+            &session.source, session.cwd.as_deref(), session.repo_url.as_deref(),
+        )
     };
     let mut row = conn.prepare_cached(&UPSERT_SESSION_SQL)?.query_row(
         params![
@@ -3459,19 +3380,20 @@ fn upsert_shallow_session_in_transaction(
             json_array_or_none(&session.models),
             session.originator,
             session.agent_version,
-            session.repo_url,
+            identity.url,
             session.initial_commit,
             json_array_or_none(&session.workspace_roots),
             session.source_stamp,
             // Remote provenance belongs on its presence; a local transcript
             // remains the canonical raw path used by local readers and sync.
             location.as_str(),
-            project_key,
-            project_key_method,
+            identity.key,
+            identity.method,
             session.title,
             session.session_kind,
             session.agent_name,
             session.lifecycle.to_column(),
+            identity.origin,
         ],
         row_to_session,
     )?;

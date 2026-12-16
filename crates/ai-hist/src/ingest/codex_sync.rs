@@ -396,7 +396,7 @@ fn upsert_codex_root_catalog(
     let Some(first) = outcome.first_ts else {
         return Ok(());
     };
-    upsert_session(
+    upsert_session_inner(
         conn,
         &SessionCatalogRow {
             session_id: &meta.session_id,
@@ -408,6 +408,8 @@ fn upsert_codex_root_catalog(
             last_assistant_text: outcome.last_assistant_text.as_deref(),
             raw_path: Some(&rollout.to_string_lossy()),
         },
+        ActivityWindow::Expand,
+        meta.repo_url.as_deref(),
     )?;
     if outcome.from_start && (outcome.first_prompt.is_some() || outcome.saw_fork_replay) {
         conn.execute(

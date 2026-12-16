@@ -1767,7 +1767,7 @@ pub struct CatalogSession {
     pub originator: Option<String>,
     /// Agent CLI version. Claude, codex.
     pub agent_version: Option<String>,
-    /// Repository remote. Codex.
+    /// Sanitized repository URL from recorded metadata or the Git checkout.
     pub repo_url: Option<String>,
     /// Commit the session started from. Codex.
     pub initial_commit: Option<String>,

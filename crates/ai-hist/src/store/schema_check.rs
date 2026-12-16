@@ -156,6 +156,89 @@ pub(super) fn schema_has_required_indexes(conn: &Connection, indexes: &[&[&str]]
     Schema::check(conn, |schema| schema.core_current(conn, indexes))
 }
 
+// Local provenance is required only by writers. Older read-only stores
+// can still serve the public projection without migrating.
+pub(crate) fn has_project_origin(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM pragma_table_info('sessions') WHERE name='project_key_origin'",
+        )?
+        .exists([])?)
+}
+
+pub(super) fn ensure_session_columns(conn: &Connection) -> Result<()> {
+    super::ensure_text_columns(conn, "sessions", REQUIRED_SESSIONS_COLUMNS)?;
+    if !has_project_origin(conn)? {
+        // The existing index gains the final tie-breaker of the catalog order.
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN project_key_origin TEXT;
+                            DROP INDEX IF EXISTS idx_sessions_project_key;",
+        )?;
+        reconcile_legacy_remote_identities(conn)?;
+    }
+    Ok(())
+}
+
+// Reconcile stored remote keys with the catalog projection before direct
+// indexed project filtering replaces the legacy compatibility scan.
+fn reconcile_legacy_remote_identities(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT source, session_id, project_key, project_key_method, repo_url
+         FROM sessions WHERE repo_url IS NOT NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut update = conn.prepare(
+        "UPDATE sessions SET project_key = ?1, project_key_method = ?2, repo_url = ?3
+         WHERE source = ?4 AND session_id = ?5",
+    )?;
+    for (source, session_id, key, method, url) in rows {
+        let (next_key, next_method, next_url) = if let (Some("remote"), Some(stored_key)) =
+            (method.as_deref(), key.as_deref())
+        {
+            let identity =
+                crate::project_identity::CatalogIdentity::settled(&source, stored_key, Some(&url));
+            (identity.key, method.clone(), identity.url)
+        } else {
+            let identity =
+                crate::project_identity::CatalogIdentity::observe(&source, None, Some(&url));
+            if identity.key.is_some() {
+                (identity.key, identity.method, identity.url)
+            } else {
+                (key.clone(), method.clone(), identity.url)
+            }
+        };
+        if next_key != key || next_method != method || next_url.as_deref() != Some(url.as_str()) {
+            if next_key != key || next_method != method {
+                conn.execute(
+                    "UPDATE session_events SET project_key=?1, project_key_method=?2
+                     WHERE source=?3 AND session_id=?4
+                       AND (project_key IS NOT ?1 OR project_key_method IS NOT ?2)",
+                    rusqlite::params![next_key, next_method, source, session_id],
+                )?;
+            }
+            update.execute(rusqlite::params![
+                next_key,
+                next_method,
+                next_url,
+                source,
+                session_id
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 /// Usage reads require the event indexes too.
 pub(crate) fn session_read_current(conn: &Connection) -> Result<bool> {
     schema_has_required_indexes(

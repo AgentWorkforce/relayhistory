@@ -8,6 +8,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Claude and Codex session listings now include a sanitized Git repository URL when available. Codex prefers the remote recorded by the provider even if the local checkout has moved.
+
 - Search supports `snippetOnly` in the TypeScript SDK, `snippet_only` in MCP `search_history`, and `--snippet-only` in the CLI to omit full prompt bodies while preserving match-centered snippets and event references.
 
 ### Changed
@@ -27,6 +29,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Rust API
 
+- `CatalogSession.repo_url` omits credentials, URI queries and fragments. `project_identity::identity_for` applies the same rules to catalog keys and escapes literal SCP path delimiters. A remote can yield a key even when no URL can be stored. Public signatures are unchanged.
 - Added `Source::ClaudeCowork` for local Claude Desktop Cowork chats (`claude-cowork`).
 
 - `history_provider_sources::remote::provider_with` constructs a `devin-cloud` provider from a host-resolved `RemoteCredential`. It uses the same shallow listing and identity mapping as file auth, while validating credentials without CLI file or environment lookup.
