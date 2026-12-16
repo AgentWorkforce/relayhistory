@@ -51,6 +51,7 @@ enum Layout {
     /// A directory whose contents are copied verbatim into `HOME`. Used for
     /// every fixture whose provider layout is itself part of the fixture.
     HomeTree,
+    ProviderTree,
     /// Short synthetic Grok Bot JSON files staged under native base32 keys.
     GrokBotReplicas,
     /// SQL fixture applied at a provider-owned relative home path.
@@ -204,6 +205,14 @@ fn stage(fixture: &Fixture, home: &Path) {
                 copy_tree(
                     &from,
                     &day.join(format!("rollout-2026-04-20T00-00-00-{stem}.jsonl")),
+                );
+            }
+        }
+        Layout::ProviderTree => {
+            for file in fixture.files {
+                copy_tree(
+                    &root.join(file),
+                    &provider_default_root(fixture.source, home),
                 );
             }
         }
@@ -732,6 +741,13 @@ fn redact_string(text: String, homes: &[String], stamp: bool) -> String {
     }
     if replaced {
         text = text.replace('\\', "/");
+        for user_data in [
+            "Library/Application Support/Claude",
+            ".config/Claude",
+            "AppData/Roaming/Claude",
+        ] {
+            text = text.replace(user_data, "<claude-user-data>");
+        }
         // Grok Bot follows Electron's platform-specific userData convention.
         // Normalize the one staged fixture across each runner's path.
         for user_data in [

@@ -2,6 +2,7 @@
 pub(crate) mod antigravity;
 pub(crate) mod capy;
 pub(crate) mod claude;
+pub(crate) mod claude_cowork;
 pub(crate) mod cline;
 pub(crate) mod codebuddy;
 pub(crate) mod codex;

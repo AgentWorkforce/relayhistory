@@ -140,6 +140,11 @@ const REGISTRATIONS: &[Registration] = &[
         metadata: capy::METADATA,
         adapter: capy::ADAPTER,
     },
+    Registration {
+        id: "claude-cowork",
+        metadata: claude_cowork::METADATA,
+        adapter: claude_cowork::ADAPTER,
+    },
     #[cfg(test)]
     Registration {
         id: "test-fixture",

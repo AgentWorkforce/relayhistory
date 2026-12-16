@@ -1,0 +1,27 @@
+{
+  "id": "claude-cowork",
+  "rust_id": "claude_cowork",
+  "variant": "ClaudeCowork",
+  "order": 520,
+  "aliases": [],
+  "fixtures": [
+    {
+      "source": "claude-cowork",
+      "name": "local",
+      "layout": "ProviderTree",
+      "origin": "RelayHistory",
+      "files": ["claude-cowork/local"],
+      "quirk": "Synthetic desktop manifest with distinct local and CLI IDs, account fields and control records."
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Local Cowork chats",
+      "coverage": "Manifest title and activity times joined by cliSessionId to Claude JSONL messages and inline tools. Account fields, audit logs and plugin trees are excluded. No usage or delegation inferred."
+    }
+  ],
+  "population": {
+    "evidence": ["history", "session_event", "tool_call"],
+    "usage_accounting": "none"
+  }
+}
