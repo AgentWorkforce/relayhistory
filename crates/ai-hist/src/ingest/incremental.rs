@@ -546,35 +546,54 @@ fn release_held(
     Ok(())
 }
 
-/// What a Claude transcript is skipped on when nothing about it changed.
-///
-/// A subagent sidecar's `agent-<agentId>.meta.json` is the only place the
-/// child's type, name, model and spawn depth are recorded, so metadata that
-/// changes beside an untouched transcript is still new evidence and has to
-/// reach `session_relationships`. It carries its own whole-file cursor, so it
-/// is checked here rather than folded into the transcript's stamp.
-pub(crate) fn claude_transcript_unchanged(conn: &Connection, path: &Path) -> Result<bool> {
-    if !transcript_cursor::transcript_unchanged(conn, "claude", path)? {
-        return Ok(false);
-    }
+pub(super) struct UnchangedClaude {
+    pub has_continuity: bool,
+}
+
+// Keep the three indexed probes on one SQLite snapshot. Finish the read
+// before validating files: a successful proof can write a settled cursor.
+const CLAUDE_SKIP_SQL: &str = "
+    SELECT parser_state_json,
+           EXISTS(SELECT 1 FROM transcript_cursors WHERE source=?2 AND locator=?3),
+           EXISTS(SELECT 1 FROM session_continuity_evidence WHERE source='claude' AND locator=?1)
+    FROM transcript_cursors WHERE source='claude' AND locator=?1";
+
+pub(super) fn claude_transcript_unchanged(
+    conn: &Connection,
+    path: &Path,
+) -> Result<Option<UnchangedClaude>> {
     let metadata = super::hydrate::claude_subagent_meta_path(path);
-    // A sidecar that was indexed and has since been deleted is a change, and
-    // it is the one change no amount of looking at the file will reveal. Its
-    // cursor is the record that it was once there; without this the transcript
-    // takes the fast path forever and the relationship keeps describing a
-    // child from a file nobody can read any more.
-    let indexed_metadata = transcript_cursor::locator_cursor_exists(
-        conn,
-        super::CLAUDE_SUBAGENT_META_SOURCE,
-        &metadata,
-    )?;
-    let sidecar_known = metadata.is_file() || indexed_metadata;
-    Ok(!sidecar_known
-        || transcript_cursor::transcript_unchanged(
-            conn,
-            super::CLAUDE_SUBAGENT_META_SOURCE,
-            &metadata,
-        )?)
+    let observation = conn
+        .prepare_cached(CLAUDE_SKIP_SQL)?
+        .query_row(
+            params![
+                path.to_string_lossy(),
+                CLAUDE_SUBAGENT_META_SOURCE,
+                metadata.to_string_lossy()
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((Some(raw), indexed_metadata, has_continuity)) = observation else {
+        return Ok(None);
+    };
+    let cursor = TranscriptCursorState::decode(Some(&raw));
+    if !transcript_cursor::check_document(conn, "claude", path, &cursor, Some(&raw), true)? {
+        return Ok(None);
+    }
+    // A deleted sidecar still needs a reread to retract its relationship.
+    if (indexed_metadata || metadata.is_file())
+        && !transcript_cursor::transcript_unchanged(conn, CLAUDE_SUBAGENT_META_SOURCE, &metadata)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(UnchangedClaude { has_continuity }))
 }
 
 /// Read a Claude transcript through a locator-keyed cursor, loading and

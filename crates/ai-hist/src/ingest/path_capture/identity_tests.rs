@@ -309,3 +309,31 @@ fn profile_exact_capture_catalog(excerpt_bytes: usize) {
         excerpt
     );
 }
+
+#[test]
+fn sweep_shares_only_unchanged_paths_and_rechecks_on_next_pass() {
+    let f = Fixture::new();
+    let cwd = f.roots.home.join("shared");
+    for id in ["first", "second", "stale"] {
+        f.insert_session(id, &cwd);
+    }
+    f.conn
+        .execute(
+            "UPDATE sessions SET project_key = 'old' WHERE session_id = 'stale'",
+            [],
+        )
+        .unwrap();
+    crate::project_identity::begin_acquisition_pass();
+    take_work();
+    crate::store::refresh_project_identity(&f.conn).unwrap();
+    let work = take_work();
+    assert_eq!(work.rows, work.observations + 1);
+    assert_eq!(f.key("stale"), cwd.to_string_lossy());
+
+    write_origin(&cwd.join(".git"));
+    crate::project_identity::begin_acquisition_pass();
+    crate::store::refresh_project_identity(&f.conn).unwrap();
+    for id in ["first", "second", "stale"] {
+        assert_eq!(f.key(id), "github.com/Org/Upgraded");
+    }
+}

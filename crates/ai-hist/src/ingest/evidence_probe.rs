@@ -345,7 +345,9 @@ pub(super) fn claude_transcript_events_exist(conn: &Connection, path: &Path) -> 
 }
 
 fn data_version(conn: &Connection) -> Result<i64> {
-    Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+    Ok(conn
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |row| row.get(0))?)
 }
 
 fn memo(conn: &Connection, kind: Kind, key: &str) -> Result<Option<bool>> {

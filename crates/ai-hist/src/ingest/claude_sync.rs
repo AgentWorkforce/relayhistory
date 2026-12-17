@@ -111,8 +111,10 @@ impl ClaudeSyncCtx<'_> {
             || self.transcript_needs_backfill(path, indexed)?
             || claude_transcript_needs_repair(self.conn, path, self.repairs)?
             || misread_as_sidecar;
-        if !force_reread && incremental::claude_transcript_unchanged(self.conn, path)? {
-            return self.capture_missing_continuity_for_skipped(path, transcript_events);
+        if !force_reread {
+            if let Some(skip) = incremental::claude_transcript_unchanged(self.conn, path)? {
+                return self.capture_missing_continuity_for_skipped(path, transcript_events, skip);
+            }
         }
         let known_before = transcript_cursor::locator_cursor_exists(self.conn, "claude", path)?;
         if !transcript_is_readable(path) {
@@ -165,11 +167,12 @@ impl ClaudeSyncCtx<'_> {
         &self,
         path: &Path,
         transcript_events: bool,
+        skip: incremental::UnchangedClaude,
     ) -> Result<()> {
         if !transcript_events {
             return Ok(());
         }
-        let needs_capture = claude_transcript_lacks_continuity_evidence(self.conn, path)?
+        let needs_capture = !skip.has_continuity
             || (self.flags.attribution
                 && crate::continuity::claude_evidence_lacks_naming_times(self.conn, path)?);
         if needs_capture {
