@@ -1,6 +1,6 @@
 {
   "name": "ai-hist-mcp",
-  "version": "0.66.0",
+  "version": "0.66.1",
   "description": "Thin npx wrapper for the ai-hist stdio MCP server.",
   "license": "MIT",
   "private": false,
@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "ai-hist": "0.66.0",
+    "ai-hist": "0.66.1",
     "zod": "^4.6.7"
   },
   "engines": {
