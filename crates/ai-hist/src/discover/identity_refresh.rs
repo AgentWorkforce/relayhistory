@@ -93,11 +93,22 @@ pub(crate) fn discover_sessions_for_capture(
         &crate::remote::SourceConnectorSelection::default(),
     )?;
     let providers: Vec<_> = providers.iter().map(|provider| provider.as_ref()).collect();
+    discover_capture_candidates(env, options, &providers, on_row)
+}
+
+/// Hooks supply their own single-candidate adapter to preserve the validated
+/// snapshot. They need the same identity scope as exact path capture.
+pub(crate) fn discover_capture_candidates(
+    env: &DiscoveryEnv<'_>,
+    options: &DiscoverOptions,
+    providers: &[&dyn ShallowSessionProvider],
+    on_row: impl FnMut(&ShallowSession),
+) -> Result<DiscoverySummary> {
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     discover_sessions_with_worker_limit(
         env,
         options,
-        &providers,
+        providers,
         on_row,
         workers,
         IdentityRefresh::ExactPaths,

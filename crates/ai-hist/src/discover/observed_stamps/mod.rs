@@ -936,6 +936,43 @@ mod tests {
     }
 
     #[test]
+    fn hook_reads_only_the_admitted_path_for_new_cached_and_sidecar_records() {
+        use crate::store::project_identity_resolver::take_work;
+        use crate::{ingest_transcript_at_with_home, TranscriptStatus};
+
+        let _reset = Reset::arm();
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("history.db");
+        let conn = crate::open_db(&db).unwrap();
+        for index in 0..12 {
+            write_claude(home.path(), &format!("other-{index}"));
+        }
+        discover_claude(&claude_env(&conn, home.path()));
+        let parent = write_claude(home.path(), "parent");
+        let child = home.path().join(".claude/projects/proj/parent/subagents/agent-child.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, concat!(
+            r#"{"sessionId":"parent","agentId":"child","isSidechain":true,"uuid":"sidechain","type":"assistant","timestamp":"2026-09-20T00:00:00.000Z","message":{"role":"assistant","content":"child output"}}"#,
+            "\n"
+        )).unwrap();
+        for (path, status) in [
+            (&parent, TranscriptStatus::Ingested),
+            (&parent, TranscriptStatus::Unchanged),
+            (&child, TranscriptStatus::Unidentified),
+        ] {
+            super::reset_counts();
+            take_work();
+            let report = ingest_transcript_at_with_home(
+                &db, home.path(), "claude", path, Some("parent"), false,
+            ).unwrap();
+            assert_eq!(report.status, status);
+            assert_eq!(load_count(), 0, "hook loaded all provider stamps");
+            assert!(fallback_count() > 0, "hook skipped the point lookup");
+            assert_eq!(take_work().queries, 0, "hook resolved the entire catalog");
+        }
+    }
+
+    #[test]
     fn observed_stamp_a_limited_pass_does_not_load_the_set() {
         let _reset = Reset::arm();
         let home = tempfile::tempdir().unwrap();

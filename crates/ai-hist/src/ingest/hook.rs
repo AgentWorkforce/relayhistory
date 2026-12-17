@@ -26,8 +26,8 @@ use super::hydrate::{
 };
 use super::*;
 use crate::discover::{
-    discover_sessions_with_provider_refs, Candidate, DiscoverOptions, DiscoveryEnv, ScanEnv,
-    ShallowReadAccess, ShallowSession, ShallowSessionProvider,
+    identity_refresh::discover_capture_candidates, Candidate, DiscoverOptions, DiscoveryEnv,
+    ScanEnv, ShallowReadAccess, ShallowSession, ShallowSessionProvider,
 };
 
 /// Harnesses whose lifecycle hooks this crate can ingest from.
@@ -195,7 +195,10 @@ pub(crate) fn ingest_transcript_at_with_roots(
     // hydration after it, rather than a second `open_db` and its schema check.
     let conn = open_db(db_path)?;
     {
-        let mut env = DiscoveryEnv::with_provider_roots(&conn, roots.clone());
+        // SingleCandidate enumerates just this file. Use indexed stamp reads
+        // even on a large provider, including the known non-session path.
+        let mut env = DiscoveryEnv::with_provider_roots(&conn, roots.clone())
+            .with_path_scope(path_scope::PathScope::from_paths([transcript.to_owned()]));
         // An older observation can match the stat without carrying this
         // snapshot's proof. Let the captured fork reconcile its aliases.
         env.fresh_paths = single
@@ -233,7 +236,7 @@ pub(crate) fn ingest_transcript_at_with_roots(
                 hydration: None,
             });
         }
-        discover_sessions_with_provider_refs(
+        discover_capture_candidates(
             &env,
             &DiscoverOptions::default(),
             &[&single],
@@ -296,7 +299,7 @@ fn index_claude_sidecar(
         .and_then(ClaudeTranscriptSnapshot::session_id)
         .context("classified Claude sidecar has a parent identity")?;
     remove_disproved_claude_filename_alias(conn, source, transcript, &authoritative_parent)?;
-    discover_sessions_with_provider_refs(env, &DiscoverOptions::default(), &[single], |_| {})?;
+    discover_capture_candidates(env, &DiscoverOptions::default(), &[single], |_| {})?;
     Ok(TranscriptIngest::short(
         source,
         transcript,

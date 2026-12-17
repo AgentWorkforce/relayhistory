@@ -8,6 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Importing a single Claude transcript now checks only the relevant observation stamps and project identities, reducing delays during uploads and retention pruning.
 - Claude sync spends less time checking unchanged transcripts and sessions that share a project directory.
 
 ## [0.66.0] - 2026-12-16
