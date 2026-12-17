@@ -326,7 +326,7 @@ fn plan_only_tracks_vouching_local_ancestors_not_unrelated_remote_parents() {
 
 #[test]
 fn named_plan_seeks_only_the_target_family() -> anyhow::Result<()> {
-    let conn = Connection::open_in_memory()?;
+    let mut conn = Connection::open_in_memory()?;
     crate::init_db(&conn)?;
     conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
       INSERT INTO sessions(source,session_id) SELECT 'codex',i FROM n;
@@ -335,7 +335,7 @@ fn named_plan_seeks_only_the_target_family() -> anyhow::Result<()> {
     let target = ("codex".to_owned(), "999".to_owned());
     let named = BTreeSet::from([target.clone()]);
     // A full scan of either table exceeds this instruction budget.
-    conn.progress_handler(1500, Some(|| true));
+    conn.progress_handler(1500, Some(|| true)).unwrap();
     let Selection {
         family,
         catalog,

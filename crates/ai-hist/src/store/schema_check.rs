@@ -350,7 +350,11 @@ mod tests {
         static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
-    fn count(sql: &str) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    fn count(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
         let (objects, markers) = COUNTS.get();
         COUNTS.set((
             objects + usize::from(sql.contains("FROM sqlite_master")),
@@ -363,7 +367,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("history.db");
         let mut conn = sync_connection::open_uninitialized(&path)?;
-        conn.trace(Some(count));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+            .unwrap();
         assert!(needs_migration(&conn)?);
         assert_eq!(COUNTS.take(), (1, 0));
         init_db(&conn)?;
@@ -371,7 +376,9 @@ mod tests {
         init_db(&conn)?;
         assert_eq!(COUNTS.take(), (1, 1));
         let mut reader = open_db_readonly(&path)?;
-        reader.trace(Some(count));
+        reader
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+            .unwrap();
         assert!(session_read_current(&reader)?);
         assert_eq!(COUNTS.take(), (1, 1));
 

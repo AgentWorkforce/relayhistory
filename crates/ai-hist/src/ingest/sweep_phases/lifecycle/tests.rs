@@ -651,14 +651,14 @@ fn idle_lifecycle_seeks_changes_and_detects_in_place_replacement() {
         .unwrap();
     assert!(home.apply("codex"));
     home.catalog("claude", "unrelated");
-    home.conn.progress_handler(5000, Some(|| true));
+    home.conn.progress_handler(5000, Some(|| true)).unwrap();
     let pass = home.pass("codex");
     // Unrelated source moved the feed head: stamp advances without re-reading
     // the Codex store, so subsequent idle checks short-circuit on head equality.
     assert!(pass.checkpoint && !pass.changed && !pass.unread);
     let second = home.pass("codex");
     assert!(!second.checkpoint && !second.changed && !second.unread);
-    home.conn.progress_handler(0, None::<fn() -> bool>);
+    home.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     home.conn
         .execute(
             "UPDATE sessions SET session_id='thread-old' WHERE session_id='1'",
