@@ -4,7 +4,9 @@ User-facing release notes for RelayHistory. Every public package — the `ai-his
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a breaking change is a minor release.
 
-## [Unreleased - Patch]
+## [Unreleased]
+
+## [0.66.2] - 2026-12-17
 
 ### Changed
 
@@ -1447,7 +1449,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The SDK reads provider JSONL natively and works without the Python CLI.
 
-[Unreleased]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.66.1...HEAD
+[Unreleased]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.66.2...HEAD
+[0.66.2]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.66.1...sdk-ts-v0.66.2
 [0.66.1]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.66.0...sdk-ts-v0.66.1
 [0.66.0]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.65.0...sdk-ts-v0.66.0
 [0.65.0]: https://github.com/AgentWorkforce/relayhistory/compare/sdk-ts-v0.63.1...sdk-ts-v0.65.0

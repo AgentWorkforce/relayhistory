@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "ai-hist"
-version = "0.66.1"
+version = "0.66.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "history-provider-sources"
-version = "0.66.1"
+version = "0.66.2"
 dependencies = [
  "ai-hist",
  "anyhow",
