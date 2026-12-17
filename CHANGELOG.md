@@ -4,7 +4,11 @@ User-facing release notes for RelayHistory. Every public package — the `ai-his
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a breaking change is a minor release.
 
-## [Unreleased]
+## [Unreleased - Patch]
+
+### Changed
+
+- Claude sync checks file metadata in parallel for large projects and avoids scanning the event archive when a short transcript fits in one transaction.
 
 ## [0.66.1] - 2026-12-17
 

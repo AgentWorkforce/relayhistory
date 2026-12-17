@@ -97,14 +97,26 @@ fn rolled_back_write_units_cannot_reuse_obsolete_proofs() {
 }
 
 #[test]
-fn a_real_multi_file_claude_sweep_loads_archive_eligibility_once() {
+fn a_real_multi_file_claude_sweep_loads_archive_eligibility_only_when_it_can_rotate() {
+    let almost = "\n".repeat(crate::ingest::JSONL_CHUNK_LINES - 2);
+    assert_eq!(archive_loads_for_sweep(""), 0);
+    assert_eq!(archive_loads_for_sweep(&almost), 0);
+    assert_eq!(archive_loads_for_sweep(&format!("{almost}\n")), 1);
+    assert_eq!(archive_loads_for_sweep(&format!("{almost}{{}}")), 1);
+}
+
+fn archive_loads_for_sweep(tail: &str) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("claude/projects/app");
     std::fs::create_dir_all(&root).unwrap();
     for n in 0..8 {
         let session = format!("native-{n}");
         let record = serde_json::json!({"type":"user","uuid":"one","sessionId":session,"timestamp":"2026-10-22T12:00:00Z","message":{"role":"user","content":"prompt"}});
-        std::fs::write(root.join(format!("{session}.jsonl")), format!("{record}\n")).unwrap();
+        std::fs::write(
+            root.join(format!("{session}.jsonl")),
+            format!("{record}\n{tail}"),
+        )
+        .unwrap();
     }
     let conn = crate::open_db(&dir.path().join("history.db")).unwrap();
     super::LOADS.with(|loads| loads.set(0));
@@ -127,11 +139,7 @@ fn a_real_multi_file_claude_sweep_loads_archive_eligibility_once() {
         .unwrap(),
         8
     );
-    assert_eq!(
-        super::LOADS.with(std::cell::Cell::get),
-        1,
-        "per-file leases must share the outer provider-sweep proof"
-    );
+    super::LOADS.with(std::cell::Cell::get)
 }
 
 #[test]
