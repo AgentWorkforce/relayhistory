@@ -8,10 +8,9 @@ const CHAT:&str=include_str!("../../../tests/fixtures/claude-cowork/local/org/us
 fn stage(home: &Path) -> (ProviderRoots, PathBuf, PathBuf) {
     let mut roots = ProviderRoots::from_home(home.into(), home.join("opencode.db"));
     assert!(roots.for_provider(ID).is_empty());
-    roots.provider_roots.insert(
-        ID.into(),
-        vec![resolve_roots(home, false).default_root.unwrap()],
-    );
+    roots = roots.with_claude_cowork(true);
+    assert_eq!(roots.for_provider(ID), &[resolve_roots(home, false).default_root.unwrap()]);
+    assert!(roots.clone().with_claude_cowork(false).for_provider(ID).is_empty());
     let user = roots.for_provider(ID)[0].join("org/user");
     let path = user.join("local_demo/.claude/projects/-demo/cli-demo.jsonl");
     fs::create_dir_all(path.parent().unwrap()).unwrap();

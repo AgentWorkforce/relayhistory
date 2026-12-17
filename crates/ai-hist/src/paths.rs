@@ -309,6 +309,16 @@ impl<'de> Deserialize<'de> for ProviderRoots {
 }
 
 impl ProviderRoots {
+    /// Override the CLI environment preference for local Claude Cowork sessions.
+    /// Use only the platform default captured when resolving these roots.
+    #[must_use]
+    pub fn with_claude_cowork(mut self, enabled: bool) -> Self {
+        let id = "claude-cowork";
+        let root = self.provider_default_roots.get(id).filter(|_| enabled);
+        self.provider_roots.insert(id.into(), root.into_iter().cloned().collect());
+        self
+    }
+
     /// Use this directory for Codex thread databases, leaving the rollout root
     /// in `codex`. Callers mapping a guest filesystem supply a path accessible
     /// to the current process. This method reads no environment variables.
