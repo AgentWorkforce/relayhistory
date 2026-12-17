@@ -248,3 +248,27 @@ fn mutation_after_metadata_check_is_checked_by_the_first_provider_read() {
     set_before_prefix_read_for_test(None);
     assert!(!result.unwrap());
 }
+
+#[test]
+fn claude_sweep_rechecks_continuity_and_cursor_on_each_probe() {
+    let (_temp, conn, path, _) = fixture();
+    let probe = || {
+        crate::ingest::incremental::claude_transcript_unchanged(&conn, &path)
+            .unwrap()
+            .map(|skip| skip.has_continuity)
+    };
+    assert_eq!(probe(), Some(false));
+    conn.execute(
+        "INSERT INTO session_continuity_evidence(source,locator,session_id,updated_ms)
+         VALUES ('claude',?1,'test',0)",
+        [path.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(probe(), Some(true));
+    conn.execute("DELETE FROM session_continuity_evidence", [])
+        .unwrap();
+    assert_eq!(probe(), Some(false));
+    conn.execute("UPDATE transcript_cursors SET parser_state_json='{}'", [])
+        .unwrap();
+    assert_eq!(probe(), None);
+}

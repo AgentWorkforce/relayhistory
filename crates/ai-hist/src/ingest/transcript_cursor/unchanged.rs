@@ -28,6 +28,19 @@ fn transcript_unchanged_with_settle(
             locator: &locator,
         },
     )?;
+    check_document(conn, source, path, &cursor, raw.as_deref(), settle)
+}
+
+/// The sweep already has the cursor document from its combined locator read.
+/// Keep digest validation and compare-and-swap identical for both paths.
+pub(in crate::ingest) fn check_document(
+    conn: &Connection,
+    source: &str,
+    path: &Path,
+    cursor: &TranscriptCursorState,
+    raw: Option<&str>,
+    settle: bool,
+) -> Result<bool> {
     let Some(file) = cursor.file.as_ref() else {
         return Ok(false);
     };
@@ -62,12 +75,12 @@ fn transcript_unchanged_with_settle(
     // walk's: a superseded metadata scan leaves a fold that has to be made
     // again, and skipping on the record cursor alone would leave it stale for
     // as long as nothing else about the file changed.
-    if settled_proves_unchanged(&cursor, file, path, &metadata) {
+    if settled_proves_unchanged(cursor, file, path, &metadata) {
         return Ok(true);
     }
     let valid = committed_prefix_matches(file, path).valid
-        && (metadata_shares_record_prefix(&cursor, file)
-            || scan_position_current(&cursor, path).valid);
+        && (metadata_shares_record_prefix(cursor, file)
+            || scan_position_current(cursor, path).valid);
     if valid && settle {
         if let Some(ctime_ns) = settled_change_time(path, &metadata) {
             // Proven by the digests just taken, over a stat taken before them
@@ -78,7 +91,7 @@ fn transcript_unchanged_with_settle(
                 ctime_ns,
                 settled_at_ms: now_wall_ms(),
                 prefix_hash: file.prefix_hash.clone(),
-                scan_prefix_hash: scan_prefix_hash(&cursor),
+                scan_prefix_hash: scan_prefix_hash(cursor),
             });
             // An optimisation, so it may not cost the source: a stamp that
             // cannot be written leaves the file on the digest path. And a
@@ -86,10 +99,13 @@ fn transcript_unchanged_with_settle(
             // another writer (hydration, a concurrent pass) advanced since
             // is left alone rather than rolled back to what this pass saw.
             if let Err(error) =
-                store_settled_cursor(conn, source, &locator, raw.as_deref(), &settled)
+                store_settled_cursor(conn, source, &path.to_string_lossy(), raw, &settled)
             {
                 if !super::output::quiet() {
-                    eprintln!("  [sync] could not record {locator} as settled: {error:#}");
+                    eprintln!(
+                        "  [sync] could not record {} as settled: {error:#}",
+                        path.display()
+                    );
                 }
             }
         }

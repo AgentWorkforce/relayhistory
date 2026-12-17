@@ -105,6 +105,7 @@ mod prefix;
 pub(crate) use prefix::prefix_window_digest_of;
 use prefix::{prefix_window_spans, PrefixSpans};
 mod unchanged;
+pub(super) use unchanged::check_document;
 pub(crate) use unchanged::{transcript_unchanged, transcript_unchanged_readonly};
 mod reader;
 mod store;

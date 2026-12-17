@@ -2,6 +2,7 @@
 //! identity repair. Only the latter two need to resolve parents here.
 use super::*;
 use crate::project_identity::CatalogIdentity;
+use rusqlite::types::ValueRef;
 
 pub(super) fn resolve_missing_project_keys(conn: &Connection) -> Result<usize> {
     #[cfg(test)]
@@ -19,13 +20,36 @@ pub(super) fn resolve_missing_project_keys(conn: &Connection) -> Result<usize> {
                  OR repo_url GLOB '*://*@*' OR repo_url GLOB '*://*[?#]*'
                  OR project_key GLOB '*[?#]*'))",
     )?;
+    // A path fallback with no recorded URL depends only on the checkout.
+    // Share negative lookups within this sweep, never across acquisitions.
+    let mut unchanged_paths = std::collections::HashSet::<Vec<u8>>::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         #[cfg(test)]
         WORK.with(|work| work.borrow_mut().rows += 1);
+        let plain_path = match (
+            row.get_ref(2)?,
+            row.get_ref(3)?,
+            row.get_ref(4)?,
+            row.get_ref(5)?,
+        ) {
+            (ValueRef::Text(cwd), ValueRef::Null, ValueRef::Text(key), ValueRef::Text(b"path"))
+                if cwd == key =>
+            {
+                Some(cwd)
+            }
+            _ => None,
+        };
+        if plain_path.is_some_and(|cwd| unchanged_paths.contains(cwd)) {
+            continue;
+        }
+        #[cfg(test)]
+        note_observation();
         let previous = StoredIdentity::read(row)?;
         if let Some(next) = previous.reconsider(None)? {
             pending.push((previous, next));
+        } else if let Some(cwd) = plain_path {
+            unchanged_paths.insert(cwd.to_vec());
         }
     }
     let mut written = 0;

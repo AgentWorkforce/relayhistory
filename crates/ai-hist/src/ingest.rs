@@ -21460,7 +21460,9 @@ mod tests {
                         "{case}"
                     );
                     assert!(
-                        incremental::claude_transcript_unchanged(&conn, &path).unwrap(),
+                        incremental::claude_transcript_unchanged(&conn, &path)
+                            .unwrap()
+                            .is_some(),
                         "{case}"
                     );
 
@@ -24317,7 +24319,9 @@ mod tests {
             &metadata
         )
         .unwrap());
-        assert!(incremental::claude_transcript_unchanged(&conn, &named).unwrap());
+        assert!(incremental::claude_transcript_unchanged(&conn, &named)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
