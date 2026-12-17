@@ -3059,32 +3059,8 @@ fn sqlite_store_generation(path: &Path) -> Result<String> {
 // shared enumeration helper
 // ---------------------------------------------------------------------------
 
-/// One stat's worth of enumeration facts: the change stamp and the recency
-/// hint in milliseconds.
-type StampAndRecency = (String, Option<i64>);
-
-fn file_candidates(
-    source: &'static str,
-    files: Vec<PathBuf>,
-    stamp: fn(&Path) -> Result<StampAndRecency>,
-) -> Result<Vec<Candidate>> {
-    let mut out = Vec::with_capacity(files.len());
-    for path in files {
-        // A file that vanished between the walk and the stat is not an error;
-        // the next run will simply not see it.
-        let Ok((stamp, recency_hint_ms)) = stamp(&path) else {
-            continue;
-        };
-        out.push(Candidate {
-            source,
-            locator: path.to_string_lossy().into_owned(),
-            session_id: None,
-            recency_hint_ms,
-            stamp,
-        });
-    }
-    Ok(out)
-}
+mod file_stamps;
+use file_stamps::file_candidates;
 
 // ---------------------------------------------------------------------------
 // catalog reads and writes

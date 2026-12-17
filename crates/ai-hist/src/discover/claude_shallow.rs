@@ -209,14 +209,11 @@ const RETRY: &str = ":claude-retry";
 const VERIFIED_FORK: &str = ":claude-native-opening";
 
 pub(super) fn transcripts(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {
-    super::file_candidates(
-        "claude",
-        crate::ingest::scoped_files::claude_transcript_files_scoped(
-            &env.claude_config_dir.join("projects"),
-            env.path_scope(),
-        )?,
-        crate::file_stamp_and_modified,
-    )
+    let files = crate::ingest::scoped_files::claude_transcript_files_scoped(
+        &env.claude_config_dir.join("projects"),
+        env.path_scope(),
+    )?;
+    super::file_stamps::claude_transcripts(&files)
 }
 
 pub(super) fn fingerprint_inputs(env: &super::DiscoveryEnv<'_>) -> Result<Vec<Candidate>> {

@@ -240,6 +240,20 @@ impl TranscriptReader {
         open::open_streaming(path, saved, rewind_to)
     }
 
+    /// Only a fixed snapshot proves a bound on the whole walk. A streaming
+    /// file can grow after open. Count even empty lines and a final partial
+    /// record, since each reaches the record-boundary callback.
+    pub(in crate::ingest) fn captured_below_record_limit(&self, limit: usize) -> bool {
+        let Source::Memory { bytes, .. } = &self.source else {
+            return false;
+        };
+        bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .take(limit)
+            .count()
+            < limit
+    }
+
     /// Nothing has been appended since the cursor was written.
     ///
     /// A writer that has stopped is the only evidence available that a message

@@ -190,6 +190,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
         conn,
         attributed_session_id,
         order.is_some(),
+        &reader,
         &claude_write,
         &mut staged,
         between_records,

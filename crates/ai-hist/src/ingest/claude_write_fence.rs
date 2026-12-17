@@ -179,10 +179,21 @@ pub(super) fn boundaries<'a, 'b: 'a>(
     conn: &Connection,
     session: Option<&str>,
     complete: bool,
+    reader: &super::transcript_cursor::TranscriptReader,
     guard: &Guard,
     staged: &'a mut dyn FnMut() -> Result<()>,
     bounded: Option<&'b mut dyn FnMut() -> Result<()>>,
 ) -> Result<&'a mut dyn FnMut() -> Result<()>> {
+    // Each sweep transcript starts with a fresh writer. When an immutable
+    // snapshot cannot reach its first commit, stage it as a whole without
+    // checking ordering constraints across every session in the archive.
+    if bounded.is_some()
+        && complete
+        && session.is_none()
+        && reader.captured_below_record_limit(super::JSONL_CHUNK_LINES)
+    {
+        return Ok(staged);
+    }
     // Hydration holds one transaction throughout the read. Only callers that
     // can commit between records need the archive-wide eligibility check.
     match bounded {
