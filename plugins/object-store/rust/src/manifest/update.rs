@@ -11,6 +11,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use serde_json::{Map, Value};
 
+use super::epoch_rules::check_transition;
 use super::merge::put_section;
 use super::types::{Manifest, Raw, Server, Session, Writer};
 use super::validate::{ensure_valid, parse_manifest};
@@ -107,7 +108,9 @@ pub struct Updated {
 ///
 /// Errors: [`Error::ManifestContended`] after `max_attempts` lost races
 /// (retryable: wait for the next tick or re-queue); `InvalidArgument` when the
-/// stored manifest or the edited result is invalid; backend errors as-is.
+/// stored manifest or the edited result is invalid, when the edit changes
+/// history or grows a sealed epoch, or on a cold-export takeover. Backend
+/// errors propagate as-is.
 pub async fn update_manifest<F>(
     store: &dyn ObjectStore,
     key: &ObjectKey,
@@ -161,9 +164,7 @@ where
                 (doc, false)
             }
         };
-        let body = serde_json::to_vec(&next).map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        // Never write a manifest a reader would reject.
-        let written = parse_manifest(&body, Some(key))?;
+        let (body, written) = prepare_write(&next, key, typed.as_ref())?;
         let put = PutOpts {
             content_type: Some("application/json".into()),
             ..match (create, version) {
@@ -197,6 +198,19 @@ where
 }
 
 type Doc = Map<String, Value>;
+
+/// Validate the serialized result after merging unknown fields. Each retry
+/// must compare against its own fresh read, even if the edit was precomputed.
+fn prepare_write(
+    next: &Doc,
+    key: &ObjectKey,
+    current: Option<&Manifest>,
+) -> Result<(Vec<u8>, Manifest)> {
+    let body = serde_json::to_vec(next).map_err(|e| Error::InvalidArgument(e.to_string()))?;
+    let written = parse_manifest(&body, Some(key))?;
+    check_transition(current.map(|m| &m.raw), &written.raw)?;
+    Ok((body, written))
+}
 
 async fn read(
     store: &dyn ObjectStore,
