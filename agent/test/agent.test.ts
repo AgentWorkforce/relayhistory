@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { EC2_USER_DATA_ENCODED_LIMIT, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64 } from "@agentworkforce/layered-agent";
+import { EC2_USER_DATA_ENCODED_LIMIT, fileReader, hostBoundaryPolicy, hostRolePolicy, renderAgentCard, userDataBase64, KIT_DIR, renderLeadStart } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const ACCOUNT = "500268966557";
@@ -47,7 +47,7 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
     tokenParam: `/relaycast-agent-host/${i.stage}/relay-sessions-token-relayhistory`,
     ...(i.stage === "dev" ? { profile: "staging" } : {}),
   });
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.57");
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.66");
 });
 
 test("lead: Codex on GPT-6.3 Astra, signed in from its own key parameter", () => {
@@ -162,4 +162,13 @@ test("Relay profile: dev retains staging MCP and Core; prod retains kit defaults
       assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=/m);
     }
   }
+});
+
+test("Relay socket: the dev lead registers and replies on the staging Desktop only", () => {
+  assert.equal(agent.input.relaySessions?.profile, "staging");
+  assert.equal(agent.input.relaySessions?.alsoProduction, undefined);
+  assert.match(agent.envFile, /^RELAY_PROFILE=staging$/m);
+  assert.doesNotMatch(agent.envFile, /^RELAY_(ALSO_PRODUCTION|PRODUCTION_MESSAGING)=/m);
+  const start = renderLeadStart(readFileSync(KIT_DIR + "lead-start.md", "utf8"), "1001", agent.input.relayName ?? "lead", "d", agent.input.relaySessions?.profile);
+  assert.deepEqual([...start.matchAll(/--unix-socket (\S+)/g)].map((m) => m[1]), Array(2).fill("/run/user/1001/agent-relay-alpha/relay.sock"));
 });
