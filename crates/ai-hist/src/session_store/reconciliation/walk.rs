@@ -32,7 +32,8 @@ impl SourceWalk {
 
     /// Account for an acquisition of the leading `attempted` pending paths.
     ///
-    /// Success drains them. A failure that names no one path (cancellation,
+    /// Success drains the batch and requeues only unfinished locators.
+    /// A failure that names no one path (cancellation,
     /// lock contention, the store itself) keeps the batch for an identical
     /// retry. Any other failure is isolated: a batch is retried one path at a
     /// time, and a path that fails alone moves to the deferred retry queue so
@@ -42,12 +43,15 @@ impl SourceWalk {
         &mut self,
         attempted: usize,
         retained_pending: bool,
-        result: Result<T, Error>,
+        result: Result<(T, Vec<PathBuf>), Error>,
     ) -> Result<T, Error> {
         match result {
-            Ok(value) => {
+            Ok((value, deferred)) => {
                 self.pending.drain(..attempted);
                 self.isolating = self.isolating.saturating_sub(attempted);
+                for path in deferred {
+                    self.defer(DeferredWork::Acquisition(path));
+                }
                 if retained_pending {
                     self.deferred_turn = !self.deferred.is_empty();
                 }

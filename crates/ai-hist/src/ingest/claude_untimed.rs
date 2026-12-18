@@ -146,7 +146,7 @@ pub(super) fn keep_untimed_record(conn: &Connection, record: UntimedRecord<'_>) 
     if let Some(content) = content.filter(|_| human_role && !sidechain) {
         let raw = claude_user_text(content);
         let split = control::split_system_reminders(&raw);
-        retire_stored_at_zero(conn, session_id, &raw, Some(&split.prompt))?;
+        retire_stored_at_zero(conn, session_id, message_uuid, &raw, Some(&split.prompt))?;
     }
     if !has_marker {
         insert_unknown_record_marker(conn, session_id, message_uuid, None, parent_id, record_type)?;
@@ -206,26 +206,28 @@ pub(super) fn retire_history_stored_at_zero(
     conn: &Connection,
     time: &ClaudeRecordTime,
     session_id: &str,
+    message_uuid: &str,
     raw: &str,
     prompt: Option<&str>,
 ) -> Result<()> {
     if time.own_ts_ms.is_some() {
         return Ok(());
     }
-    retire_stored_at_zero(conn, session_id, raw, prompt)
+    retire_stored_at_zero(conn, session_id, message_uuid, raw, prompt)
 }
 
 fn retire_stored_at_zero(
     conn: &Connection,
     session_id: &str,
+    message_uuid: &str,
     raw: &str,
     prompt: Option<&str>,
 ) -> Result<()> {
     if !raw.is_empty() {
-        retire_claude_history_row(conn, session_id, 0, raw)?;
+        retire_claude_history_row(conn, session_id, message_uuid, 0, raw)?;
     }
     if let Some(prompt) = prompt.filter(|prompt| !prompt.is_empty() && *prompt != raw) {
-        retire_claude_history_row(conn, session_id, 0, prompt)?;
+        retire_claude_history_row(conn, session_id, message_uuid, 0, prompt)?;
     }
     Ok(())
 }

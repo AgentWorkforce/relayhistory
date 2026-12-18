@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static REMOVE_BEFORE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct ClaudeBackfillFlags {
     fidelity: bool,
     raw_facts: bool,
@@ -158,7 +163,16 @@ impl ClaudeSyncCtx<'_> {
         misread_as_sidecar: bool,
         known_before: bool,
     ) -> Result<bool> {
-        if misread_as_sidecar || (!known_before && cold_read::small_file_len(path)?.is_some()) {
+        #[cfg(test)]
+        if REMOVE_BEFORE_PROBE.replace(false) {
+            fs::remove_file(path)?;
+        }
+        if misread_as_sidecar
+            || (!known_before
+                && cold_read::small_file_len(path)
+                    .context(claude_progress::scan::ReadFailure)?
+                    .is_some())
+        {
             return Ok(false);
         }
         let Some(mut acquired) = claude_progress::acquire(self.conn, path, None, new_candidate)?
@@ -414,4 +428,38 @@ impl ClaudeSyncCtx<'_> {
             None => Ok(()),
         }
     }
+}
+
+#[test]
+fn vanished_size_probe_does_not_stop_healthy_sibling() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".claude/projects/p");
+    fs::create_dir_all(&root).unwrap();
+    for id in ["a", "b"] {
+        let record = json!({"type":"user","sessionId":id,"uuid":"turn",
+            "timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":id}});
+        fs::write(root.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+    }
+    let db = home.path().join("history.db");
+    let store =
+        crate::SessionStore::open(crate::StoreOptions::default().db_path(db.clone()).roots(
+            crate::ProviderRoots::from_home(home.path().into(), home.path().join("unused.db")),
+        ))
+        .unwrap();
+    REMOVE_BEFORE_PROBE.set(true);
+    let report = store
+        .sync(crate::SyncOptions::default().sources([crate::Source::Claude]))
+        .unwrap();
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "CLAUDE_TRANSCRIPT_READ_FAILED"
+            && d.message.contains("reading Claude transcript metadata")));
+    let conn = Connection::open(db).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM session_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }

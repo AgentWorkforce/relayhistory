@@ -11,6 +11,7 @@ use super::*;
 /// where it got to.
 pub(crate) struct ClaudeScanPass {
     pub meta: Option<ClaudeSessionMeta>,
+    pub(super) oversized: std::collections::BTreeMap<u64, Option<u64>>,
     /// Records read, plus the bounded windows hashed to validate the cursor.
     pub bytes_read: u64,
     /// The validation part of `bytes_read`.
@@ -72,6 +73,7 @@ pub(super) fn scan_slice(
     let mut line = String::new();
     let mut lines = 0;
     let mut partial = false;
+    let mut oversized = std::collections::BTreeMap::new();
     loop {
         check_capture_cancelled()?;
         if bounded && claude_progress::slice_limit(lines, reader.position() - start_offset) {
@@ -83,6 +85,15 @@ pub(super) fn scan_slice(
         let Some(kind) = reader.next_line(&mut line)? else {
             break;
         };
+        if let transcript_cursor::ReadRecord::Oversized { terminated } = kind {
+            if bounded {
+                oversized.insert(line_start, terminated.then_some(reader.position()));
+            }
+            if !terminated {
+                break;
+            }
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<Value>(line.trim_end()) else {
             if kind == transcript_cursor::ReadRecord::Unterminated {
                 break;
@@ -138,6 +149,7 @@ pub(super) fn scan_slice(
         path.display()
     );
     Ok(ClaudeScanPass {
+        oversized,
         meta: (!partial).then(|| fold.finish(path)).flatten(),
         bytes_read,
         validation_bytes,

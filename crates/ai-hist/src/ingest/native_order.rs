@@ -20,7 +20,6 @@ struct Frame {
     complete: bool,
     journal: Option<Vec<OrderChange>>,
     prompt_locator: Option<String>,
-    check_prompts: bool,
 }
 
 enum OrderChange {
@@ -74,13 +73,6 @@ fn begin_capture<'a>(
 ) -> Result<Capture<'a>> {
     let claude_write = super::claude_write_fence::acquire(conn, source)?;
     let transaction = crate::store::immediate_transaction_if_autocommit(conn)?;
-    // For ordinary short reads one empty-index probe avoids a lookup per
-    // record. No competing Claude writer can add claims under the fence.
-    let check_prompts = locator.is_some()
-        || (source == "claude"
-            && conn
-                .prepare_cached("SELECT 1 FROM claude_project_prompts LIMIT 1")?
-                .exists([])?);
     let id = Rc::new(());
     FRAMES.with(|frames| {
         frames.borrow_mut().push(Frame {
@@ -92,7 +84,6 @@ fn begin_capture<'a>(
             complete: true,
             journal: locator.map(|_| Vec::new()),
             prompt_locator: locator.map(str::to_owned),
-            check_prompts,
         })
     });
     Ok(Capture {
@@ -228,31 +219,20 @@ pub(super) fn forget(conn: &Connection, source: &str, session: &str, uids: &[Str
     });
 }
 
-/// Suffix reads without an order frame must still check prior claims.
-pub(super) fn check_claude_prompts(conn: &Connection) -> bool {
-    FRAMES.with_borrow(|frames| {
-        frames
-            .iter()
-            .rev()
-            .find(|frame| {
-                frame.conn == std::ptr::from_ref(conn) as usize && frame.source == "claude"
-            })
-            .is_none_or(|frame| frame.check_prompts)
-    })
-}
-
 /// Make a new projection visible even to a replacement in the same slice.
-pub(super) fn note_claude_prompt(conn: &Connection, message_uuid: &str) -> Result<()> {
+pub(super) fn note_claude_prompt(
+    conn: &Connection,
+    message_uuid: &str,
+    history_id: i64,
+) -> Result<()> {
     FRAMES.with_borrow(|frames| {
-        if let Some(locator) = frames
+        let locator = frames
             .iter()
             .rev()
             .filter(|frame| frame.conn == std::ptr::from_ref(conn) as usize)
-            .find_map(|frame| frame.prompt_locator.as_deref())
-        {
-            super::claude_progress::prompts::record(conn, locator, message_uuid)?;
-        }
-        Ok(())
+            .find_map(|frame| frame.prompt_locator.as_deref());
+        // Regular and suffix reads have no pending locator to settle.
+        super::claude_progress::prompts::record(conn, locator, message_uuid, history_id)
     })
 }
 

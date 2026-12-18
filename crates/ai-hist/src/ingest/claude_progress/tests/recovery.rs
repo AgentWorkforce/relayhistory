@@ -1,6 +1,8 @@
 use super::*;
 use crate::{ForgetOptions, ForgetScope, SessionRef};
 
+mod prompts;
+
 const OLD_TIME: &str = "2020-01-01T00:00:00Z";
 
 // Three metadata units, then three record units. Pad an ignored field to
@@ -309,6 +311,129 @@ fn same_session_flat_observation_survives_control_reclassification() {
         count(
             &store,
             "SELECT count(*) FROM session_events WHERE control_kind='meta'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn reconciliation_retries_only_the_growing_transcript() {
+    let f = large();
+    let sibling = f.path.with_file_name("zzz.jsonl");
+    let line = json!({"type":"user","sessionId":"zzz","timestamp":OLD_TIME,
+        "uuid":"healthy","message":{"role":"user","content":"healthy"}});
+    fs::write(sibling, format!("{line}\n")).unwrap();
+    let store = f.store("actual");
+    let mut round = store.reconcile().unwrap().sources([Source::Claude]);
+    let path = f.path.clone();
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let observed = calls.clone();
+    transcript_cursor::set_before_commit_hook_for_test(Some(Box::new(move |candidate| {
+        if candidate == path {
+            observed.set(observed.get() + 1);
+            append_user(&path, &format!("live-{}", observed.get()), "still writing");
+        }
+    })));
+    let reset = StopAtCommit;
+    let step = round.step(100, 10, SyncOptions::default()).unwrap();
+    drop(reset);
+    assert_eq!(step.paths, 2);
+    assert_eq!(calls.get(), 3);
+    assert!(!step.complete);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM session_events WHERE session_id='zzz'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM session_events WHERE session_id='synthetic'"
+        ),
+        0
+    );
+    let retry = round.step(100, 10, SyncOptions::default()).unwrap();
+    assert_eq!(retry.paths, 1);
+    assert!(retry.complete);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM session_events WHERE session_id='synthetic'"
+        ),
+        83
+    );
+}
+
+#[test]
+fn weak_stats_revalidate_middle_rewrite_on_exact_and_ordinary_resume() {
+    for exact in [true, false] {
+        let f = large();
+        generation::WEAK_STATS.set(true);
+        let store = paused(&f);
+        let before = Version::read(&f.path).unwrap();
+        assert_eq!(before.identity, (None, None));
+        let modified = f.path.metadata().unwrap().modified().unwrap();
+        let contents = fs::read_to_string(&f.path).unwrap();
+        overwrite(&f.path, contents.find("old-17").unwrap(), b"new-17");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&f.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(Version::read(&f.path).unwrap(), before);
+        store.sync(f.options(exact)).unwrap();
+        generation::WEAK_STATS.set(false);
+        assert_eq!(
+            count(
+                &store,
+                "SELECT count(*) FROM session_events WHERE text='new-17'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM history WHERE prompt='old-17'"),
+            0
+        );
+    }
+}
+
+#[test]
+fn oversized_boundary_survives_cancel_and_skips_once() {
+    let f = large();
+    let mut file = fs::File::create(&f.path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        "x".repeat(transcript_cursor::MAX_RECORD_BYTES as usize + 100_000)
+    )
+    .unwrap();
+    drop(file);
+    append_user(&f.path, "after", "after oversize");
+    let store = f.store("actual");
+    cancel(&store, f.options(false), 3);
+    let conn = crate::open_db(store.db_path()).unwrap();
+    let key = locator_key(f.path.to_str().unwrap());
+    let progress = load_cursor(&conn, &key)
+        .unwrap()
+        .claude
+        .unwrap()
+        .first_acquisition
+        .unwrap();
+    assert_eq!(
+        progress.oversized.get(&0),
+        Some(&Some(transcript_cursor::MAX_RECORD_BYTES + 100_001))
+    );
+    let acquired = acquire(&conn, &f.path, None, false).unwrap().unwrap();
+    assert_eq!(acquired.records.oversized_records, 1);
+    assert_eq!(acquired.records.records, 1);
+    assert!(acquired.records.bytes_read - acquired.records.validation_bytes < 1024);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM session_events WHERE text='after oversize'"
         ),
         1
     );

@@ -361,9 +361,16 @@ fn sync_claude_user_history(
     )?;
     if let Some(raw) = raw_user_text.as_deref() {
         if !raw.is_empty() && current != Some(raw) {
-            retire_claude_history_row(conn, meta.session_id, meta.ts_ms, raw)?;
+            retire_claude_history_row(conn, meta.session_id, meta.message_uuid, meta.ts_ms, raw)?;
         }
-        claude_untimed::retire_history_stored_at_zero(conn, time, meta.session_id, raw, current)?;
+        claude_untimed::retire_history_stored_at_zero(
+            conn,
+            time,
+            meta.session_id,
+            meta.message_uuid,
+            raw,
+            current,
+        )?;
         if let Some(prompt) = current {
             let inserted = insert_history(
                 conn,
@@ -378,8 +385,13 @@ fn sync_claude_user_history(
                     timestamp_ms: meta.ts_ms,
                 },
             )?;
-            if inserted != 0 {
-                super::native_order::note_claude_prompt(conn, meta.message_uuid)?;
+            let claim = if inserted != 0 {
+                Some(conn.last_insert_rowid())
+            } else {
+                crate::source_intake::retirement::reclaim_claude_prompt(conn, meta.ts_ms, prompt)?
+            };
+            if let Some(id) = claim {
+                super::native_order::note_claude_prompt(conn, meta.message_uuid, id)?;
             }
         }
     }

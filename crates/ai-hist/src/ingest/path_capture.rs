@@ -5,7 +5,13 @@ use crate::observations;
 
 /// What one locked sweep returns: the tick, the `after` read, the lock it
 /// ran under, and what its providers skipped.
-pub(crate) type LockedTick<R> = (SyncTick, R, SyncRunLock, Vec<crate::SyncDiagnostic>);
+pub(crate) type LockedTick<R> = (
+    SyncTick,
+    R,
+    SyncRunLock,
+    Vec<crate::SyncDiagnostic>,
+    Vec<PathBuf>,
+);
 
 /// One local sweep for [`crate::SessionStore`]: silent, against the store's
 /// resolved provider roots, forcing past the source fingerprint when asked,
@@ -37,6 +43,7 @@ pub(crate) fn sync_facade_tick<B, R>(
         return Ok(None);
     };
     let _reads = cold_read::begin_read_scope();
+    let mut deferred = Vec::new();
     let (locked, diagnostics) = provider_diagnostics::collect(|| {
         crate::store::sync_connection::with_connection(db_path, |conn| {
             // Keep setup diagnostics separate from provider errors: legacy full
@@ -47,7 +54,10 @@ pub(crate) fn sync_facade_tick<B, R>(
                 let captured =
                     try_capture_paths(conn, db_path, roots, scope, force).and_then(|scoped| {
                         match scoped {
-                            Some(swept) => Ok(swept),
+                            Some(paths) => {
+                                deferred = paths;
+                                Ok(true)
+                            }
                             None => sync_basic(conn, db_path, roots, force, scope)
                                 .map_err(|error| enrich_sync_error(db_path, error)),
                         }
@@ -67,7 +77,7 @@ pub(crate) fn sync_facade_tick<B, R>(
         })
     });
     let locked = locked.map_err(|error| enrich_sync_error(db_path, error))??;
-    Ok(locked.map(|(tick, outcome, sync_lock)| (tick, outcome, sync_lock, diagnostics)))
+    Ok(locked.map(|(tick, outcome, sync_lock)| (tick, outcome, sync_lock, diagnostics, deferred)))
 }
 
 pub(crate) fn reconcile_pending(db: &Path, source: &str) -> Result<bool> {
@@ -90,7 +100,7 @@ fn try_capture_paths(
     roots: &crate::ProviderRoots,
     scope: &SweepScope,
     force: bool,
-) -> Result<Option<bool>> {
+) -> Result<Option<Vec<PathBuf>>> {
     match capture_paths(conn, db, roots, scope, force, false) {
         Err(error) if format!("{error:#}").starts_with("SESSION_SOURCE_MISMATCH:") => {
             // A same-stat replacement can retain a stale shallow identity.
@@ -109,7 +119,7 @@ fn capture_paths(
     scope: &SweepScope,
     force: bool,
     fresh: bool,
-) -> Result<Option<bool>> {
+) -> Result<Option<Vec<PathBuf>>> {
     let Some(paths) = scope.paths() else {
         return Ok(None);
     };
@@ -166,6 +176,7 @@ fn capture_paths(
     {
         return Ok(None);
     }
+    let mut deferred = Vec::new();
     for (index, ((source, session_id), (path, cached))) in sessions.into_iter().enumerate() {
         check_capture_cancelled()?;
         capture_progress(&source, index, Some(paths.paths().len()));
@@ -198,6 +209,7 @@ fn capture_paths(
         })?;
         let Some(observed_change_time) = captured else {
             // Keep this locator shallow and unstamped for the next exact pass.
+            deferred.push(path);
             continue;
         };
         hydrate::mark_exact_capture(conn, &source, &session_id, &path, observed_change_time)?;
@@ -205,7 +217,7 @@ fn capture_paths(
             retire_replaced_observations(conn, &source, &session_id, &path)?;
         }
     }
-    Ok(Some(true))
+    Ok(Some(deferred))
 }
 
 fn unchanged(

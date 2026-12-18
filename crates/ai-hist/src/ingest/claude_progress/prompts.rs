@@ -3,13 +3,18 @@
 
 use super::*;
 
-pub(in crate::ingest) fn record(conn: &Connection, locator: &str, uuid: &str) -> Result<()> {
+pub(in crate::ingest) fn record(
+    conn: &Connection,
+    locator: Option<&str>,
+    uuid: &str,
+    history_id: i64,
+) -> Result<()> {
     let mut insert = conn.prepare_cached(
         "INSERT INTO claude_project_prompts(locator, history_id, owner, message_uuid)
          SELECT ?1, id, session_id, ?3 FROM history
          WHERE id=?2 AND source='claude' AND session_id IS NOT NULL",
     )?;
-    insert.execute(params![locator, conn.last_insert_rowid(), uuid])?;
+    insert.execute(params![locator, history_id, uuid])?;
     Ok(())
 }
 
@@ -23,9 +28,6 @@ pub(in crate::ingest) fn reconcile(
     ts: i64,
     current: Option<&str>,
 ) -> Result<()> {
-    if !native_order::check_claude_prompts(conn) {
-        return Ok(());
-    }
     let mut query = conn.prepare_cached(
         "SELECT h.prompt FROM claude_project_prompts p CROSS JOIN history h ON h.id=p.history_id
          WHERE p.owner=?1 AND p.message_uuid=?2 AND h.timestamp_ms=?3 AND h.prompt IS NOT ?4
@@ -37,7 +39,7 @@ pub(in crate::ingest) fn reconcile(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for prompt in old {
-        retire_claude_history_row(conn, session, ts, &prompt)?;
+        retire_claude_history_row(conn, session, uuid, ts, &prompt)?;
     }
     Ok(())
 }
@@ -47,6 +49,11 @@ pub(in crate::ingest) fn remember_flat_collision(
     conn: &Connection,
     entry: &HistoryEntry,
 ) -> Result<()> {
+    crate::source_intake::retirement::reclaim_claude_prompt(
+        conn,
+        entry.timestamp_ms,
+        &entry.prompt,
+    )?;
     let mut lookup = conn.prepare_cached(
         "SELECT h.id, p.locator IS NULL FROM history h JOIN claude_project_prompts p ON p.history_id=h.id
          WHERE h.source='claude' AND h.event_uid IS NULL AND h.timestamp_ms=?1 AND h.prompt=?2 AND p.flat_observed=0",

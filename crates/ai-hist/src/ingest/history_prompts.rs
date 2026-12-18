@@ -1,22 +1,13 @@
 //! Retirement of the anonymous prompt projections written by older parsers.
 use super::*;
 
-/// Retire the history row the previous parser wrote for a record this
-/// session now stores differently, without erasing another session's prompt.
-///
-/// `history` is unique on `(source, timestamp_ms, prompt)` with no session in
-/// the key, so a task notification in one session and a human prompt with the
-/// same text at the same millisecond in another are one row, owned by
-/// whichever transcript was read first. Deleting that row outright when the
-/// owner turns out to be control would erase the other session's prompt --
-/// its own re-read had already been ignored by the unique key -- so before
-/// the delete, the row is handed to a session that has a substantive user
-/// text event at that instant with that text. Only when no such session
-/// exists is it deleted. The lookup runs only when this session actually owns
-/// such a row, which outside the one-time re-read is never.
+/// Anonymous history is unique on (source, timestamp_ms, prompt). Keep a
+/// shared projection when its original owner changes, including flat logs,
+/// surviving native records and connector snapshots.
 pub(super) fn retire_claude_history_row(
     conn: &Connection,
     session_id: &str,
+    uuid: &str,
     ts_ms: i64,
     raw: &str,
 ) -> Result<()> {
@@ -31,6 +22,33 @@ pub(super) fn retire_claude_history_row(
         return Ok(());
     };
     if claude_progress::prompts::restore_flat_observation(conn, history_id)? {
+        return Ok(());
+    }
+    // Reconciliation precedes the event upsert, so the old event for this
+    // UUID can still be visible. Transfer its claim to a surviving record
+    // so replay of the last contributor can retire the projection too.
+    let survivor: Option<String> = conn
+        .query_row(
+            "SELECT message_id FROM session_events WHERE source='claude'
+         AND session_id=?1 AND ts_ms=?2 AND message_id<>?3 AND role='user'
+         AND kind='text' AND control_kind IS NULL AND TRIM(text)=?4
+         ORDER BY message_id LIMIT 1",
+            params![session_id, ts_ms, uuid, raw],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(other) = survivor {
+        conn.execute(
+            "UPDATE claude_project_prompts SET message_uuid=?1 WHERE history_id=?2",
+            params![other, history_id],
+        )?;
+        return Ok(());
+    }
+    if crate::source_intake::retirement::retain_claude_prompt(conn, session_id, ts_ms, raw)? {
+        conn.execute(
+            "DELETE FROM claude_project_prompts WHERE history_id=?1",
+            [history_id],
+        )?;
         return Ok(());
     }
     let handed_over = conn.execute(

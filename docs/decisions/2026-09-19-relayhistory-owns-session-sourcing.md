@@ -103,13 +103,19 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 event row IDs when the rollout has no competing evidence. Possible overlaps
 are reconciled across both sources, as described in the [session catalog](../session-catalog.md).
 
-Large primary Claude Code transcripts (over 8 MiB) checkpoint the metadata
+Large primary Claude Code transcripts (over 8 MiB) normally checkpoint the metadata
 fold and record walk in batches during first acquisition. Ordinary and exact-path
 sync validate the scanned prefix on growth and commit each record position with
 its evidence. Exact capture stays shallow until completion. Retention invalidates
 provisional positions. Compaction preserves omitted turns, while replay of a
 changed native record retires its superseded project prompt and preserves flat
-log observations. Local order repair and journal cleanup run in batches.
+log observations.
+
+When a session already has remote events, first exact-path capture may use
+the regular reader. It processes the selected session in one transaction,
+so cancellation leaves no record-batch progress to resume.
+
+Local order repair and journal cleanup run in batches.
 Reconciliation against retained order constraints can require the atomic
 planner. See the cancellation and rewrite fixtures in `ingest/claude_progress`.
 

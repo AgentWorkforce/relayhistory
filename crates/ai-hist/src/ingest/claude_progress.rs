@@ -35,6 +35,9 @@ pub(super) struct Progress {
     undecodable: bool,
     records: i64,
     oversized_records: i64,
+    /// Boundaries found by the metadata walk, authenticated with its prefix.
+    #[serde(default)]
+    oversized: std::collections::BTreeMap<u64, Option<u64>>,
     deferral_overflowed: bool,
     identities: Option<Identities>,
     records_done: bool,
@@ -247,7 +250,10 @@ impl<'a> Acquisition<'a> {
         let version = Version::read(path)?;
         let measured = IncrementalPass::default();
         let progress = match saved {
-            Some(saved) => saved,
+            Some(mut saved) => {
+                saved.prepare_resume(path, &version)?;
+                saved
+            }
             None => {
                 let Some(started) =
                     legacy_start(conn, &cursor, &version, expected_session, new_candidate)?
@@ -287,51 +293,6 @@ impl<'a> Acquisition<'a> {
         Ok(())
     }
 
-    /// True after a validation or restart unit. The loop checks cancellation
-    /// again before starting another unit or resuming the transcript walk.
-    fn refresh_version(&mut self, changes: &mut retry::Changes) -> Result<bool> {
-        let version = Version::read(self.path)?;
-        changes.observe(&version)?;
-        if version == self.progress.version && self.progress.prefix.validation.is_none() {
-            return Ok(false);
-        }
-        self.eligible_identities = None;
-        if !version.can_validate_prefix_of(&self.progress.version)
-            || self.progress.prefix.end() != self.scan_offset()
-        {
-            self.restart(version)?;
-            return Ok(true);
-        }
-        match self
-            .progress
-            .prefix
-            .validate_next(self.path, &version, &mut self.measured)?
-        {
-            generation::Validation::Mismatch => {
-                self.restart(version)?;
-            }
-            generation::Validation::Pending => self.commit_position()?,
-            generation::Validation::Complete
-                if !self.progress.order_started
-                    && version.can_append_to(&self.progress.version) =>
-            {
-                self.progress.accept_append(version);
-                self.commit_position()?;
-            }
-            generation::Validation::Complete => self.restart(version)?,
-        }
-        Ok(true)
-    }
-
-    fn scan_offset(&self) -> u64 {
-        self.cursor
-            .claude
-            .as_ref()
-            .and_then(|claude| claude.scan.as_ref())
-            .and_then(|scan| scan.file.as_ref())
-            .map_or(0, |file| file.offset)
-    }
-
     fn restart(&mut self, version: Version) -> Result<()> {
         let locator = self.path.to_string_lossy();
         (self.cursor, self.progress) = restart(
@@ -354,6 +315,7 @@ impl<'a> Acquisition<'a> {
         if pass.rotated {
             return self.restart(self.progress.version.clone());
         }
+        self.progress.oversized.extend(pass.oversized);
         self.progress.scan_done = !pass.partial;
         self.progress.decoded |= pass.decoded != 0;
         self.progress.undecodable |= pass.undecodable != 0;
@@ -449,8 +411,12 @@ impl<'a> Acquisition<'a> {
             )?;
         }
         let journal = native_order::journal(self.conn, &locator)?;
-        let pass =
-            incremental::ingest_claude_transcript_slice(self.conn, self.path, &mut self.cursor)?;
+        let pass = incremental::ingest_claude_transcript_slice(
+            self.conn,
+            self.path,
+            &mut self.cursor,
+            &self.progress.oversized,
+        )?;
         if pass.superseded {
             return Err(Changed.into());
         }

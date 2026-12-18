@@ -13,15 +13,37 @@ pub(super) struct Version {
     pub(super) identity: (Option<u64>, Option<u64>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WEAK_STATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Version {
     pub(super) fn read(path: &Path) -> Result<Self> {
         let metadata = transcript_file::metadata(path).map_err(source_error)?;
+        #[cfg(test)]
+        if WEAK_STATS.get() {
+            return Ok(Self {
+                size: metadata.len(),
+                mtime_ns: metadata_mtime_ns(&metadata),
+                ctime_ns: None,
+                identity: (None, None),
+            });
+        }
         Ok(Self {
             size: metadata.len(),
             mtime_ns: metadata_mtime_ns(&metadata),
             ctime_ns: change_time_ns(&metadata),
             identity: file_identity(&metadata),
         })
+    }
+
+    fn trusted(&self, path: &Path) -> Result<bool> {
+        let ((Some(_), Some(_)), Some(ctime)) = (self.identity, self.ctime_ns) else {
+            return Ok(false);
+        };
+        let metadata = transcript_file::metadata(path).map_err(source_error)?;
+        Ok(transcript_cursor::settled_change_time(path, &metadata) == Some(ctime))
     }
 
     pub(super) fn verify(&self, path: &Path) -> Result<()> {
@@ -43,6 +65,18 @@ impl Version {
 }
 
 impl Progress {
+    /// A weak stat cannot authenticate even a previously validated range
+    /// across opens. Arm one full check per resume, never per record slice.
+    pub(super) fn prepare_resume(&mut self, path: &Path, observed: &Version) -> Result<()> {
+        if !observed.trusted(path)? {
+            self.prefix.validation = Some(AppendProof {
+                observed: observed.clone(),
+                next: 0,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn new(version: Version, restarting: bool) -> Self {
         Self {
             version,
@@ -55,6 +89,7 @@ impl Progress {
             undecodable: false,
             records: 0,
             oversized_records: 0,
+            oversized: Default::default(),
             deferral_overflowed: false,
             identities: None,
             records_done: false,
@@ -73,6 +108,8 @@ impl Progress {
     pub(super) fn accept_append(&mut self, version: Version) {
         self.version = version;
         self.prefix.validation = None;
+        // The uncommitted tail will be scanned again after growth.
+        self.oversized.retain(|_, end| end.is_some());
         self.scan_done = false;
         self.records_done = false;
     }
@@ -188,4 +225,64 @@ fn hash_range(
     measured.bytes_read += end - start;
     measured.validation_bytes += end - start;
     Ok(hash.finalize().into())
+}
+
+impl Acquisition<'_> {
+    /// True after a validation or restart unit. The loop checks cancellation
+    /// again before starting another unit or resuming the transcript walk.
+    pub(super) fn refresh_version(&mut self, changes: &mut retry::Changes) -> Result<bool> {
+        let version = Version::read(self.path)?;
+        changes.observe(&version)?;
+        if version == self.progress.version && self.progress.prefix.validation.is_none() {
+            return Ok(false);
+        }
+        self.eligible_identities = None;
+        if !version.can_validate_prefix_of(&self.progress.version)
+            || self.progress.prefix.end() != self.scan_offset()
+        {
+            self.restart(version)?;
+            return Ok(true);
+        }
+        match self
+            .progress
+            .prefix
+            .validate_next(self.path, &version, &mut self.measured)?
+        {
+            Validation::Mismatch => {
+                self.restart(version)?;
+            }
+            Validation::Pending => self.commit_position()?,
+            Validation::Complete if version == self.progress.version => {
+                self.progress.prefix.validation = None;
+            }
+            Validation::Complete
+                if !self.progress.order_started
+                    && version.can_append_to(&self.progress.version) =>
+            {
+                self.progress.accept_append(version);
+                self.commit_position()?;
+            }
+            Validation::Complete => self.restart(version)?,
+        }
+        Ok(true)
+    }
+
+    pub(super) fn scan_offset(&self) -> u64 {
+        // An oversized tail has no committable newline, but its classification
+        // still depends on every byte through the observed end of file.
+        if self
+            .progress
+            .oversized
+            .last_key_value()
+            .is_some_and(|(_, end)| end.is_none())
+        {
+            return self.progress.version.size;
+        }
+        self.cursor
+            .claude
+            .as_ref()
+            .and_then(|claude| claude.scan.as_ref())
+            .and_then(|scan| scan.file.as_ref())
+            .map_or(0, |file| file.offset)
+    }
 }

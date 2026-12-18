@@ -175,7 +175,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
         attributed_session_id,
         cursor,
         between_records,
-        false,
+        None,
     )
 }
 
@@ -183,8 +183,9 @@ pub(super) fn ingest_claude_transcript_slice(
     conn: &Connection,
     path: &Path,
     cursor: &mut TranscriptCursorState,
+    oversized: &std::collections::BTreeMap<u64, Option<u64>>,
 ) -> Result<IncrementalPass> {
-    ingest_claude_transcript_inner(conn, path, None, cursor, None, true)
+    ingest_claude_transcript_inner(conn, path, None, cursor, None, Some(oversized))
 }
 
 fn ingest_claude_transcript_inner(
@@ -193,8 +194,9 @@ fn ingest_claude_transcript_inner(
     attributed_session_id: Option<&str>,
     cursor: &mut TranscriptCursorState,
     between_records: Option<&mut dyn FnMut() -> Result<()>>,
-    bounded: bool,
+    oversized: Option<&std::collections::BTreeMap<u64, Option<u64>>>,
 ) -> Result<IncrementalPass> {
+    let bounded = oversized.is_some();
     let claude_write = super::claude_write_fence::acquire(conn, "claude")?;
     let saved_claude = cursor.claude.clone().unwrap_or_default();
     let mut reader = TranscriptReader::open(path, cursor.file.as_ref(), saved_claude.resume_from)?;
@@ -263,6 +265,7 @@ fn ingest_claude_transcript_inner(
     let (
         line_index,
         reread_bytes,
+        skipped_bytes,
         mut held,
         unterminated_tool_results,
         unterminated,
@@ -273,6 +276,7 @@ fn ingest_claude_transcript_inner(
             .as_ref()
             .and_then(|scan| scan.fold.file_session_id());
         let mut walk = ClaudeIncrementalWalk {
+            oversized,
             conn,
             path,
             attributed_session_id,
@@ -283,16 +287,18 @@ fn ingest_claude_transcript_inner(
             file_session_id,
             sessionless_from: None,
             reread_bytes: 0,
+            skipped_bytes: 0,
             defer_unfinished,
             held: None,
             unterminated_tool_results: None,
             unterminated: None,
             line_index,
         };
-        walk.read_lines(bounded)?;
+        walk.read_lines()?;
         (
             walk.line_index,
             walk.reread_bytes,
+            walk.skipped_bytes,
             walk.held,
             walk.unterminated_tool_results,
             walk.unterminated,
@@ -366,6 +372,7 @@ fn ingest_claude_transcript_inner(
     pass.bytes_read = reader
         .position()
         .saturating_sub(start_offset)
+        .saturating_sub(skipped_bytes)
         .saturating_add(reader.tail_bytes())
         .saturating_add(reread_bytes)
         .saturating_add(prefix_bytes)

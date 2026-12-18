@@ -17,12 +17,7 @@ struct PendingEntry {
 thread_local! { pub(super) static STOP_AFTER_BRACKET: std::cell::RefCell<Option<StopToken>> = const {std::cell::RefCell::new(None)}; }
 
 type PendingChanges = Vec<(SessionRef, u64)>;
-type LockedSync = (
-    SyncTick,
-    PendingChanges,
-    crate::ingest::SyncRunLock,
-    Vec<SyncDiagnostic>,
-);
+type LockedSync = crate::ingest::path_capture::LockedTick<PendingChanges>;
 #[cfg(test)]
 thread_local! {pub(super) static BEFORE_REPORT:std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)};}
 
@@ -98,7 +93,14 @@ impl SessionStore {
     /// discovery at the end. When another process holds the lock this waits
     /// up to [`SyncOptions::lock_timeout_ms`] and then returns
     /// [`Error::SyncLocked`] — never a silent no-op.
-    pub fn sync(&self, mut opts: SyncOptions) -> Result<SyncReport, Error> {
+    pub fn sync(&self, opts: SyncOptions) -> Result<SyncReport, Error> {
+        self.sync_with_deferred(opts).map(|(report, _)| report)
+    }
+
+    pub(super) fn sync_with_deferred(
+        &self,
+        mut opts: SyncOptions,
+    ) -> Result<(SyncReport, Vec<PathBuf>), Error> {
         if self.read_only {
             return Err(Error::read_only("sync"));
         }
@@ -107,10 +109,13 @@ impl SessionStore {
         if opts.paths.as_ref().is_some_and(Vec::is_empty)
             || opts.sources.as_ref().is_some_and(Vec::is_empty)
         {
-            return Ok(SyncReport {
-                head_revision: self.head_revision()?.revision,
-                ..Default::default()
-            });
+            return Ok((
+                SyncReport {
+                    head_revision: self.head_revision()?.revision,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ));
         }
         let scope = match &opts.sources {
             None => SweepScope::everything(),
@@ -121,7 +126,7 @@ impl SessionStore {
             opts.paths.as_deref(),
             opts.sources.as_deref(),
         ));
-        let (tick, pending, _sync_lock, diagnostics) =
+        let (tick, pending, _sync_lock, diagnostics, deferred) =
             crate::providers::codex::sqlite::with_sweep_policy(
                 opts.codex_sqlite_max_age_days,
                 || {
@@ -155,12 +160,15 @@ impl SessionStore {
                 }
             }
         }
-        Ok(SyncReport {
-            swept: tick.swept,
-            changed,
-            head_revision,
-            diagnostics,
-        })
+        Ok((
+            SyncReport {
+                swept: tick.swept,
+                changed,
+                head_revision,
+                diagnostics,
+            },
+            deferred,
+        ))
     }
 
     /// One cold-round recovery pass over unresolved continuity. Exact path
@@ -268,8 +276,8 @@ impl SessionStore {
                 },
             )
             .map_err(Error::sync)?;
-            if let Some((tick, changed, guard, diagnostics)) = outcome {
-                return Ok((tick, changed, guard, diagnostics));
+            if let Some(locked) = outcome {
+                return Ok(locked);
             }
             crate::ingest::check_capture_cancelled().map_err(Error::sync)?;
             let now = Instant::now();
