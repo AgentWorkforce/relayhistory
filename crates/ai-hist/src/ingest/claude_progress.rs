@@ -411,11 +411,17 @@ impl<'a> Acquisition<'a> {
             )?;
         }
         let journal = native_order::journal(self.conn, &locator)?;
+        let no_oversized = std::collections::BTreeMap::new();
+        let oversized = if self.progress.version.trusted(self.path)? {
+            &self.progress.oversized
+        } else {
+            &no_oversized
+        };
         let pass = incremental::ingest_claude_transcript_slice(
             self.conn,
             self.path,
             &mut self.cursor,
-            &self.progress.oversized,
+            oversized,
         )?;
         if pass.superseded {
             return Err(Changed.into());

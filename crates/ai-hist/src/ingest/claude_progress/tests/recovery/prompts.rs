@@ -144,3 +144,207 @@ fn local_rewrite_preserves_matching_connector_prompt() {
     assert!(!record.exists(&conn).unwrap());
     assert!(restored.matches_canonical(&conn).unwrap());
 }
+
+#[test]
+fn multiblock_survivor_keeps_shared_prompt_and_block_prefix_does_not() {
+    let f = large();
+    let base = fs::read_to_string(&f.path).unwrap();
+    let multi_blocks = |uuid: &str, ts: &str| {
+        json!({
+            "type": "user", "sessionId": SESSION, "uuid": uuid, "timestamp": ts,
+            "cwd": "/work/proj",
+            "message": { "role": "user", "content": [
+                { "type": "text", "text": "alpha" },
+                { "type": "text", "text": "beta" }
+            ]}
+        })
+        .to_string()
+    };
+    let single = |uuid: &str, ts: &str, text: &str| {
+        json!({
+            "type": "user", "sessionId": SESSION, "uuid": uuid, "timestamp": ts,
+            "cwd": "/work/proj",
+            "message": { "role": "user", "content": text }
+        })
+        .to_string()
+    };
+    let ts_same = "2026-09-01T00:00:01Z";
+    let ts_prefix = "2026-09-01T00:00:02Z";
+    let initial = format!(
+        "{}\n{}\n{}\n{}\n{base}",
+        single("mb-u1", ts_same, "alpha\nbeta"),
+        multi_blocks("mb-u2", ts_same),
+        single("mb-u3", ts_prefix, "alpha"),
+        multi_blocks("mb-u4", ts_prefix),
+    );
+    fs::write(&f.path, &initial).unwrap();
+    let store = f.store("actual");
+    store.sync(f.options(false)).unwrap();
+    // Replay unchanged multi-block records BEFORE edited single-string records.
+    let replayed = format!(
+        "{}\n{}\n{}\n{}\n{base}",
+        multi_blocks("mb-u2", ts_same),
+        single("mb-u1", ts_same, "gamma"),
+        multi_blocks("mb-u4", ts_prefix),
+        single("mb-u3", ts_prefix, "delta"),
+    );
+    fs::write(&f.path, replayed).unwrap();
+    store.sync(f.options(false)).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='alpha\nbeta' AND timestamp_ms=1788220801000"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='alpha' AND timestamp_ms=1788220802000"
+        ),
+        0
+    );
+}
+
+#[test]
+fn cross_session_handoff_transfers_claim_so_second_session_can_retire() {
+    let f = large();
+    let sibling = f.path.parent().unwrap().join("session-b.jsonl");
+    let ts = "2026-09-01T00:00:03Z";
+    let line = |sid: &str, uuid: &str, text: &str| {
+        json!({
+            "type": "user", "sessionId": sid, "uuid": uuid, "timestamp": ts,
+            "cwd": "/work/proj",
+            "message": { "role": "user", "content": text }
+        })
+        .to_string()
+    };
+    let base = fs::read_to_string(&f.path).unwrap();
+    fs::write(
+        &f.path,
+        format!("{}\n{base}", line(SESSION, "xs-a", "shared-x")),
+    )
+    .unwrap();
+    fs::write(
+        &sibling,
+        format!("{}\n", line("session-b", "xs-b", "shared-x")),
+    )
+    .unwrap();
+    let store = f.store("actual");
+    store.sync(f.options(false)).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='shared-x'"
+        ),
+        1
+    );
+    // First session rewrites: history row transfers to session-b with claim intact.
+    fs::write(
+        &f.path,
+        format!("{}\n{base}", line(SESSION, "xs-a", "a-new")),
+    )
+    .unwrap();
+    store.sync(f.options(false)).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='shared-x' AND session_id='session-b'"
+        ),
+        1
+    );
+    // Second session rewrites: claim retires shared-x completely.
+    fs::write(
+        &sibling,
+        format!("{}\n", line("session-b", "xs-b", "b-new")),
+    )
+    .unwrap();
+    store.sync(f.options(false)).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='shared-x'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn late_flat_log_updates_attribution_after_connector_retention() {
+    let f = large();
+    let store = f.store("actual");
+    store.sync(f.options(false)).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
+    let key = ObservationKey {
+        source: "claude".into(),
+        session_id: SESSION.into(),
+        location: SessionLocation::Remote,
+        connector_id: "remote".into(),
+        connector_instance: "default".into(),
+    };
+    observations::upsert(
+        &conn,
+        &SessionObservation {
+            key: key.clone(),
+            raw_locator: Some("remote".into()),
+            source_stamp: Some("one".into()),
+            discovery_state: "full".into(),
+            access_state: "available".into(),
+            updated_ms: 1,
+            first_prompt: None,
+            last_assistant_text: None,
+        },
+    )
+    .unwrap();
+    let ts_ms = parse_iso_ms(OLD_TIME).unwrap();
+    let record = EvidenceRecord {
+        kind: EvidenceKind::History,
+        payload: json!({
+            "source":"claude", "session_id":SESSION, "timestamp_ms":ts_ms,
+            "prompt":"old-0", "prompt_hash":prompt_hash("old-0")
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        record_id: None,
+        revision_id: None,
+    };
+    let revision = observations::revision(&conn, &key).unwrap().unwrap();
+    crate::source_intake::apply_normalized(
+        &mut conn,
+        &key,
+        &revision,
+        NormalizedSourceEvidence {
+            source_stamp: "one".into(),
+            source_bytes: 1,
+            covered_kinds: vec![EvidenceKind::History],
+            records: vec![record],
+        },
+        false,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    // Local rewrite retires native claim while connector retains the row.
+    rewrite(&f, &store, "old-0", "changed");
+    // Late flat history arrives for the same prompt & timestamp under /flat.
+    let flat = f.home.path().join(".claude/history.jsonl");
+    fs::write(
+        &flat,
+        format!(
+            "{}\n",
+            json!({
+                "display": "old-0", "timestamp": ts_ms,
+                "project": "/flat", "sessionId": "flat-session"
+            })
+        ),
+    )
+    .unwrap();
+    store.sync(f.options(false)).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM history WHERE prompt='old-0' AND project='/flat' AND session_id='flat-session'"
+        ),
+        1
+    );
+}

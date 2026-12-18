@@ -387,11 +387,26 @@ fn sync_claude_user_history(
             )?;
             let claim = if inserted != 0 {
                 Some(conn.last_insert_rowid())
-            } else {
+            } else if let Some(id) =
                 crate::source_intake::retirement::reclaim_claude_prompt(conn, meta.ts_ms, prompt)?
+            {
+                Some(id)
+            } else {
+                conn.prepare_cached(
+                    "SELECT h.id FROM history h
+                     WHERE h.source='claude' AND h.timestamp_ms=?1 AND h.prompt=?2 AND h.event_uid IS NULL
+                       AND EXISTS(SELECT 1 FROM claude_project_prompts p WHERE p.history_id=h.id)",
+                )?
+                .query_row(params![meta.ts_ms, prompt], |r| r.get::<_, i64>(0))
+                .optional()?
             };
             if let Some(id) = claim {
-                super::native_order::note_claude_prompt(conn, meta.message_uuid, id)?;
+                super::native_order::note_claude_prompt(
+                    conn,
+                    meta.session_id,
+                    meta.message_uuid,
+                    id,
+                )?;
             }
         }
     }

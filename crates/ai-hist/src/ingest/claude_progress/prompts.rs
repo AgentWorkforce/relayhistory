@@ -6,15 +6,18 @@ use super::*;
 pub(in crate::ingest) fn record(
     conn: &Connection,
     locator: Option<&str>,
+    owner: &str,
     uuid: &str,
     history_id: i64,
 ) -> Result<()> {
     let mut insert = conn.prepare_cached(
-        "INSERT INTO claude_project_prompts(locator, history_id, owner, message_uuid)
-         SELECT ?1, id, session_id, ?3 FROM history
-         WHERE id=?2 AND source='claude' AND session_id IS NOT NULL",
+        "INSERT INTO claude_project_prompts(locator, history_id, owner, message_uuid, flat_observed)
+         SELECT ?1, ?2, ?3, ?4, EXISTS(SELECT 1 FROM claude_project_prompts WHERE history_id=?2 AND flat_observed=1)
+         WHERE EXISTS(SELECT 1 FROM history WHERE id=?2 AND source='claude')
+         ON CONFLICT(history_id, owner, message_uuid) DO UPDATE SET
+             locator=COALESCE(excluded.locator, claude_project_prompts.locator)",
     )?;
-    insert.execute(params![locator, history_id, uuid])?;
+    insert.execute(params![locator, history_id, owner, uuid])?;
     Ok(())
 }
 
@@ -31,7 +34,7 @@ pub(in crate::ingest) fn reconcile(
     let mut query = conn.prepare_cached(
         "SELECT h.prompt FROM claude_project_prompts p CROSS JOIN history h ON h.id=p.history_id
          WHERE p.owner=?1 AND p.message_uuid=?2 AND h.timestamp_ms=?3 AND h.prompt IS NOT ?4
-           AND h.session_id=p.owner AND p.flat_observed=0",
+           AND p.flat_observed=0",
     )?;
     let old = query
         .query_map(params![session, uuid, ts, current], |row| {
@@ -49,14 +52,16 @@ pub(in crate::ingest) fn remember_flat_collision(
     conn: &Connection,
     entry: &HistoryEntry,
 ) -> Result<()> {
-    crate::source_intake::retirement::reclaim_claude_prompt(
+    let reclaimed = crate::source_intake::retirement::reclaim_claude_prompt(
         conn,
         entry.timestamp_ms,
         &entry.prompt,
     )?;
     let mut lookup = conn.prepare_cached(
-        "SELECT h.id, p.locator IS NULL FROM history h JOIN claude_project_prompts p ON p.history_id=h.id
-         WHERE h.source='claude' AND h.event_uid IS NULL AND h.timestamp_ms=?1 AND h.prompt=?2 AND p.flat_observed=0",
+        "SELECT h.id, NOT EXISTS(SELECT 1 FROM claude_project_prompts a WHERE a.history_id=h.id AND a.locator IS NOT NULL)
+         FROM history h
+         WHERE h.source='claude' AND h.event_uid IS NULL AND h.timestamp_ms=?1 AND h.prompt=?2
+           AND EXISTS(SELECT 1 FROM claude_project_prompts p WHERE p.history_id=h.id AND p.flat_observed=0)",
     )?;
     let id: Option<(i64, bool)> = lookup
         .query_row(params![entry.timestamp_ms, entry.prompt], |r| {
@@ -71,6 +76,17 @@ pub(in crate::ingest) fn remember_flat_collision(
         if detached {
             restore_flat_observation(conn, id)?;
         }
+    } else if let Some(id) = reclaimed {
+        conn.prepare_cached(
+            "UPDATE history SET session_id=?1, project=?2, prompt_hash=?3
+             WHERE id=?4 AND source='claude' AND event_uid IS NULL",
+        )?
+        .execute(params![
+            entry.session_id,
+            entry.project,
+            entry.prompt_hash,
+            id
+        ])?;
     }
     Ok(())
 }
@@ -99,7 +115,7 @@ pub(in crate::ingest) fn restore_flat_observation(conn: &Connection, id: i64) ->
 /// Regular-reader fallback can be interrupted after the locator is gone.
 pub(crate) fn settle(conn: &Connection, locator: &str) -> Result<bool> {
     let mut select = conn.prepare_cached(
-        "SELECT p.history_id,f.history_id IS NOT NULL FROM claude_project_prompts p
+        "SELECT DISTINCT p.history_id,f.history_id IS NOT NULL FROM claude_project_prompts p
          LEFT JOIN claude_pending_flat_prompts f USING(history_id)
          WHERE p.locator=?1 ORDER BY p.history_id LIMIT ?2",
     )?;
@@ -108,14 +124,15 @@ pub(crate) fn settle(conn: &Connection, locator: &str) -> Result<bool> {
             Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut detach =
-        conn.prepare_cached("UPDATE claude_project_prompts SET locator=NULL WHERE history_id=?1")?;
+    let mut detach = conn.prepare_cached(
+        "UPDATE claude_project_prompts SET locator=NULL WHERE locator=?1 AND history_id=?2",
+    )?;
     for &(id, flat) in &rows {
         check_capture_cancelled()?;
         if flat {
             restore_flat_observation(conn, id)?;
         } else {
-            detach.execute([id])?;
+            detach.execute(params![locator, id])?;
         }
     }
     Ok(rows.len() < JSONL_CHUNK_LINES)

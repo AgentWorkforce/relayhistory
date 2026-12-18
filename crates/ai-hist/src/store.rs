@@ -1306,16 +1306,16 @@ CREATE INDEX IF NOT EXISTS idx_claude_pending_order ON claude_pending_order(loca
 -- acquisition it also belongs to the locator. Detaching the locator leaves
 -- the identity available to a later regular reader, even after a crash.
 CREATE TABLE IF NOT EXISTS claude_project_prompts (
-    history_id INTEGER PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+    history_id INTEGER NOT NULL REFERENCES history(id) ON DELETE CASCADE,
     owner TEXT NOT NULL,
     message_uuid TEXT NOT NULL,
     flat_observed INTEGER NOT NULL DEFAULT 0,
-    locator TEXT
+    locator TEXT, PRIMARY KEY (history_id, owner, message_uuid)
 );
 CREATE INDEX IF NOT EXISTS idx_claude_prompt_locator ON claude_project_prompts(locator, history_id);
 CREATE INDEX IF NOT EXISTS idx_claude_prompt_identity ON claude_project_prompts(owner,message_uuid);
 CREATE TABLE IF NOT EXISTS claude_pending_flat_prompts (
-    history_id INTEGER PRIMARY KEY REFERENCES claude_project_prompts(history_id) ON DELETE CASCADE,
+    history_id INTEGER PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
     session_id TEXT,
     project TEXT,
     prompt_hash TEXT

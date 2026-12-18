@@ -222,6 +222,7 @@ pub(super) fn forget(conn: &Connection, source: &str, session: &str, uids: &[Str
 /// Make a new projection visible even to a replacement in the same slice.
 pub(super) fn note_claude_prompt(
     conn: &Connection,
+    owner: &str,
     message_uuid: &str,
     history_id: i64,
 ) -> Result<()> {
@@ -232,7 +233,7 @@ pub(super) fn note_claude_prompt(
             .filter(|frame| frame.conn == std::ptr::from_ref(conn) as usize)
             .find_map(|frame| frame.prompt_locator.as_deref());
         // Regular and suffix reads have no pending locator to settle.
-        super::claude_progress::prompts::record(conn, locator, message_uuid, history_id)
+        super::claude_progress::prompts::record(conn, locator, owner, message_uuid, history_id)
     })
 }
 

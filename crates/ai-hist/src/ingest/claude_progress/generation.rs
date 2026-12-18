@@ -38,7 +38,7 @@ impl Version {
         })
     }
 
-    fn trusted(&self, path: &Path) -> Result<bool> {
+    pub(super) fn trusted(&self, path: &Path) -> Result<bool> {
         let ((Some(_), Some(_)), Some(ctime)) = (self.identity, self.ctime_ns) else {
             return Ok(false);
         };

@@ -143,7 +143,10 @@ impl ClaudeSyncCtx<'_> {
                 self.walked_every_known_root = false;
                 return Ok(());
             }
-            Err(error) if error.is::<claude_progress::scan::ReadFailure>() => {
+            Err(error)
+                if error.is::<claude_progress::scan::ReadFailure>()
+                    || error.is::<std::io::Error>() =>
+            {
                 self.note_read_error(path, known_before, error);
                 return Ok(());
             }
