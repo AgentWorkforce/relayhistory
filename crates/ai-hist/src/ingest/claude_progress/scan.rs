@@ -179,3 +179,45 @@ pub(super) fn file_error(error: anyhow::Error) -> anyhow::Error {
         error.context(ReadFailure)
     }
 }
+
+/// Re-verify the next cached oversized-record span outside `SweepWrite` on
+/// targets without reliable inode/change-time proof, so weak stats cannot
+/// skip past a same-size rewrite without holding the writer lock during drain.
+pub(super) fn verify_oversized_spans(
+    path: &Path,
+    cursor: &TranscriptCursorState,
+    oversized: &std::collections::BTreeMap<u64, Option<u64>>,
+) -> Result<()> {
+    let start = cursor.file.as_ref().map_or(0, |f| f.offset);
+    let Some((&span_start, &expected_end)) = oversized.range(start..).next() else {
+        return Ok(());
+    };
+    let mut file = std::fs::File::open(path).map_err(generation::source_error)?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(span_start))
+        .map_err(generation::source_error)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut bytes = 0u64;
+    let mut terminated = false;
+    loop {
+        check_capture_cancelled()?;
+        let chunk = std::io::BufRead::fill_buf(&mut reader).map_err(generation::source_error)?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            bytes += take as u64;
+            std::io::BufRead::consume(&mut reader, take);
+            terminated = true;
+            break;
+        }
+        let len = chunk.len();
+        bytes += len as u64;
+        std::io::BufRead::consume(&mut reader, len);
+    }
+    let observed_end = terminated.then_some(span_start + bytes);
+    if bytes <= transcript_cursor::MAX_RECORD_BYTES || observed_end != expected_end {
+        return Err(Changed.into());
+    }
+    Ok(())
+}

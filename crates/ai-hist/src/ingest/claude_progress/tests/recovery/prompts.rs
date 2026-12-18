@@ -348,3 +348,48 @@ fn late_flat_log_updates_attribution_after_connector_retention() {
         1
     );
 }
+
+#[test]
+fn legacy_survivor_preserves_same_session_compacted_and_ignores_shortened_or_null_ids() {
+    let f = large();
+    let store = f.store("actual");
+    store.sync(f.options(false)).unwrap();
+    let conn = crate::open_db(store.db_path()).unwrap();
+    let ts_ms = parse_iso_ms(OLD_TIME).unwrap();
+
+    // Case 1: Pre-EO183 same-session legacy survivor (no claims) survives control reclassification.
+    conn.execute("DELETE FROM claude_project_prompts", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO session_events(source, session_id, ts_ms, message_id, role, kind, text, event_uid)
+         VALUES ('claude', ?1, ?2, 'legacy-compacted', 'user', 'text', 'old-0\n', 'uid-legacy-compacted')",
+        params![SESSION, ts_ms],
+    )
+    .unwrap();
+    retire_claude_history_row(&conn, SESSION, "old-uuid-0", ts_ms, "old-0").unwrap();
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM history WHERE prompt='old-0'"),
+        1
+    );
+
+    // Case 2: Null message_id rows from unrelated events are NOT grouped into one synthetic prompt.
+    conn.execute(
+        "INSERT INTO history(source, session_id, timestamp_ms, prompt, prompt_hash)
+         VALUES ('claude', ?1, ?2, 'a\nb', ?3)",
+        params![SESSION, ts_ms + 50, prompt_hash("a\nb")],
+    )
+    .unwrap();
+    for (idx, txt) in ["a", "b"].iter().enumerate() {
+        conn.execute(
+            "INSERT INTO session_events(source, session_id, ts_ms, message_id, role, kind, text, event_uid)
+             VALUES ('claude', 'other-s', ?1, NULL, 'user', 'text', ?2, ?3)",
+            params![ts_ms + 50, txt, format!("uid-null-{idx}")],
+        )
+        .unwrap();
+    }
+    retire_claude_history_row(&conn, SESSION, "u-ab", ts_ms + 50, "a\nb").unwrap();
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM history WHERE prompt='a\nb'"),
+        0
+    );
+}

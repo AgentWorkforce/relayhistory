@@ -388,6 +388,9 @@ impl<'a> Acquisition<'a> {
     }
 
     fn read_records(&mut self, meta: ClaudeSessionMeta, identities: Identities) -> Result<()> {
+        if !self.progress.version.has_strong_identity() && !self.progress.oversized.is_empty() {
+            scan::verify_oversized_spans(self.path, &self.cursor, &self.progress.oversized)?;
+        }
         let write = SweepWrite::begin(self.conn)?;
         let locator = self.path.to_string_lossy();
         if self.progress.identities.is_none() {
@@ -411,17 +414,11 @@ impl<'a> Acquisition<'a> {
             )?;
         }
         let journal = native_order::journal(self.conn, &locator)?;
-        let no_oversized = std::collections::BTreeMap::new();
-        let oversized = if self.progress.version.trusted(self.path)? {
-            &self.progress.oversized
-        } else {
-            &no_oversized
-        };
         let pass = incremental::ingest_claude_transcript_slice(
             self.conn,
             self.path,
             &mut self.cursor,
-            oversized,
+            &self.progress.oversized,
         )?;
         if pass.superseded {
             return Err(Changed.into());

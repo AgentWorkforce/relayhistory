@@ -38,6 +38,13 @@ impl Version {
         })
     }
 
+    pub(super) fn has_strong_identity(&self) -> bool {
+        matches!(
+            (self.identity, self.ctime_ns),
+            ((Some(_), Some(_)), Some(_))
+        )
+    }
+
     pub(super) fn trusted(&self, path: &Path) -> Result<bool> {
         let ((Some(_), Some(_)), Some(ctime)) = (self.identity, self.ctime_ns) else {
             return Ok(false);
@@ -197,7 +204,7 @@ impl Prefix {
 }
 
 // Rotation may briefly unlink a file, or truncate it under a prefix read.
-fn source_error(error: std::io::Error) -> anyhow::Error {
+pub(super) fn source_error(error: std::io::Error) -> anyhow::Error {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound => Changed.into(),
         _ => error.into(),
