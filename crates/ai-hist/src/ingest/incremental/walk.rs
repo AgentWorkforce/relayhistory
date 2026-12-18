@@ -12,6 +12,7 @@ use std::path::Path;
 
 pub(super) struct ClaudeIncrementalWalk<'a> {
     pub(super) conn: &'a Connection,
+    pub(super) oversized: Option<&'a std::collections::BTreeMap<u64, Option<u64>>>,
     pub(super) path: &'a Path,
     pub(super) attributed_session_id: Option<&'a str>,
     pub(super) reader: &'a mut TranscriptReader,
@@ -21,6 +22,7 @@ pub(super) struct ClaudeIncrementalWalk<'a> {
     pub(super) file_session_id: Option<String>,
     pub(super) sessionless_from: Option<u64>,
     pub(super) reread_bytes: u64,
+    pub(super) skipped_bytes: u64,
     pub(super) defer_unfinished: bool,
     pub(super) held: Option<HeldMessage>,
     pub(super) unterminated_tool_results:
@@ -32,7 +34,17 @@ pub(super) struct ClaudeIncrementalWalk<'a> {
 impl ClaudeIncrementalWalk<'_> {
     pub(super) fn read_lines(&mut self) -> Result<()> {
         let mut line = String::new();
+        let start = self.reader.start_offset();
+        let mut lines = 0;
         loop {
+            if self.oversized.is_some()
+                && super::super::claude_progress::slice_limit(lines, self.reader.position() - start)
+                && self.held.as_ref().is_none_or(|held| held.offset > start)
+            {
+                self.pass.partial = true;
+                break;
+            }
+            lines += 1;
             if !self.take_line(&mut line)? {
                 break;
             }
@@ -43,7 +55,15 @@ impl ClaudeIncrementalWalk<'_> {
     /// One record. `false` ends the pass (`break` in the reader loop).
     fn take_line(&mut self, line: &mut String) -> Result<bool> {
         let line_start = self.reader.position();
-        let Some(kind) = self.reader.next_line(line)? else {
+        let kind = if let Some(end) = self.oversized.and_then(|spans| spans.get(&line_start)) {
+            // The acquisition verifies the scan version before this slice
+            // and again before publishing the cursor and its evidence.
+            let kind = self.reader.skip_scanned_record(*end)?;
+            self.skipped_bytes += self.reader.position() - line_start;
+            kind
+        } else if let Some(kind) = self.reader.next_line(line)? {
+            kind
+        } else {
             return Ok(false);
         };
         // One record is in hand: the callback runs per record, not for the

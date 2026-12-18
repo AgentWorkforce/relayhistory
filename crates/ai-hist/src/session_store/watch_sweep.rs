@@ -449,11 +449,11 @@ impl WatchSweep {
                 Ok((after, changed))
             },
         )?;
-        Ok(
-            outcome.map(|(tick, (after, changed), _sync_lock, diagnostics)| {
+        Ok(outcome.map(
+            |(tick, (after, changed), _sync_lock, diagnostics, _deferred)| {
                 (tick, after, changed, diagnostics)
-            }),
-        )
+            },
+        ))
     }
 
     /// Diff the catalog against the baseline a cancelled sweep started from,

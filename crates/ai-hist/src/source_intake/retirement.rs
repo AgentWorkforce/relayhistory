@@ -6,6 +6,72 @@ use super::*;
 pub(crate) struct Retained(Vec<EvidenceRecord>);
 
 pub(crate) fn capture(conn: &Connection, source: &str, sid: &str) -> Result<Retained> {
+    capture_matching(conn, source, sid, |record| retired_kind(record.kind))
+}
+
+/// A native rewrite retires only one anonymous projection. Leave the
+/// matching canonical row in place and hand management to its connector.
+pub(crate) fn retain_claude_prompt(
+    conn: &Connection,
+    sid: &str,
+    ts: i64,
+    prompt: &str,
+) -> Result<bool> {
+    let retained = capture_matching(conn, "claude", sid, |record| {
+        record.kind == EvidenceKind::History
+            && record.payload.get("event_uid").is_none_or(Value::is_null)
+            && record.payload.get("timestamp_ms").and_then(Value::as_i64) == Some(ts)
+            && record.payload.get("prompt").and_then(Value::as_str) == Some(prompt)
+    })?;
+    let Some(record) = retained.0.first() else {
+        return Ok(false);
+    };
+    record_support(conn, "claude", sid, record)?;
+    Ok(true)
+}
+
+/// A local reader has supplied the anonymous prompt again. Invalidate
+/// the handoff even when deduplication left the canonical row untouched.
+pub(crate) fn reclaim_claude_prompt(
+    conn: &Connection,
+    ts: i64,
+    prompt: &str,
+) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    if !conn
+        .prepare_cached("SELECT 1 FROM local_retirement_support WHERE source='claude' LIMIT 1")?
+        .exists([])?
+    {
+        return Ok(None);
+    }
+    let record = EvidenceRecord {
+        kind: EvidenceKind::History,
+        payload: serde_json::Map::from_iter([
+            ("source".into(), "claude".into()),
+            ("timestamp_ms".into(), ts.into()),
+            ("prompt".into(), prompt.into()),
+        ]),
+        record_id: None,
+        revision_id: None,
+    };
+    let removed = conn
+        .prepare_cached(
+            "DELETE FROM local_retirement_support WHERE source='claude' AND record_identity=?1",
+        )?
+        .execute([record.identity()])?;
+    if removed == 0 {
+        return Ok(None);
+    }
+    Ok(conn.query_row("SELECT id FROM history WHERE source='claude' AND timestamp_ms=?1 AND prompt=?2 AND event_uid IS NULL",
+        rusqlite::params![ts,prompt], |row| row.get(0)).optional()?)
+}
+
+fn capture_matching(
+    conn: &Connection,
+    source: &str,
+    sid: &str,
+    include: impl Fn(&EvidenceRecord) -> bool,
+) -> Result<Retained> {
     let mut retained = BTreeMap::new();
     let mut conflicts = BTreeMap::new();
     for observation in observations::list(conn, source, sid)? {
@@ -13,7 +79,7 @@ pub(crate) fn capture(conn: &Connection, source: &str, sid: &str) -> Result<Reta
             continue;
         }
         for item in read_snapshot(conn, &observation.key)?.records {
-            if !retired_kind(item.record.kind) {
+            if !include(&item.record) {
                 continue;
             }
             let identity = item.record.identity();
@@ -74,6 +140,18 @@ fn retired_kind(kind: EvidenceKind) -> bool {
     )
 }
 
+fn record_support(
+    conn: &Connection,
+    source: &str,
+    sid: &str,
+    record: &EvidenceRecord,
+) -> Result<()> {
+    let identity = record.identity();
+    conn.execute("INSERT OR IGNORE INTO local_retirement_support(source,session_id,record_identity) VALUES(?1,?2,?3)", rusqlite::params![source,sid,identity])?;
+    conn.execute("DELETE FROM canonical_evidence_protection WHERE source=?1 AND session_id=?2 AND record_identity=?3", rusqlite::params![source,sid,identity])?;
+    Ok(())
+}
+
 impl Retained {
     pub(crate) fn restore(self, conn: &Connection, source: &str, sid: &str) -> Result<()> {
         let restored = !self.0.is_empty();
@@ -84,9 +162,7 @@ impl Retained {
                 continue;
             }
             record.write(conn, SessionLocation::Remote)?;
-            let identity = record.identity();
-            conn.execute("INSERT OR IGNORE INTO local_retirement_support(source,session_id,record_identity) VALUES(?1,?2,?3)", rusqlite::params![source,sid,identity])?;
-            conn.execute("DELETE FROM canonical_evidence_protection WHERE source=?1 AND session_id=?2 AND record_identity=?3", rusqlite::params![source,sid,identity])?;
+            record_support(conn, source, sid, &record)?;
         }
         if restored {
             crate::store::refresh_project_identity(conn)?;
@@ -153,16 +229,21 @@ pub(super) fn may_inherit(
     prior: &[ManagedRecord],
 ) -> Result<bool> {
     let identity = record.identity();
-    let supported: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM local_retirement_support WHERE record_identity=?1 AND source=?2 AND session_id=?3)",
-        rusqlite::params![identity,record.payload.get("source").and_then(Value::as_str),record.payload.get("session_id").and_then(Value::as_str)],
-        |row| row.get(0),
-    )?;
+    let supported = has_support(conn, record, &identity)?;
     Ok(!supported
         || prior
             .iter()
             .any(|item| item.managed && item.record.identity() == identity)
         || record.matches_canonical(conn)?)
+}
+
+fn has_support(conn: &Connection, record: &EvidenceRecord, identity: &str) -> Result<bool> {
+    let supported: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_retirement_support WHERE record_identity=?1 AND source=?2 AND session_id=?3)",
+        rusqlite::params![identity,record.payload.get("source").and_then(Value::as_str),record.payload.get("session_id").and_then(Value::as_str)],
+        |row| row.get(0),
+    )?;
+    Ok(supported)
 }
 
 pub(super) fn management_allowed(
@@ -226,7 +307,15 @@ fn revoke_unproven(
     let previous_winners = previous_winners(tx, snapshots)?;
     let mut revoked = observations::protected_canonical_evidence(tx, key)?;
     for (identity, record) in previous_winners {
-        if (ambiguous_local && record.exists(tx)?) || !record.matches_canonical(tx)? {
+        // A direct Claude session can remain present after one prompt has
+        // explicitly retired. Its other local rows are still ambiguous.
+        let retired_prompt = key.source == "claude"
+            && record.kind == EvidenceKind::History
+            && record.payload.get("event_uid").is_none_or(Value::is_null)
+            && has_support(tx, record, &identity)?;
+        if (ambiguous_local && !retired_prompt && record.exists(tx)?)
+            || !record.matches_canonical(tx)?
+        {
             observations::protect_canonical_evidence(tx, key, &identity)?;
             revoked.insert(identity);
         }

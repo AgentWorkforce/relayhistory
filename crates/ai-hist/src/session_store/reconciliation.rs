@@ -330,7 +330,11 @@ impl Reconciliation {
                 options.sources = Some(vec![source.source]);
                 options.paths = Some(source.pending[..step.paths].to_vec());
                 let discovered = self.store.discover(options);
-                step.discovery = Some(source.settle(step.paths, retained_pending, discovered)?);
+                step.discovery = Some(source.settle(
+                    step.paths,
+                    retained_pending,
+                    discovered.map(|report| (report, Vec::new())),
+                )?);
             }
             Ok(step)
         })();
@@ -364,7 +368,7 @@ impl Reconciliation {
         }
         options.sources = Some(vec![source.source]);
         options.paths = Some(source.pending[..step.paths].to_vec());
-        let synced = self.store.sync(options);
+        let synced = self.store.sync_with_deferred(options);
         step.report = Some(source.settle(step.paths, retained_pending, synced)?);
         Ok(step)
     }

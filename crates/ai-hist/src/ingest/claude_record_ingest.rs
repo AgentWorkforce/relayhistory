@@ -103,6 +103,11 @@ pub(super) fn ingest_claude_record(
             token_json: token_json.as_deref(),
         },
     )?;
+    if no_message_content(synthetic, obj, message) {
+        if let Some(ts) = time.ts_ms {
+            claude_progress::prompts::reconcile(conn, session_id, message_uuid, ts, None)?;
+        }
+    }
     if synthetic {
         return ingest_synthetic_notice(
             conn,
@@ -343,15 +348,31 @@ fn sync_claude_user_history(
     let record_control = user_split
         .as_ref()
         .and_then(|split| control::claude_record_control_kind(obj, &split.prompt));
-    if let (Some(raw), Some(split)) = (raw_user_text.as_deref(), &user_split) {
-        let current =
-            (record_control.is_none() && !split.prompt.is_empty()).then_some(split.prompt.as_str());
+    let current = user_split
+        .as_ref()
+        .filter(|split| record_control.is_none() && !split.prompt.is_empty())
+        .map(|split| split.prompt.as_str());
+    claude_progress::prompts::reconcile(
+        conn,
+        meta.session_id,
+        meta.message_uuid,
+        meta.ts_ms,
+        current,
+    )?;
+    if let Some(raw) = raw_user_text.as_deref() {
         if !raw.is_empty() && current != Some(raw) {
-            retire_claude_history_row(conn, meta.session_id, meta.ts_ms, raw)?;
+            retire_claude_history_row(conn, meta.session_id, meta.message_uuid, meta.ts_ms, raw)?;
         }
-        claude_untimed::retire_history_stored_at_zero(conn, time, meta.session_id, raw, current)?;
+        claude_untimed::retire_history_stored_at_zero(
+            conn,
+            time,
+            meta.session_id,
+            meta.message_uuid,
+            raw,
+            current,
+        )?;
         if let Some(prompt) = current {
-            insert_history(
+            let inserted = insert_history(
                 conn,
                 &HistoryEntry {
                     event_uid: None,
@@ -364,7 +385,40 @@ fn sync_claude_user_history(
                     timestamp_ms: meta.ts_ms,
                 },
             )?;
+            let claim = if inserted != 0 {
+                Some(conn.last_insert_rowid())
+            } else if let Some(id) =
+                crate::source_intake::retirement::reclaim_claude_prompt(conn, meta.ts_ms, prompt)?
+            {
+                Some(id)
+            } else {
+                conn.prepare_cached(
+                    "SELECT h.id FROM history h
+                     WHERE h.source='claude' AND h.timestamp_ms=?1 AND h.prompt=?2 AND h.event_uid IS NULL
+                       AND EXISTS(SELECT 1 FROM claude_project_prompts p WHERE p.history_id=h.id)",
+                )?
+                .query_row(params![meta.ts_ms, prompt], |r| r.get::<_, i64>(0))
+                .optional()?
+            };
+            if let Some(id) = claim {
+                super::native_order::note_claude_prompt(
+                    conn,
+                    meta.session_id,
+                    meta.message_uuid,
+                    id,
+                )?;
+            }
         }
     }
     Ok((raw_user_text, record_control))
+}
+
+fn no_message_content(
+    synthetic: bool,
+    obj: &Map<String, Value>,
+    message: Option<&Map<String, Value>>,
+) -> bool {
+    synthetic
+        || obj.get("type").and_then(Value::as_str) == Some("system")
+        || message.is_none_or(|m| !m.contains_key("content"))
 }

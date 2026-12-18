@@ -46,7 +46,7 @@ impl Fixture {
             .with_paths(path_scope::PathScope::from_paths([self.path.clone()]));
         assert_eq!(
             capture_paths(&self.conn, &self.db, &self.roots, &scope, false, false).unwrap(),
-            Some(true)
+            Some(Vec::new())
         );
         take_work()
     }

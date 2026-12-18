@@ -307,6 +307,27 @@ impl TranscriptReader {
         self.start_offset
     }
 
+    /// Reuse a version-checked metadata boundary without draining the line
+    /// again under a write transaction. Never advance over an incomplete tail.
+    pub(in crate::ingest) fn skip_scanned_record(
+        &mut self,
+        end: Option<u64>,
+    ) -> Result<ReadRecord> {
+        super::super::check_capture_cancelled()?;
+        if let Some(offset) = end {
+            anyhow::ensure!(
+                offset <= self.opened_size
+                    && offset.saturating_sub(self.position) > MAX_RECORD_BYTES,
+                "invalid oversized Claude record boundary"
+            );
+            self.seek_to(offset)?;
+            self.position = offset;
+        }
+        Ok(ReadRecord::Oversized {
+            terminated: end.is_some(),
+        })
+    }
+
     /// Read the next record into `line`.
     ///
     /// A newline-terminated record is [`ReadRecord::Terminated`] and advances

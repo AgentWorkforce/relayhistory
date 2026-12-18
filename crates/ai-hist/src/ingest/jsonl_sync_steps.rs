@@ -32,7 +32,13 @@ pub(super) fn insert_history_line(
         return Ok((0, 0));
     }
     match parser(line) {
-        Ok(Some(entry)) => Ok((insert_history(conn, &entry)?, 0)),
+        Ok(Some(entry)) => {
+            let inserted = insert_history(conn, &entry)?;
+            if inserted == 0 && entry.source == "claude" && entry.event_uid.is_none() {
+                claude_progress::prompts::remember_flat_collision(conn, &entry)?;
+            }
+            Ok((inserted, 0))
+        }
         Ok(None) => Ok((0, 0)),
         Err(_) => Ok((0, 1)),
     }

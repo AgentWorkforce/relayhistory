@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 const KEY: &str = "retention.catalog_generation";
 
-pub(super) fn read(conn: &Connection) -> anyhow::Result<u64> {
+pub(crate) fn read(conn: &Connection) -> anyhow::Result<u64> {
     if !conn
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_settings'")?
         .exists([])?

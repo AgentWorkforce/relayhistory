@@ -10,6 +10,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The object-store plugin supports sealed `backfill` epochs and `resumed` epochs in manifest v1. Live clients continue from their own source offset. The Rust reader also validates `adopted` epochs from cold exports. Writer takeover remains outside the plugin.
 
+### Fixed
+
+- Interrupted first imports of large Claude Code transcripts now resume from committed batches during ordinary and exact-path sync. An actively growing file can wait for the next pass while sibling transcripts finish.
+
 ## [0.66.2] - 2026-12-17
 
 ### Changed

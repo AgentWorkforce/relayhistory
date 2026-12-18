@@ -66,7 +66,7 @@ pub(crate) fn forget_unread_cursor_unless_held(conn: &Connection, path: &Path) -
     };
     let held = load_cursor(conn, &key)?
         .claude
-        .is_some_and(|claude| !claude.in_progress.is_empty());
+        .is_some_and(|claude| !claude.in_progress.is_empty() || claude.first_acquisition.is_some());
     if !held {
         forget_locator_cursor(conn, "claude", path)?;
     }
@@ -169,6 +169,34 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     cursor: &mut TranscriptCursorState,
     between_records: Option<&mut dyn FnMut() -> Result<()>>,
 ) -> Result<IncrementalPass> {
+    ingest_claude_transcript_inner(
+        conn,
+        path,
+        attributed_session_id,
+        cursor,
+        between_records,
+        None,
+    )
+}
+
+pub(super) fn ingest_claude_transcript_slice(
+    conn: &Connection,
+    path: &Path,
+    cursor: &mut TranscriptCursorState,
+    oversized: &std::collections::BTreeMap<u64, Option<u64>>,
+) -> Result<IncrementalPass> {
+    ingest_claude_transcript_inner(conn, path, None, cursor, None, Some(oversized))
+}
+
+fn ingest_claude_transcript_inner(
+    conn: &Connection,
+    path: &Path,
+    attributed_session_id: Option<&str>,
+    cursor: &mut TranscriptCursorState,
+    between_records: Option<&mut dyn FnMut() -> Result<()>>,
+    oversized: Option<&std::collections::BTreeMap<u64, Option<u64>>>,
+) -> Result<IncrementalPass> {
+    let bounded = oversized.is_some();
     let claude_write = super::claude_write_fence::acquire(conn, "claude")?;
     let saved_claude = cursor.claude.clone().unwrap_or_default();
     let mut reader = TranscriptReader::open(path, cursor.file.as_ref(), saved_claude.resume_from)?;
@@ -181,7 +209,12 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     // describes bytes that are no longer there.
     let mut claude = saved_claude.pass_start(reader.start_offset());
     let start_offset = reader.start_offset();
-    let order = native_order::optional(conn, "claude", attributed_session_id, start_offset == 0)?;
+    let order = native_order::optional(
+        conn,
+        "claude",
+        attributed_session_id,
+        !bounded && start_offset == 0,
+    )?;
     // The source fence excludes concurrent Claude mutations across chunk
     // commits. Ordinary dense local reads can rotate; constrained rereads
     // remain atomic until their complete observed order is accepted.
@@ -197,14 +230,15 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     )?;
     // A rewound pass restarts at the unterminated record it saw last time, so
     // that record gets the index it had before rather than one past it.
-    let line_index = if reader.start_offset() == saved_claude.resume_from.unwrap_or(u64::MAX) {
+    let rewound = saved_claude.resume_from == Some(start_offset);
+    let line_index = if rewound {
         saved_claude
             .resume_line_index
             .unwrap_or(claude.next_line_index)
     } else {
         claude.next_line_index
     };
-    if reader.start_offset() == saved_claude.resume_from.unwrap_or(u64::MAX) {
+    if rewound {
         if let Some(rewound) = saved_claude.resume_tool_results.clone() {
             claude.tool_results = rewound;
         }
@@ -221,7 +255,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     // Nothing has been appended since the last pass, so whatever was still
     // being written then is not going to be finished. Holding it back again
     // would hold it back forever.
-    let defer_unfinished = !reader.quiesced();
+    let defer_unfinished = bounded || !reader.quiesced();
     let prefix_bytes = super::claude_untimed::fold_prefix_times(
         &mut reader,
         start_offset,
@@ -231,6 +265,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     let (
         line_index,
         reread_bytes,
+        skipped_bytes,
         mut held,
         unterminated_tool_results,
         unterminated,
@@ -241,6 +276,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
             .as_ref()
             .and_then(|scan| scan.fold.file_session_id());
         let mut walk = ClaudeIncrementalWalk {
+            oversized,
             conn,
             path,
             attributed_session_id,
@@ -251,6 +287,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
             file_session_id,
             sessionless_from: None,
             reread_bytes: 0,
+            skipped_bytes: 0,
             defer_unfinished,
             held: None,
             unterminated_tool_results: None,
@@ -261,6 +298,7 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
         (
             walk.line_index,
             walk.reread_bytes,
+            walk.skipped_bytes,
             walk.held,
             walk.unterminated_tool_results,
             walk.unterminated,
@@ -282,7 +320,14 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     }
     let (commit_offset, commit_line_index) =
         commit_point(held.as_ref(), unterminated, &reader, line_index);
-    let in_progress: Vec<String> = held.map(|entry| entry.message_id).into_iter().collect();
+    if pass.partial {
+        pass.records -= held.as_ref().map_or(0, |entry| entry.lines.len() as i64);
+    }
+    let in_progress: Vec<String> = held
+        .filter(|_| !pass.partial)
+        .map(|entry| entry.message_id)
+        .into_iter()
+        .collect();
     pass.in_progress = in_progress.clone();
 
     claude.next_line_index = commit_line_index;
@@ -301,12 +346,14 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     // longer there, and the next pass reads the same region again and upserts
     // over them.
     let publication = reader.commit(commit_offset)?;
+    pass.complete_order = complete_order(
+        &pass,
+        &publication,
+        unterminated.is_none(),
+        commit_offset == reader.position(),
+    );
     if let Some(order) = order {
-        if matches!(&publication, CommitOutcome::Published(_))
-            && pass.in_progress.is_empty()
-            && unterminated.is_none()
-            && commit_offset == reader.position()
-        {
+        if pass.complete_order {
             order.finish()?;
         } else {
             order.discard()?;
@@ -325,11 +372,25 @@ pub(crate) fn ingest_claude_transcript_incremental_batched(
     pass.bytes_read = reader
         .position()
         .saturating_sub(start_offset)
+        .saturating_sub(skipped_bytes)
         .saturating_add(reader.tail_bytes())
         .saturating_add(reread_bytes)
         .saturating_add(prefix_bytes)
         .saturating_add(pass.validation_bytes);
     Ok(pass)
+}
+
+fn complete_order(
+    pass: &IncrementalPass,
+    publication: &CommitOutcome,
+    terminated: bool,
+    consumed: bool,
+) -> bool {
+    !pass.partial
+        && matches!(publication, CommitOutcome::Published(_))
+        && pass.in_progress.is_empty()
+        && terminated
+        && consumed
 }
 
 impl ClaudeCursorState {

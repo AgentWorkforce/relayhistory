@@ -103,6 +103,22 @@ Codex also captures paginated thread history from its SQLite stores. With a none
 event row IDs when the rollout has no competing evidence. Possible overlaps
 are reconciled across both sources, as described in the [session catalog](../session-catalog.md).
 
+Large primary Claude Code transcripts (over 8 MiB) normally checkpoint the metadata
+fold and record walk in batches during first acquisition. Ordinary and exact-path
+sync validate the scanned prefix on growth and commit each record position with
+its evidence. Exact capture stays shallow until completion. Retention invalidates
+provisional positions. Compaction preserves omitted turns, while replay of a
+changed native record retires its superseded project prompt and preserves flat
+log observations.
+
+When a session already has remote events, first exact-path capture may use
+the regular reader. It processes the selected session in one transaction,
+so cancellation leaves no record-batch progress to resume.
+
+Local order repair and journal cleanup run in batches.
+Reconciliation against retained order constraints can require the atomic
+planner. See the cancellation and rewrite fixtures in `ingest/claude_progress`.
+
 Complete Claude, Codex, Cursor, Grok, Muse and OpenCode reads capture same-timestamp event order and can enrich legacy unknown ranks. Incremental suffix reads do not infer the unseen prefix. Known remotely backed ranks remain protected; see the [ordering decision](2026-10-29-durable-source-event-order.md).
 
 | Record type                                                        | claude | codex | cursor | grok | muse | opencode | devin | Owner / closes                                                                                                                                                                                                                                                                |
