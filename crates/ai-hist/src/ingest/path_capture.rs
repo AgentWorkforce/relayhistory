@@ -175,24 +175,31 @@ fn capture_paths(
         }
         let validate =
             force || hydrate::exact_capture_needs_validation(conn, &source, &session_id, &path)?;
-        let observed_metadata = transcript_file::metadata(&path)?;
-        let observed_change_time = super::transcript_cursor::change_time_ns(&observed_metadata);
-        with_content_validation(validate, || {
-            // On the capture's own connection: one validated writer for
-            // the whole capture, see `hydrate_local_session_on`.
-            hydrate::hydrate_local_session_on(
-                conn,
-                db,
-                &hydrate::HydrateSessionOptions {
-                    source: source.clone(),
-                    session_id: session_id.clone(),
-                    scope: SessionScope::Local,
-                    include_related: false,
-                },
-                roots,
-                None,
-            )
+        let captured = claude_progress::retry_changes(|| {
+            let observed_metadata = transcript_file::metadata(&path)?;
+            let observed_change_time = super::transcript_cursor::change_time_ns(&observed_metadata);
+            with_content_validation(validate, || {
+                // On the capture's own connection: one validated writer for
+                // the whole capture, see `hydrate_local_session_on`.
+                hydrate::hydrate_local_session_on(
+                    conn,
+                    db,
+                    &hydrate::HydrateSessionOptions {
+                        source: source.clone(),
+                        session_id: session_id.clone(),
+                        scope: SessionScope::Local,
+                        include_related: false,
+                    },
+                    roots,
+                    None,
+                )
+            })?;
+            Ok(observed_change_time)
         })?;
+        let Some(observed_change_time) = captured else {
+            // Keep this locator shallow and unstamped for the next exact pass.
+            continue;
+        };
         hydrate::mark_exact_capture(conn, &source, &session_id, &path, observed_change_time)?;
         if fresh {
             retire_replaced_observations(conn, &source, &session_id, &path)?;

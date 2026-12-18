@@ -138,6 +138,9 @@ impl Schema {
     pub(super) fn writable_current(&self, conn: &Connection) -> Result<bool> {
         Ok(self.core_current(conn, &[super::REQUIRED_INDEXES])?
             && [
+                "claude_pending_order",
+                "claude_project_prompts",
+                "claude_pending_flat_prompts",
                 "store_settings",
                 "retention_consumers",
                 "retention_sweep",

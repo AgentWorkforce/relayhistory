@@ -5,7 +5,7 @@
 //! yields between batches. Local eviction never retracts remote copies.
 mod anonymous;
 mod changes;
-mod generation;
+pub(crate) mod generation;
 pub use changes::RetentionChanges;
 mod maintenance;
 mod relationships;

@@ -41,6 +41,13 @@ pub(in crate::ingest) fn check_document(
     raw: Option<&str>,
     settle: bool,
 ) -> Result<bool> {
+    if cursor
+        .claude
+        .as_ref()
+        .is_some_and(|claude| claude.first_acquisition.is_some())
+    {
+        return Ok(false);
+    }
     let Some(file) = cursor.file.as_ref() else {
         return Ok(false);
     };

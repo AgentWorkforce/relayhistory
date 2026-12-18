@@ -10,7 +10,7 @@ pub(super) fn forget_cursors(
     tx: &Connection,
     target: &Target,
     cursor_sources: &[String],
-) -> rusqlite::Result<u64> {
+) -> anyhow::Result<u64> {
     if cursor_sources.is_empty() {
         return Ok(0);
     }
@@ -37,6 +37,22 @@ pub(super) fn forget_cursors(
             .to_string_lossy()
             .into_owned();
         for cursor_source in cursor_sources {
+            if cursor_source == "claude" {
+                // Restore independent flat observations in this same forget
+                // transaction, including any nested transcript locators.
+                let pending = tx
+                    .prepare_cached(
+                        "SELECT DISTINCT locator FROM claude_project_prompts
+                     WHERE locator=?1 OR locator=?4 OR (locator>=?2 AND locator<?3)",
+                    )?
+                    .query_map(params![locator, sidecars, sidecars_end, metadata], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for path in pending {
+                    while !crate::ingest::settle_claude_prompts(tx, &path)? {}
+                }
+            }
             removed += tx
                 .prepare_cached(
                     "DELETE FROM transcript_cursors WHERE source = ?1 \
