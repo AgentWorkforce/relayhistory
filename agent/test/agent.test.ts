@@ -47,7 +47,7 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
     tokenParam: `/relaycast-agent-host/${i.stage}/relay-sessions-token-relayhistory`,
     ...(i.stage === "dev" ? { profile: "staging" } : {}),
   });
-  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.68");
+  assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.69");
 });
 
 test("lead: Codex on GPT-6.3 Astra, signed in from its own key parameter", () => {
