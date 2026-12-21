@@ -46,10 +46,14 @@ export default defineLayeredAgent({
   // (and for Claude Code in ~/.claude.json). Read by name only.
   // Kit 0.1.57: dev runs on the staging Relay. profile "staging" renders the
   // staging sessions MCP URL and RELAY_PROFILE=staging; prod keeps the kit's
-  // production defaults (no lines).
+  // production defaults (no lines). Dev is also on production (Khaliq,
+  // 2026-12-21): the lead's GitHub subscriptions live on its production row,
+  // and alsoProduction "register" re-creates that row after a session
+  // rotation, so they can be restored. Production messaging keeps the
+  // default (lift-required). Must match layered-agents infra/agents.ts.
   relaySessions: {
     tokenParam: `/relaycast-agent-host/${stage}/relay-sessions-token-relayhistory`,
-    ...(stage === "dev" ? { profile: "staging" as const } : {}),
+    ...(stage === "dev" ? { profile: "staging" as const, alsoProduction: "register" as const } : {}),
   },
   // The A2A card the lead publishes on the relay (set_relay_agent_card).
   card: {
