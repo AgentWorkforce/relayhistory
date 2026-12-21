@@ -573,3 +573,57 @@ fn grok_bot_complete_replica_reports_no_lost_tail() {
         .unwrap();
     assert!(lost_tails(&store).is_empty());
 }
+
+#[test]
+fn grok_bot_voice_turn_times_do_not_count_as_captured_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let mut replica: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // A capture that ends with a call at 1700000100000 whose last turn is later.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"message","id":"tbs0","role":"user","content":"Call me.","timestampMs":1700000099000_i64,"seq":0},
+        {"kind":"voice-call","id":"call-1","timestampMs":1700000100000_i64,"call":{"callId":"c1","durationMs":60000,"turnCount":1},
+         "conversation":{"turns":[{"id":"turn-1","speaker":"assistant","text":"Talking.","atMs":1700000160000_i64}]}}
+    ]);
+    replica["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("precedingTimestampMs");
+    replica["value"]["persistedAt"] = 1700000161000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, SID),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    // The app then cut an entry at 1700000130000, between the call and its
+    // turn, that no capture saw.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"message","id":"t2u","role":"user","content":"After the call.","timestampMs":1700000200000_i64,"seq":5}
+    ]);
+    replica["value"]["precedingTimestampMs"] = 1700000130000_i64.into();
+    replica["value"]["persistedAt"] = 1700000201000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let lost: Vec<_> = store
+        .session(
+            &SessionRef::id(Source::GrokBot, SID),
+            SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .markers
+        .into_iter()
+        .filter(|marker| marker.kind == "lost_tail")
+        .collect();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    let details = lost[0].payload.clone().unwrap();
+    assert_eq!(details["reason"], "between_captures");
+    assert_eq!(details["capturedThroughMs"], 1700000100000_i64);
+}

@@ -44,46 +44,7 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
         crate::ingest::check_capture_cancelled()?;
         inserted += write_entry(conn, sid, path, entry, &mut linked_children)?;
     }
-    // Truncation is judged from the native first entry, so a malformed `tbs0`
-    // that was skipped above does not read as a trimmed window.
-    if let Some(head) = entries.first() {
-        let native_head = &replica["value"]["entries"][0]["id"];
-        if native_head != "tbs0" || replica["value"]["precedingTimestampMs"].is_number() {
-            let uid = format!("window:{}", format::string(head, "id")?);
-            let details = serde_json::json!({
-                "firstEntryId": head["id"],
-                "precedingTimestampMs": replica["value"]["precedingTimestampMs"]
-            });
-            marker(
-                conn,
-                sid,
-                &uid,
-                "truncated_tail",
-                Some(first),
-                None,
-                &details,
-            )?;
-            let preceding = replica["value"]["precedingTimestampMs"].as_i64();
-            if let Some(reason) = lost_tail(captured_through, preceding, first) {
-                let details = serde_json::json!({
-                    "firstEntryId": head["id"],
-                    "precedingTimestampMs": preceding,
-                    "capturedThroughMs": captured_through,
-                    "reason": reason,
-                    "basis": if preceding.is_some() { "preceding_timestamp" } else { "window_overlap" },
-                });
-                marker(
-                    conn,
-                    sid,
-                    &format!("lost:{}", format::string(head, "id")?),
-                    "lost_tail",
-                    Some(preceding.unwrap_or(first)),
-                    None,
-                    &details,
-                )?;
-            }
-        }
-    }
+    window_markers(conn, sid, replica, &entries, first, captured_through)?;
     let assistant: Option<String> = conn.query_row(
         "SELECT text FROM session_events WHERE source='grok-bot' AND session_id=?1 AND role='assistant' AND kind='text' AND text IS NOT NULL ORDER BY ts_ms DESC,id DESC LIMIT 1",
         [sid], |row| row.get(0),
@@ -127,13 +88,64 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     Ok(inserted)
 }
 
-/// The newest entry time this store already holds for the bot, from the
-/// events and markers its entries wrote. Window markers are left out: they
-/// describe a window, not an entry the store holds.
+/// A trimmed window's markers: `truncated_tail` for every trimmed window, and
+/// `lost_tail` when the store never held the entries the app cut before it.
+/// Truncation is judged from the native first entry, so a malformed `tbs0`
+/// that was skipped does not read as a trimmed window.
+fn window_markers(
+    conn: &Connection,
+    sid: &str,
+    replica: &Value,
+    entries: &[&Value],
+    first: i64,
+    captured_through: Option<i64>,
+) -> Result<()> {
+    let Some(head) = entries.first() else {
+        return Ok(());
+    };
+    let native_head = &replica["value"]["entries"][0]["id"];
+    if native_head == "tbs0" && !replica["value"]["precedingTimestampMs"].is_number() {
+        return Ok(());
+    }
+    let uid = format!("window:{}", format::string(head, "id")?);
+    let details = serde_json::json!({
+        "firstEntryId": head["id"],
+        "precedingTimestampMs": replica["value"]["precedingTimestampMs"]
+    });
+    marker(conn, sid, &uid, "truncated_tail", Some(first), None, &details)?;
+    let preceding = replica["value"]["precedingTimestampMs"].as_i64();
+    let Some(reason) = lost_tail(captured_through, preceding, first) else {
+        return Ok(());
+    };
+    let details = serde_json::json!({
+        "firstEntryId": head["id"],
+        "precedingTimestampMs": preceding,
+        "capturedThroughMs": captured_through,
+        "reason": reason,
+        "basis": if preceding.is_some() { "preceding_timestamp" } else { "window_overlap" },
+    });
+    marker(
+        conn,
+        sid,
+        &format!("lost:{}", format::string(head, "id")?),
+        "lost_tail",
+        Some(preceding.unwrap_or(first)),
+        None,
+        &details,
+    )
+}
+
+/// The newest native entry time this store already holds for the bot, from
+/// the events and markers its entries wrote. Window markers are left out:
+/// they describe a window, not an entry. So are a voice call's turn events:
+/// their times are the call's own later turns (its marker keeps the entry's
+/// native time), and they do not show that other entries up to them were
+/// captured.
 fn captured_through(conn: &Connection, sid: &str) -> Result<Option<i64>> {
     Ok(conn.query_row(
         "SELECT max(ts) FROM (\
            SELECT max(ts_ms) AS ts FROM session_events WHERE source=?1 AND session_id=?2 \
+             AND raw_kind IS NOT 'voice-call/turn' \
            UNION ALL \
            SELECT max(ts_ms) FROM session_markers WHERE source=?1 AND session_id=?2 \
              AND kind NOT IN ('truncated_tail','lost_tail'))",
@@ -147,7 +159,9 @@ fn captured_through(conn: &Connection, sid: &str) -> Result<Option<i64>> {
 /// `precedingTimestampMs` to the time of the newest entry it cut; without it,
 /// only an earlier entry at or after the window's first one proves the
 /// captures overlap. An entry the store never held because it was unkeyable
-/// counts as lost, so the check errs towards reporting a gap.
+/// counts as lost, so the check errs towards reporting a gap. Times are the
+/// app's milliseconds: a cut entry sharing its millisecond with a captured one
+/// reads as captured, since the cut entries' ids are not in the window.
 fn lost_tail(
     captured_through: Option<i64>,
     preceding: Option<i64>,
