@@ -1,0 +1,763 @@
+//! Grok Bot weekly sessions (AI_HIST_GROK_BOT_WEEKLY=1), using only invented local blobs.
+//!
+//! The switch is process-wide, so every test here holds one lock for its whole
+//! run and sets the switch itself.
+#[path = "provider_support/grok_bot_fixture.rs"]
+mod grok_bot_fixture;
+
+use ai_hist::{
+    CatalogQuery, DiscoveryOptions, ForgetOptions, ForgetScope, HydrateOptions, ProviderRoots,
+    SessionQuery, SessionRef, SessionStore, Source, StoreOptions, SyncOptions,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+const BOT: &str = "fixture-bot-complete";
+const SWITCH: &str = "AI_HIST_GROK_BOT_WEEKLY";
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn exclusive() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn weekly(on: bool) {
+    if on {
+        std::env::set_var(SWITCH, "1");
+    } else {
+        std::env::remove_var(SWITCH);
+    }
+}
+
+fn open(home: &Path) -> SessionStore {
+    SessionStore::open(
+        StoreOptions::default()
+            .db_path(home.join("weekly.db"))
+            .roots(ProviderRoots::from_home(
+                home.into(),
+                home.join("opencode.db"),
+            )),
+    )
+    .unwrap()
+}
+
+fn write_replica(path: &Path, entries: Value, preceding: Option<i64>) {
+    let mut replica: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let persisted = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["timestampMs"].as_i64())
+        .max()
+        .unwrap()
+        + 1_000;
+    replica["value"]["entries"] = entries;
+    replica["value"]["persistedAt"] = persisted.into();
+    match preceding {
+        Some(ts) => replica["value"]["precedingTimestampMs"] = ts.into(),
+        None => {
+            replica["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove("precedingTimestampMs");
+        }
+    }
+    std::fs::write(path, serde_json::to_vec(&replica).unwrap()).unwrap();
+}
+
+fn bot_sessions(store: &SessionStore) -> Vec<(String, Option<String>)> {
+    let mut rows: Vec<_> = store
+        .sessions(CatalogQuery::default())
+        .map(Result::unwrap)
+        .filter(|row| row.session_id == BOT || row.session_id.starts_with(&format!("{BOT}@")))
+        .map(|row| (row.session_id, row.title))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn evidence(store: &SessionStore, id: &str) -> ai_hist::SessionEvidence {
+    store
+        .session(
+            &SessionRef::id(Source::GrokBot, id),
+            SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing Grok Bot session {id}"))
+}
+
+fn texts(evidence: &ai_hist::SessionEvidence) -> Vec<String> {
+    evidence
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| block.text.clone())
+        .collect()
+}
+
+// 2026-12-31T10:00Z is in ISO week 2026-W53; 2027-01-04T10:00Z starts 2027-W01.
+const W53: i64 = 1_798_711_200_000;
+const W01: i64 = 1_799_056_800_000;
+// 2026-12-24T10:00Z, ISO week 2026-W52.
+const W52: i64 = W53 - 7 * 86_400_000;
+
+fn week(name: &str) -> String {
+    format!("{BOT}@{name}")
+}
+
+fn ids(store: &SessionStore) -> Vec<String> {
+    bot_sessions(store).into_iter().map(|(id, _)| id).collect()
+}
+
+fn text(id: &str, role: &str, content: &str, ts: i64) -> Value {
+    json!({"kind":"message","id":id,"role":role,"content":content,"timestampMs":ts})
+}
+
+fn widget(id: &str, ts: i64, answer: Option<&str>) -> Value {
+    let mut entry = json!({"kind":"send-message","id":id,"timestampMs":ts,
+        "message":{"type":"widget","widget":{"prompt":"Pick a park","options":[{"label":"North"}]}}});
+    if let Some(answer) = answer {
+        entry["respondedValue"] = answer.into();
+    }
+    entry
+}
+
+/// Every continuation edge into `child`, as (parent, evidence ref, start).
+fn continued_from(store: &SessionStore, child: &str) -> Vec<(String, Option<String>, Option<i64>)> {
+    evidence(store, child)
+        .relationships
+        .into_iter()
+        .filter(|edge| {
+            edge.relationship == "continuation" && edge.child_session_id.as_deref() == Some(child)
+        })
+        .map(|edge| {
+            (
+                edge.parent_session_id,
+                edge.evidence_ref,
+                edge.spawned_at_ms,
+            )
+        })
+        .collect()
+}
+
+fn discover(store: &SessionStore) {
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+}
+
+fn sync(store: &SessionStore) {
+    store.sync(SyncOptions::default().force(true)).unwrap();
+}
+
+#[test]
+fn weekly_mode_splits_a_bot_by_iso_week_and_links_each_week_to_the_last() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            {"kind":"message","id":"tbs0","role":"user","content":"Week one prompt.","timestampMs":W53,"seq":0},
+            {"kind":"send-message","id":"t0s1","message":{"type":"text","content":"Week one answer."},"timestampMs":W53 + 1_000,"seq":1},
+            {"kind":"message","id":"t1u","role":"user","content":"Week two prompt.","timestampMs":W01,"seq":2},
+            {"kind":"send-message","id":"t1s1","message":{"type":"text","content":"Week two answer."},"timestampMs":W01 + 1_000,"seq":3}
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let w53 = format!("{BOT}@2026-W53");
+    let w01 = format!("{BOT}@2027-W01");
+    assert_eq!(
+        bot_sessions(&store),
+        vec![
+            (w53.clone(), Some("Fixture Research Bot · 2026-W53".into())),
+            (w01.clone(), Some("Fixture Research Bot · 2027-W01".into())),
+        ]
+    );
+    assert_eq!(
+        texts(&evidence(&store, &w53)),
+        ["Week one prompt.", "Week one answer."]
+    );
+    assert_eq!(
+        texts(&evidence(&store, &w01)),
+        ["Week two prompt.", "Week two answer."]
+    );
+    let second = evidence(&store, &w01);
+    let edge = second
+        .relationships
+        .iter()
+        .find(|edge| edge.relationship == "continuation")
+        .expect("continuation edge");
+    assert_eq!(edge.parent_session_id, w53);
+    assert_eq!(edge.child_session_id.as_deref(), Some(w01.as_str()));
+    assert_eq!(edge.evidence_kind, "grok_bot_iso_week");
+    assert_eq!(edge.evidence_ref.as_deref(), Some("t1u"));
+    assert_eq!(edge.spawned_at_ms, Some(W01));
+    // The first week continues nothing, and a week's profile is its bot's.
+    assert!(!evidence(&store, &w53)
+        .relationships
+        .iter()
+        .any(|edge| edge.relationship == "continuation"
+            && edge.child_session_id.as_deref() == Some(w53.as_str())));
+    let profile = store
+        .session_profile(&SessionRef::id(Source::GrokBot, w01.as_str()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(profile.name.as_deref(), Some("Fixture Research Bot"));
+    // Hydrating a week id goes through its bot's file and changes nothing.
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, w01.as_str()),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        texts(&evidence(&store, &w01)),
+        ["Week two prompt.", "Week two answer."]
+    );
+    // A recapture of the same window writes no second copy.
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    assert_eq!(
+        texts(&evidence(&store, &w53)),
+        ["Week one prompt.", "Week one answer."]
+    );
+    weekly(false);
+}
+
+#[test]
+fn switching_on_keeps_the_per_bot_session_and_continues_it_in_week_sessions() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, BOT),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    let before = texts(&evidence(&store, BOT));
+    assert!(before.contains(&"Plan a fixture picnic.".to_owned()));
+
+    // The window moves on: one entry the per-bot session already holds
+    // (2023-W46) and one new entry a week later (2023-W47).
+    weekly(true);
+    let next_week: i64 = 1_700_604_800_000; // 2023-11-21T22:13:20Z, ISO week 2023-W47
+    write_replica(
+        &path,
+        json!([
+            {"kind":"send-message","id":"t0s8","message":{"type":"auto-review-approval","approval":{"summary":"Review a fixture command","surface":"terminal","status":"approved","command":"printf fixture"}},"timestampMs":1_700_000_008_000_i64,"seq":9},
+            {"kind":"message","id":"t2u","role":"user","content":"A new week begins.","timestampMs":next_week,"seq":10}
+        ]),
+        Some(1_700_000_007_500),
+    );
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let w47 = format!("{BOT}@2023-W47");
+    assert_eq!(
+        bot_sessions(&store)
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        [BOT, w47.as_str()]
+    );
+    // The per-bot session is unchanged, and the week holds only the new entry.
+    assert_eq!(texts(&evidence(&store, BOT)), before);
+    let week = evidence(&store, &w47);
+    assert_eq!(texts(&week), ["A new week begins."]);
+    let edge = week
+        .relationships
+        .iter()
+        .find(|edge| edge.relationship == "continuation")
+        .expect("continuation edge");
+    assert_eq!(edge.parent_session_id, BOT);
+    assert_eq!(edge.child_session_id.as_deref(), Some(w47.as_str()));
+    // The window overlaps what the per-bot session holds, so nothing was lost;
+    // its truncation marker goes with its first entry, which the per-bot
+    // session holds.
+    let per_bot = evidence(&store, BOT);
+    assert!(!week.markers.iter().any(|marker| marker.kind == "lost_tail"));
+    assert!(!per_bot
+        .markers
+        .iter()
+        .any(|marker| marker.kind == "lost_tail"));
+    assert!(!week
+        .markers
+        .iter()
+        .any(|marker| marker.kind == "truncated_tail"));
+    assert!(per_bot
+        .markers
+        .iter()
+        .any(|marker| marker.kind == "truncated_tail"));
+    weekly(false);
+}
+
+#[test]
+fn a_gap_between_weekly_captures_is_reported_in_the_first_week_written() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            {"kind":"message","id":"tbs0","role":"user","content":"Week one prompt.","timestampMs":W53,"seq":0}
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    // The app cut entries up to W01 + 5s that no capture saw.
+    write_replica(
+        &path,
+        json!([
+            {"kind":"message","id":"t9u","role":"user","content":"After the gap.","timestampMs":W01 + 10_000,"seq":90}
+        ]),
+        Some(W01 + 5_000),
+    );
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let week = evidence(&store, &format!("{BOT}@2027-W01"));
+    let lost: Vec<_> = week
+        .markers
+        .iter()
+        .filter(|marker| marker.kind == "lost_tail")
+        .collect();
+    assert_eq!(lost.len(), 1, "{:?}", week.markers);
+    let details = lost[0].payload.clone().unwrap();
+    assert_eq!(details["reason"], "between_captures");
+    assert_eq!(details["capturedThroughMs"], W53);
+    assert_eq!(details["precedingTimestampMs"], W01 + 5_000);
+    weekly(false);
+}
+
+#[test]
+fn with_the_switch_off_a_week_id_does_not_hydrate() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    let week = format!("{BOT}@2023-W46");
+    assert!(store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, week.as_str()),
+            HydrateOptions::default()
+        )
+        .is_err());
+    assert_eq!(
+        bot_sessions(&store)
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        [BOT]
+    );
+}
+
+#[test]
+fn a_widget_answered_after_switching_on_is_stored_with_its_question() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "Pick for me.", W53),
+            widget("w1", W53 + 1_000, None)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    weekly(true);
+    write_replica(
+        &path,
+        json!([
+            widget("w1", W53 + 1_000, Some("North")),
+            text("u2", "user", "Next week.", W01)
+        ]),
+        Some(W53),
+    );
+    sync(&store);
+    // The answer lands with its question in the per-bot session; only the new
+    // entry starts a week.
+    assert_eq!(ids(&store), [BOT.to_owned(), week("2027-W01")]);
+    assert_eq!(
+        texts(&evidence(&store, BOT)),
+        ["Pick for me.", "Pick a park", "North"]
+    );
+    assert_eq!(texts(&evidence(&store, &week("2027-W01"))), ["Next week."]);
+    weekly(false);
+}
+
+#[test]
+fn a_widget_answered_after_switching_off_stays_in_its_week_without_an_empty_per_bot_session() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "Pick for me.", W53),
+            widget("w1", W53 + 1_000, None)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    weekly(false);
+    write_replica(
+        &path,
+        json!([widget("w1", W53 + 1_000, Some("North"))]),
+        Some(W53),
+    );
+    discover(&store);
+    sync(&store);
+    assert_eq!(ids(&store), [week("2026-W53")]);
+    assert_eq!(
+        texts(&evidence(&store, &week("2026-W53"))),
+        ["Pick for me.", "Pick a park", "North"]
+    );
+}
+
+#[test]
+fn a_late_entry_older_than_the_per_bot_capture_gets_its_own_week() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let early = text("tbs0", "user", "Early.", W53);
+    let late = text("u3", "user", "Later.", W01);
+    write_replica(&path, json!([early, late]), None);
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    weekly(true);
+    // An entry the app delivered late, older than the newest one captured.
+    write_replica(
+        &path,
+        json!([
+            early,
+            text("u2", "user", "Delivered late.", W53 + 5_000),
+            late
+        ]),
+        None,
+    );
+    sync(&store);
+    assert_eq!(ids(&store), [BOT.to_owned(), week("2026-W53")]);
+    assert_eq!(texts(&evidence(&store, BOT)), ["Early.", "Later."]);
+    assert_eq!(
+        texts(&evidence(&store, &week("2026-W53"))),
+        ["Delivered late."]
+    );
+    weekly(false);
+}
+
+#[test]
+fn switching_on_lists_no_week_for_a_tail_the_per_bot_session_holds() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    weekly(true);
+    // The switch is part of the stamp, so discovery reads the bot again.
+    discover(&store);
+    assert_eq!(ids(&store), [BOT]);
+    weekly(false);
+}
+
+#[test]
+fn a_voice_call_running_past_a_week_boundary_is_listed_and_stored_in_its_own_week() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    // Sunday 2027-01-03T23:30Z (2026-W53); its last turn is Monday 00:30Z (2027-W01).
+    let call = W01 - 37_800_000;
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "Call me.", call - 1_000),
+            {"kind":"voice-call","id":"v1","timestampMs":call,"conversation":{"turns":[
+                {"id":"v1-u","speaker":"user","text":"Hello.","atMs":call + 100},
+                {"id":"v1-a","speaker":"assistant","text":"Good night.","atMs":W01 - 34_200_000}
+            ]}}
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    assert_eq!(ids(&store), [week("2026-W53")]);
+    sync(&store);
+    assert_eq!(ids(&store), [week("2026-W53")]);
+    weekly(false);
+}
+
+#[test]
+fn only_the_newest_session_keeps_the_roster_pin() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let roster = grok_bot_fixture::persistence(home.path()).join(format!(
+        "{}.blob",
+        grok_bot_fixture::encode_key("sand.client.slice.account.fixture%7Cp.roster.last-roster")
+    ));
+    let pinned = |pinned: Option<bool>| {
+        let mut row = json!({"id":BOT,"name":"Fixture Research Bot"});
+        if let Some(pinned) = pinned {
+            row["pinned"] = pinned.into();
+        }
+        std::fs::write(
+            &roster,
+            json!({"schemaVersion":4,"value":{"rows":[row]}}).to_string(),
+        )
+        .unwrap();
+    };
+    let pins = |store: &SessionStore| -> Vec<(String, Option<bool>)> {
+        let mut rows: Vec<_> = store
+            .sessions(CatalogQuery::default())
+            .map(Result::unwrap)
+            .filter(|row| row.session_id.starts_with(&format!("{BOT}@")))
+            .map(|row| (row.session_id, row.lifecycle.pinned))
+            .collect();
+        rows.sort();
+        rows
+    };
+    pinned(Some(true));
+    write_replica(&path, json!([text("tbs0", "user", "One.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    assert_eq!(pins(&store), [(week("2026-W53"), Some(true))]);
+    // The window moves into the next week and no longer holds the first.
+    write_replica(&path, json!([text("u2", "user", "Two.", W01)]), Some(W53));
+    sync(&store);
+    assert_eq!(
+        pins(&store),
+        [
+            (week("2026-W53"), Some(false)),
+            (week("2027-W01"), Some(true))
+        ]
+    );
+    // A roster that does not carry the pin changes nothing.
+    pinned(None);
+    sync(&store);
+    assert_eq!(
+        pins(&store),
+        [
+            (week("2026-W53"), Some(false)),
+            (week("2027-W01"), Some(true))
+        ]
+    );
+    weekly(false);
+}
+
+#[test]
+fn a_late_week_takes_its_place_in_the_continuation_chain() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "W52.", W52),
+            text("c", "user", "W01.", W01)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    assert_eq!(
+        continued_from(&store, &week("2027-W01")),
+        [(week("2026-W52"), Some("c".into()), Some(W01))]
+    );
+    // An entry for the week between arrives late.
+    write_replica(&path, json!([text("b", "user", "W53.", W53)]), Some(W52));
+    sync(&store);
+    assert_eq!(
+        continued_from(&store, &week("2026-W53")),
+        [(week("2026-W52"), Some("b".into()), Some(W53))]
+    );
+    assert_eq!(
+        continued_from(&store, &week("2027-W01")),
+        [(week("2026-W53"), Some("c".into()), Some(W01))]
+    );
+    assert_eq!(continued_from(&store, &week("2026-W52")), []);
+    weekly(false);
+}
+
+#[test]
+fn a_continuation_starts_at_the_weeks_earliest_stored_entry() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "W53.", W53),
+            text("e1", "user", "First.", W01),
+            text("e2", "user", "Second.", W01 + 1_000)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    // The window no longer holds the week's first entry.
+    write_replica(
+        &path,
+        json!([
+            text("e2", "user", "Second.", W01 + 1_000),
+            text("e3", "user", "Third.", W01 + 2_000)
+        ]),
+        Some(W01),
+    );
+    sync(&store);
+    assert_eq!(
+        continued_from(&store, &week("2027-W01")),
+        [(week("2026-W53"), Some("e1".into()), Some(W01))]
+    );
+    weekly(false);
+}
+
+#[test]
+fn sync_restores_a_forgotten_week_from_the_replica() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "W53.", W53),
+            text("u2", "user", "W01.", W01)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    store.sync(SyncOptions::default()).unwrap();
+    let w53 = week("2026-W53");
+    assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+    store
+        .forget_evidence(
+            ForgetScope::Sessions(vec![SessionRef::id(Source::GrokBot, w53.as_str())]),
+            ForgetOptions::default(),
+        )
+        .unwrap();
+    assert!(texts(&evidence(&store, &w53)).is_empty());
+    // The file is unchanged; the sweep re-reads it because a week of its bot
+    // lost evidence.
+    store.sync(SyncOptions::default()).unwrap();
+    assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+    assert_eq!(texts(&evidence(&store, &week("2027-W01"))), ["W01."]);
+    weekly(false);
+}
+
+#[test]
+fn a_second_live_replica_of_the_same_bot_cannot_write_into_its_weeks() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("tbs0", "user", "Mine.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    // The same bot id in another account slot, with an entry for a new week.
+    let other = grok_bot_fixture::persistence(home.path()).join(format!(
+        "{}.blob",
+        grok_bot_fixture::encode_key(&format!(
+            "sand.client.slice.account.fixture%7Cs.transcript.replicas.{BOT}"
+        ))
+    ));
+    std::fs::copy(&path, &other).unwrap();
+    write_replica(&other, json!([text("x1", "user", "Not mine.", W01)]), None);
+    discover(&store);
+    sync(&store);
+    assert_eq!(ids(&store), [week("2026-W53")]);
+    assert_eq!(texts(&evidence(&store, &week("2026-W53"))), ["Mine."]);
+    weekly(false);
+}
+
+#[test]
+fn a_week_listed_but_never_written_takes_no_pin_and_no_place_in_the_chain() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let roster = grok_bot_fixture::persistence(home.path()).join(format!(
+        "{}.blob",
+        grok_bot_fixture::encode_key("sand.client.slice.account.fixture%7Cp.roster.last-roster")
+    ));
+    std::fs::write(
+        &roster,
+        json!({"schemaVersion":4,"value":{"rows":[{"id":BOT,"name":"Fixture Research Bot","pinned":true}]}})
+            .to_string(),
+    )
+    .unwrap();
+    let first = text("tbs0", "user", "One.", W53);
+    write_replica(&path, json!([first]), None);
+    let store = open(home.path());
+    // Discovery lists the tail's week, then the switch goes off before a sync.
+    discover(&store);
+    weekly(false);
+    sync(&store);
+    let pins = |store: &SessionStore| -> Vec<(String, Option<bool>)> {
+        let mut rows: Vec<_> = store
+            .sessions(CatalogQuery::default())
+            .map(Result::unwrap)
+            .map(|row| (row.session_id, row.lifecycle.pinned))
+            .filter(|(id, _)| id.starts_with(BOT))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(
+        pins(&store),
+        [
+            (BOT.to_owned(), Some(true)),
+            (week("2026-W53"), Some(false))
+        ]
+    );
+    weekly(true);
+    write_replica(&path, json!([first, text("u2", "user", "Two.", W01)]), None);
+    sync(&store);
+    assert_eq!(
+        continued_from(&store, &week("2027-W01")),
+        [(BOT.to_owned(), Some("u2".into()), Some(W01))]
+    );
+    assert_eq!(
+        pins(&store),
+        [
+            (BOT.to_owned(), Some(false)),
+            (week("2026-W53"), Some(false)),
+            (week("2027-W01"), Some(true))
+        ]
+    );
+    weekly(false);
+}

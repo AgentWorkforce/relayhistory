@@ -10,6 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The object-store plugin supports sealed `backfill` epochs and `resumed` epochs in manifest v1. Live clients continue from their own source offset. The Rust reader also validates `adopted` epochs from cold exports. Writer takeover remains outside the plugin.
 
+- Grok Bot sessions can be stored one per UTC ISO week (`<bot id>@<YYYY>-W<ww>`, linked by `continuation` relationships) with `AI_HIST_GROK_BOT_WEEKLY=1`, default off, so a bot's never-ending conversation becomes bounded sessions. Sessions captured before the switch are kept as they are and continued by the first week. An entry the store already holds stays in the session holding it when the switch changes, so later updates to it are kept.
 - Grok Bot sessions record a `lost_tail` marker when the app's bounded local window moved past entries the store never captured, with the reason, the time captured through and the cut boundary, so readers can show where history is missing.
 
 ### Fixed
