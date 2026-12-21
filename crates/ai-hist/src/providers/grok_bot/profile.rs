@@ -40,7 +40,8 @@ pub(super) fn roster_row(path: &Path, context: &AcquisitionContext<'_>) -> Optio
 
 pub(crate) fn read(path: &Path, session_id: &str, roots: &ProviderRoots) -> Option<SessionProfile> {
     let (_, id) = format::replica_identity(path)?;
-    if id != session_id {
+    // A week session's profile is its bot's.
+    if id != super::weekly::bot_of(session_id) {
         return None;
     }
     let context = AcquisitionContext::new(ID, roots);
