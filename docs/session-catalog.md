@@ -548,6 +548,19 @@ transcript tail, so repeated syncs retain entries that later leave its local
 window; older history already absent at the first sync cannot be recovered
 from this passive source.
 
+A trimmed window gets a `truncated_tail` marker. When the store also never
+held the entries just before that window, the session gets a `lost_tail`
+marker (`lost:<first entry id>`), timed at the window's
+`precedingTimestampMs` (else its first entry). Its payload carries `reason`
+(`before_first_capture` when nothing earlier was ever captured,
+`between_captures` when entries aged out between two captures),
+`capturedThroughMs` (the newest entry time the store already held) and
+`basis`. With basis `preceding_timestamp` the gap is certain: the app cut
+entries newer than anything captured. With `window_overlap` the window has no
+`precedingTimestampMs`, so the gap is inferred from a window that starts
+after everything captured. An overlapping capture writes no marker, and the
+same window captured again adds no second one.
+
 Shallow discovery reads the companion roster in the replica's own account
 slot for its bot name. The roster participates in the change stamp, so a
 rename updates the catalog even when the transcript does not change.

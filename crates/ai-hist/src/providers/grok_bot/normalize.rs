@@ -35,6 +35,9 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
         .filter_map(format::last_activity)
         .max()
         .unwrap_or(first);
+    // What earlier captures already hold, read before this window is written,
+    // so the lost-tail check below compares against them and not this window.
+    let captured_through = captured_through(conn, sid)?;
     let mut inserted = 0;
     let mut linked_children = HashSet::new();
     for &entry in &entries {
@@ -60,6 +63,25 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
                 None,
                 &details,
             )?;
+            let preceding = replica["value"]["precedingTimestampMs"].as_i64();
+            if let Some(reason) = lost_tail(captured_through, preceding, first) {
+                let details = serde_json::json!({
+                    "firstEntryId": head["id"],
+                    "precedingTimestampMs": preceding,
+                    "capturedThroughMs": captured_through,
+                    "reason": reason,
+                    "basis": if preceding.is_some() { "preceding_timestamp" } else { "window_overlap" },
+                });
+                marker(
+                    conn,
+                    sid,
+                    &format!("lost:{}", format::string(head, "id")?),
+                    "lost_tail",
+                    Some(preceding.unwrap_or(first)),
+                    None,
+                    &details,
+                )?;
+            }
         }
     }
     let assistant: Option<String> = conn.query_row(
@@ -103,6 +125,39 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     ).optional()?;
     conn.execute("UPDATE sessions SET first_prompt=?2 WHERE source='grok-bot' AND session_id=?1 AND first_prompt IS NOT ?2", rusqlite::params![sid,prompt])?;
     Ok(inserted)
+}
+
+/// The newest entry time this store already holds for the bot, from the
+/// events and markers its entries wrote. Window markers are left out: they
+/// describe a window, not an entry the store holds.
+fn captured_through(conn: &Connection, sid: &str) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT max(ts) FROM (\
+           SELECT max(ts_ms) AS ts FROM session_events WHERE source=?1 AND session_id=?2 \
+           UNION ALL \
+           SELECT max(ts_ms) FROM session_markers WHERE source=?1 AND session_id=?2 \
+             AND kind NOT IN ('truncated_tail','lost_tail'))",
+        rusqlite::params![ID, sid],
+        |row| row.get(0),
+    )?)
+}
+
+/// Why entries before a trimmed window are missing from the store, or `None`
+/// when an earlier capture reaches the window. The app sets
+/// `precedingTimestampMs` to the time of the newest entry it cut; without it,
+/// only an earlier entry at or after the window's first one proves the
+/// captures overlap. An entry the store never held because it was unkeyable
+/// counts as lost, so the check errs towards reporting a gap.
+fn lost_tail(
+    captured_through: Option<i64>,
+    preceding: Option<i64>,
+    window_start: i64,
+) -> Option<&'static str> {
+    match captured_through {
+        None => Some("before_first_capture"),
+        Some(held) if held < preceding.unwrap_or(window_start) => Some("between_captures"),
+        Some(_) => None,
+    }
 }
 
 fn write_entry(

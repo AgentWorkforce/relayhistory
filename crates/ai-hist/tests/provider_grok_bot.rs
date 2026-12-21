@@ -189,6 +189,49 @@ fn grok_bot_sliding_window_accumulates_and_ignores_unrelated_files() {
         .markers
         .iter()
         .any(|marker| marker.kind == "truncated_tail"));
+    // The first capture ended at 1700000008000 (its voice turns at
+    // 1700000006200); the app cut entries up to 1700000029000, so the store
+    // never held the entries in between.
+    let lost: Vec<_> = evidence
+        .markers
+        .iter()
+        .filter(|marker| marker.kind == "lost_tail")
+        .collect();
+    assert_eq!(lost.len(), 1, "{:?}", evidence.markers);
+    assert_eq!(lost[0].marker_uid, "lost:t9u");
+    assert_eq!(lost[0].ts_ms, Some(1700000029000));
+    let details = lost[0].payload.clone().unwrap();
+    assert_eq!(details["reason"], "between_captures");
+    assert_eq!(details["basis"], "preceding_timestamp");
+    assert_eq!(details["capturedThroughMs"], 1700000008000_i64);
+    assert_eq!(details["precedingTimestampMs"], 1700000029000_i64);
+    // A later window that overlaps what the store holds loses nothing, and the
+    // same window captured again adds no second marker.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"send-message","id":"t9s1","message":{"type":"text","content":"Later answer."},"timestampMs":1700000031000_i64,"seq":101},
+        {"kind":"message","id":"t9u2","role":"user","content":"An overlapping fixture window.","timestampMs":1700000033000_i64,"seq":102}
+    ]);
+    replica["value"]["precedingTimestampMs"] = 1700000030500_i64.into();
+    replica["value"]["persistedAt"] = 1700000034000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let markers = store
+        .session(
+            &SessionRef::id(Source::GrokBot, SID),
+            SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .markers;
+    assert_eq!(
+        markers
+            .iter()
+            .filter(|marker| marker.kind == "lost_tail")
+            .map(|marker| marker.marker_uid.as_str())
+            .collect::<Vec<_>>(),
+        ["lost:t9u"]
+    );
     let child = evidence
         .relationships
         .iter()
@@ -441,4 +484,92 @@ fn grok_bot_skipped_opening_entry_is_not_a_truncated_window() {
         .markers
         .iter()
         .any(|marker| marker.kind == "truncated_tail"));
+}
+
+fn lost_tails(store: &SessionStore) -> Vec<serde_json::Value> {
+    store
+        .session(
+            &SessionRef::id(Source::GrokBot, SID),
+            SessionQuery::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .markers
+        .iter()
+        .filter(|marker| marker.kind == "lost_tail")
+        .map(|marker| marker.payload.clone().unwrap())
+        .collect()
+}
+
+#[test]
+fn grok_bot_lost_tail_reports_history_never_captured_and_windows_without_overlap() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let mut replica: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // A first capture that already starts past `tbs0`, with no
+    // `precedingTimestampMs`: what came before was never in this store.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"message","id":"t5u","role":"user","content":"A trimmed first capture.","timestampMs":1700000040000_i64,"seq":50},
+        {"kind":"send-message","id":"t5s1","message":{"type":"text","content":"Noted."},"timestampMs":1700000041000_i64,"seq":51}
+    ]);
+    replica["value"]["persistedAt"] = 1700000042000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, SID),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    let lost = lost_tails(&store);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(lost[0]["reason"], "before_first_capture");
+    assert_eq!(lost[0]["basis"], "window_overlap");
+    assert!(lost[0]["capturedThroughMs"].is_null());
+
+    // A window that overlaps the stored entries is contiguous.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"send-message","id":"t5s1","message":{"type":"text","content":"Noted."},"timestampMs":1700000041000_i64,"seq":51},
+        {"kind":"message","id":"t5u2","role":"user","content":"Still contiguous.","timestampMs":1700000043000_i64,"seq":52}
+    ]);
+    replica["value"]["persistedAt"] = 1700000044000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    assert_eq!(lost_tails(&store).len(), 1);
+
+    // A window starting after everything stored, with no overlap and no
+    // `precedingTimestampMs`, may have skipped entries.
+    replica["value"]["entries"] = serde_json::json!([
+        {"kind":"message","id":"t6u","role":"user","content":"After a quiet spell.","timestampMs":1700000050000_i64,"seq":80}
+    ]);
+    replica["value"]["persistedAt"] = 1700000051000_i64.into();
+    std::fs::write(&path, serde_json::to_vec(&replica).unwrap()).unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+    let lost = lost_tails(&store);
+    assert_eq!(lost.len(), 2, "{lost:?}");
+    let later = lost.iter().find(|l| l["firstEntryId"] == "t6u").unwrap();
+    assert_eq!(later["reason"], "between_captures");
+    assert_eq!(later["basis"], "window_overlap");
+    assert_eq!(later["capturedThroughMs"], 1700000043000_i64);
+}
+
+#[test]
+fn grok_bot_complete_replica_reports_no_lost_tail() {
+    let home = tempfile::tempdir().unwrap();
+    grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, SID),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    assert!(lost_tails(&store).is_empty());
 }
