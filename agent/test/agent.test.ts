@@ -45,7 +45,7 @@ test("definition: the names, repos and limits infra/agents.ts must match", () =>
   assert.match(agent.envFile, /^RELAY_NAME=layered-relayhistory$/m);
   assert.deepEqual(i.relaySessions, {
     tokenParam: `/relaycast-agent-host/${i.stage}/relay-sessions-token-relayhistory`,
-    ...(i.stage === "dev" ? { profile: "staging" } : {}),
+    ...(i.stage === "dev" ? { profile: "staging", alsoProduction: "register" } : {}),
   });
   assert.equal(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).dependencies["@agentworkforce/layered-agent"], "0.1.69");
 });
@@ -157,9 +157,10 @@ test("Relay profile: dev retains staging MCP and Core; prod retains kit defaults
       assert.equal(rendered.relaySessions.profile, "staging");
       assert.match(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=https:\/\/api\.public-staging\.agentrelay\.com\/cloud\/api\/v1\/mcp\/shared-sessions$/m);
       assert.match(rendered.envFile, /^RELAY_PROFILE=staging$/m);
+      assert.match(rendered.envFile, /^RELAY_ALSO_PRODUCTION=register$/m);
     } else {
       assert.equal(rendered.relaySessions.profile, undefined);
-      assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=/m);
+      assert.doesNotMatch(rendered.envFile, /^RELAY_SESSIONS_MCP_URL=|^RELAY_PROFILE=|^RELAY_ALSO_PRODUCTION=/m);
     }
   }
 });
