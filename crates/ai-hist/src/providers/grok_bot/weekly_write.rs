@@ -310,12 +310,34 @@ impl Chain<'_> {
         })
     }
 
+    /// The entry the stored continuation edge `uid` cites.
+    fn cited_entry(&self, uid: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT evidence_ref FROM session_relationships WHERE source=?1 \
+                       AND parent_session_id IN (SELECT session_id FROM sessions WHERE {BOT_SESSION}) \
+                       AND relationship_uid=?3 AND evidence_ref IS NOT NULL LIMIT 1"
+                ),
+                params![ID, self.bot, uid],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Records `parent` → `child`, first dropping any other parent's edge
     /// into `child`, so each week keeps exactly one incoming continuation. Its
     /// time and evidence are the child's earliest stored entry, not the first
     /// one of the current window.
     fn continuation(&self, parent: &str, child: &str) -> Result<()> {
         let uid = continuation_uid(child);
+        let start = earliest_entry(self.conn, child)?;
+        // A forgotten child has no entry to cite; the edge it has still does.
+        let evidence_ref = match &start {
+            Some((_, id)) => Some(id.clone()),
+            None => self.cited_entry(&uid)?,
+        };
         self.conn.execute(
             &format!(
                 "DELETE FROM session_relationships WHERE source=?1 \
@@ -324,7 +346,6 @@ impl Chain<'_> {
             ),
             params![ID, self.bot, uid, parent],
         )?;
-        let start = earliest_entry(self.conn, child)?;
         record_relationship(
             self.conn,
             &ObservedRelationship {
@@ -334,7 +355,7 @@ impl Chain<'_> {
                 relationship: RELATIONSHIP_CONTINUATION,
                 evidence_kind: WEEK_EVIDENCE,
                 evidence_locator: Some(&self.path.to_string_lossy()),
-                evidence_ref: start.as_ref().map(|(_, id)| id.as_str()),
+                evidence_ref: evidence_ref.as_deref(),
                 child_has_events: start.is_some(),
                 spawned_at_ms: session_start(self.conn, child)?,
                 relationship_uid: Some(&uid),
@@ -362,7 +383,7 @@ fn written_sessions(conn: &Connection, bot: &str) -> Result<Vec<String>> {
     Ok(written)
 }
 
-fn holds_entries(conn: &Connection, sid: &str) -> Result<bool> {
+pub(super) fn holds_entries(conn: &Connection, sid: &str) -> Result<bool> {
     let sql = format!("SELECT EXISTS({})", entry_rows("session_id=?2"));
     Ok(conn
         .prepare_cached(&sql)?

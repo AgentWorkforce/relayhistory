@@ -1195,3 +1195,62 @@ fn with_the_switch_off_a_forgotten_week_hydrates() {
     assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
     assert_eq!(ids(&store), [w53, week("2027-W01")]);
 }
+
+#[test]
+fn with_the_switch_off_a_week_only_listed_does_not_hydrate_or_count_as_hydrated() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("t1", "user", "W53.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    let w53 = week("2026-W53");
+    assert_eq!(ids(&store), std::slice::from_ref(&w53));
+    let hydrate = || {
+        store.hydrate(
+            &SessionRef::id(Source::GrokBot, w53.as_str()),
+            HydrateOptions::default(),
+        )
+    };
+    weekly(false);
+    assert!(hydrate().is_err());
+    // Nothing was written under the bot, and the week can still be captured.
+    assert_eq!(ids(&store), std::slice::from_ref(&w53));
+    weekly(true);
+    hydrate().unwrap();
+    assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+    assert_eq!(ids(&store), std::slice::from_ref(&w53));
+    weekly(false);
+}
+
+#[test]
+fn a_late_week_before_a_forgotten_one_keeps_the_entry_its_link_cites() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let first = text("t1", "user", "W52.", W52);
+    write_replica(&path, json!([first, text("t3", "user", "W01.", W01)]), None);
+    let store = open(home.path());
+    sync(&store);
+    let w01 = week("2027-W01");
+    let cited = (Some("t3".to_owned()), Some(W01));
+    assert_eq!(
+        continued_from(&store, &w01),
+        [(week("2026-W52"), cited.0.clone(), cited.1)]
+    );
+    forget(&store, &w01);
+    write_replica(
+        &path,
+        json!([first, text("t2", "user", "Late.", W53)]),
+        None,
+    );
+    sync(&store);
+    assert!(texts(&evidence(&store, &w01)).is_empty());
+    assert_eq!(
+        continued_from(&store, &w01),
+        [(week("2026-W53"), cited.0, cited.1)]
+    );
+    weekly(false);
+}

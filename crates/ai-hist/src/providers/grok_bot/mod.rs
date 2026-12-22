@@ -375,21 +375,22 @@ fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
     let snapshot = ctx
         .provider_session
         .context("Grok Bot acquisition snapshot missing")?;
-    // With the switch off no capture creates a week, so only one the store
-    // already lists can be hydrated.
-    let bot = format::string(&snapshot.payload, "session_id")?;
-    let requested = &ctx.options.session_id;
-    anyhow::ensure!(
-        requested == bot
-            || snapshot.payload["weekly"] == true
-            || weekly_write::bot_sessions(ctx.conn, bot)?.contains(requested),
-        "GROK_BOT_WEEK_NOT_STORED: weekly sessions are off and this week is not in the store"
-    );
     normalize::write(
         ctx.conn,
         &snapshot.payload,
         ctx.path.context("Grok Bot path missing")?,
     )?;
+    // With the switch off, entries no week owns go to the per-bot session. A
+    // week left empty was only listed, or never existed: failing rolls the
+    // writes back rather than marking it hydrated.
+    let bot = format::string(&snapshot.payload, "session_id")?;
+    let requested = &ctx.options.session_id;
+    anyhow::ensure!(
+        requested == bot
+            || snapshot.payload["weekly"] == true
+            || weekly_write::holds_entries(ctx.conn, requested)?,
+        "GROK_BOT_WEEK_NOT_STORED: weekly sessions are off and this week holds no entries"
+    );
     Ok((
         IngestOutcome {
             records: snapshot.records,
