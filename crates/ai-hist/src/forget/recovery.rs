@@ -233,6 +233,74 @@ pub(super) fn has_foreign_evidence(
         .query_row(params![source, session_id], |row| row.get(0))?)
 }
 
+/// Repeats the check of a source that drops entries as it runs, just before
+/// its session is deleted. The app takes no lock of ours, so this narrows the
+/// time in which it can drop one unseen; it cannot close it.
+pub(super) struct Recheck<'a> {
+    roots: &'a ProviderRoots,
+    /// Its own connection, since the probe opens a snapshot and the caller is
+    /// inside a write transaction. That transaction blocks every other writer,
+    /// so this reads the rows it is about to delete. `None` when no target
+    /// needs the check.
+    reader: Option<Connection>,
+    probe: crate::ingest::hydrate::HydrationProbe,
+}
+
+impl<'a> Recheck<'a> {
+    /// Opens what the check needs up front, not under the write lock.
+    ///
+    /// The reader opens the file `conn` resolved to, not the configured
+    /// address: that may be a URI whose `mode=rw` SQLite refuses to open
+    /// read-only. A shared-memory store has no file, so there the address is
+    /// the only way in. Probing on the deleting transaction itself would nest
+    /// the snapshot the probe opens and rolls back.
+    pub(super) fn new<'k>(
+        conn: &Connection,
+        address: &std::path::Path,
+        roots: &'a ProviderRoots,
+        mut targets: impl Iterator<Item = &'k Key>,
+    ) -> anyhow::Result<Self> {
+        let mut probe = crate::ingest::hydrate::HydrationProbe::default();
+        let mut reader = None;
+        if targets.any(drops_entries) {
+            probe.scratch()?;
+            reader = Some(match conn.path().filter(|path| !path.is_empty()) {
+                Some(file) => crate::store::open_db_readonly(std::path::Path::new(file))?,
+                None => {
+                    let reader = crate::store::open_db_readonly(address)?;
+                    // A shared cache locks whole tables, so once the batch
+                    // has deleted one session this could not read the next.
+                    // What it then sees uncommitted is only our own deletes.
+                    reader.pragma_update(None, "read_uncommitted", true)?;
+                    reader
+                }
+            });
+        }
+        Ok(Self {
+            roots,
+            reader,
+            probe,
+        })
+    }
+
+    /// `false` only when the source lacks a stored entry or refuses the
+    /// session; a failing store or a cancelled run is an error.
+    pub(super) fn still_recoverable(&mut self, key: &Key) -> anyhow::Result<bool> {
+        let Some(reader) = self.reader.as_ref().filter(|_| drops_entries(key)) else {
+            return Ok(true);
+        };
+        #[cfg(test)]
+        before_recheck::run(key, reader);
+        let reads = self.probe.reads(reader, &key.0, &key.1, self.roots)?;
+        Ok(reads.is_some())
+    }
+}
+
+/// Whether the provider keeps a bounded tail and drops older entries.
+fn drops_entries((source, _): &Key) -> bool {
+    source == "grok-bot"
+}
+
 /// Whether a local hydration reads a session's evidence back, answered by
 /// the snapshot hydration itself takes.
 pub(super) struct Recovery<'a> {
@@ -414,5 +482,30 @@ impl<'a> Recovery<'a> {
     /// hydration reads only the builtin local adapter's source.
     fn foreign(&self, key: &Key) -> anyhow::Result<bool> {
         has_foreign_evidence(self.conn, key)
+    }
+}
+
+/// Lets a test act between two targets of one batch. While a hook is set, a
+/// batch has no time limit, so a slow machine cannot split it.
+#[cfg(test)]
+pub(super) mod before_recheck {
+    use super::{Connection, Key};
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&Key, &Connection)>;
+    thread_local! {static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };}
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+    pub(crate) fn is_set() -> bool {
+        HOOK.with(|slot| slot.borrow().is_some())
+    }
+    pub(super) fn run(key: &Key, reader: &Connection) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(key, reader);
+            }
+        });
     }
 }

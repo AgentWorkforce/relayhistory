@@ -8,8 +8,8 @@ use super::*;
 /// and, with related evidence, every child transcript it enumerates (Claude
 /// sidecars and their metadata, Codex child rollouts, Muse subagent logs).
 /// `None` when hydration would refuse the session: its source gone, the
-/// session no longer in it or hidden, superseded, or a source with no local
-/// parser.
+/// session no longer in it or hidden, superseded, a source with no local
+/// parser, or a Grok Bot replica that no longer holds every stored entry.
 ///
 /// Read-only: the snapshot's own cursor bookkeeping is rolled back. An
 /// OpenCode store is classified once per locator and kept open, so asking
@@ -23,6 +23,8 @@ pub(crate) struct HydrationProbe {
     /// Each Claude project directory's sidecars by the session id their
     /// records carry, walked once per probe instead of once per session.
     claude_sidecars: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
+    /// An empty in-memory store the Grok Bot writer runs against.
+    scratch: Option<Connection>,
 }
 
 impl HydrationProbe {
@@ -39,6 +41,20 @@ impl HydrationProbe {
             scope: SessionScope::Local,
             include_related: true,
         };
+        // Grok Bot replicas are JSON, so an SQLite error is this store failing,
+        // not hydration refusing the session.
+        let store_failed = |error: &anyhow::Error| {
+            source == "grok-bot" && error.chain().any(|cause| cause.is::<rusqlite::Error>())
+        };
+        if source == "grok-bot" {
+            if let Err(error) = catalog_target(conn, &options) {
+                return if store_failed(&error) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                };
+            }
+        }
         let Some(target) = observed_target(conn, &options)? else {
             return Ok(None);
         };
@@ -69,13 +85,17 @@ impl HydrationProbe {
             Err(error)
                 if error
                     .chain()
-                    .any(|cause| cause.is::<crate::ingest::CaptureCancelled>()) =>
+                    .any(|cause| cause.is::<crate::ingest::CaptureCancelled>())
+                    || store_failed(&error) =>
             {
                 return Err(error)
             }
             Err(_) => return Ok(None),
         };
         if let Some(acquired) = snapshot.provider_session {
+            if source == "grok-bot" && !self.grok_bot_restores(conn, session_id, &acquired)? {
+                return Ok(None);
+            }
             return Ok(Some(acquired.read_paths));
         }
         let mut reads: Vec<PathBuf> = snapshot
@@ -88,6 +108,34 @@ impl HydrationProbe {
             reads.push(path);
         }
         Ok(Some(reads))
+    }
+
+    /// The store the Grok Bot check writes to, created on first use.
+    pub(crate) fn scratch(&mut self) -> Result<&Connection> {
+        Ok(match &mut self.scratch {
+            Some(scratch) => scratch,
+            empty => {
+                let scratch = Connection::open_in_memory()?;
+                crate::store::init_db(&scratch)?;
+                empty.insert(scratch)
+            }
+        })
+    }
+
+    /// The Grok Bot app keeps only a bounded tail, so hydration accepts a
+    /// replica that has dropped entries the store still holds. One the writer
+    /// refuses restores nothing.
+    fn grok_bot_restores(
+        &mut self,
+        conn: &Connection,
+        session_id: &str,
+        acquired: &crate::providers::AcquiredSession,
+    ) -> Result<bool> {
+        let Some(path) = acquired.read_paths.first() else {
+            return Ok(false);
+        };
+        let scratch = self.scratch()?;
+        crate::providers::grok_bot::recovery::restores(conn, scratch, session_id, acquired, path)
     }
 
     /// The child transcripts a related hydration reads beside `path` that
