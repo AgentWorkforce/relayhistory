@@ -447,7 +447,7 @@ fn a_tail_trimmed_after_planning_keeps_its_session() {
             window(&["b"]);
         }
         let keys = targets.iter().map(|target| &target.key);
-        let mut recheck = recovery::Recheck::new(&conn, &roots, keys).unwrap();
+        let mut recheck = recovery::Recheck::new(&conn, &db, &roots, keys).unwrap();
         let mut report = ForgetReport::default();
         forget_batch(
             &mut conn,

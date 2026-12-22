@@ -236,31 +236,43 @@ fn a_cancelled_forget_deletes_nothing_and_is_not_a_skip() {
     assert_eq!((texts(&store), markers(&store)), held);
 }
 
-/// The URI is relative, so the test runs again in a child whose directory is
-/// the store's.
+/// Set to the staged replica in the child [`in_store_directory`] starts.
+const REPLICA: &str = "AI_HIST_FORGET_URI_REPLICA";
+
+/// The replica, in a child whose directory is a staged home; `None` in the
+/// parent, once `test` has passed in that child. A relative URI needs this.
+fn in_store_directory(test: &str) -> Option<std::ffi::OsString> {
+    if let Some(path) = std::env::var_os(REPLICA) {
+        return Some(path);
+    }
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_window(&path, json!([message("tbs0", 0), message("b", 1)]), None);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(REPLICA, &path)
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+fn open_address(home: &Path, db: &str) -> SessionStore {
+    let roots = ProviderRoots::from_home(home.into(), home.join("opencode.db"));
+    SessionStore::open(StoreOptions::default().db_path(db).roots(roots)).unwrap()
+}
+
 #[test]
 fn a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions() {
-    const CHILD: &str = "AI_HIST_FORGET_URI_CHILD";
-    let Some(path) = std::env::var_os(CHILD) else {
-        let home = tempfile::tempdir().unwrap();
-        let path = grok_bot_fixture::stage(home.path());
-        write_window(&path, json!([message("tbs0", 0), message("b", 1)]), None);
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions",
-                "--nocapture",
-            ])
-            .env(CHILD, &path)
-            .current_dir(home.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let Some(path) =
+        in_store_directory("a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions")
+    else {
         return;
     };
     let home = std::env::current_dir().unwrap();
@@ -269,10 +281,6 @@ fn a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions() {
     capture(&store);
     let held = texts(&store);
     assert!(!held.is_empty());
-    let addressed = |db: &str| {
-        let roots = ProviderRoots::from_home(home.clone(), home.join("opencode.db"));
-        SessionStore::open(StoreOptions::default().db_path(db).roots(roots)).unwrap()
-    };
     let addresses = [
         "forget.db",
         "file:forget.db?mode=rw",
@@ -281,7 +289,7 @@ fn a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions() {
     for db in addresses {
         for include in [false, true] {
             let options = ForgetOptions::default().include_unrecoverable(include);
-            let report = forget(&addressed(db), options);
+            let report = forget(&open_address(&home, db), options);
             let counts = (report.sessions, report.skipped_unrecoverable);
             assert_eq!(counts, (1, 0), "{db} {include}");
             assert!(texts(&store).is_empty());
@@ -298,9 +306,50 @@ fn a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions() {
     capture(&store);
     let held = texts(&store);
     for db in addresses {
-        let report = forget(&addressed(db), ForgetOptions::default());
+        let report = forget(&open_address(&home, db), ForgetOptions::default());
         let counts = (report.sessions, report.skipped_unrecoverable);
         assert_eq!(counts, (0, 1), "{db}");
         assert_eq!(texts(&store), held);
     }
+}
+
+#[test]
+fn a_shared_memory_store_forgets_every_grok_bot_session_in_one_batch() {
+    const MEMORY: &str = "file:history?mode=memory&cache=shared";
+    let Some(path) =
+        in_store_directory("a_shared_memory_store_forgets_every_grok_bot_session_in_one_batch")
+    else {
+        return;
+    };
+    let home = std::env::current_dir().unwrap();
+    // The database lasts only while a connection to it is open.
+    let _keeper = rusqlite::Connection::open(MEMORY).unwrap();
+    let store = open_address(&home, MEMORY);
+    capture(&store);
+    let held = texts(&store);
+    assert!(!held.is_empty());
+    for include in [false, true] {
+        // All three bots: the later ones are checked after the first is
+        // deleted, in the same transaction.
+        let options = ForgetOptions::default().include_unrecoverable(include);
+        let report = store
+            .forget_evidence(ForgetScope::AllExcept(vec![]), options)
+            .unwrap();
+        let counts = (report.sessions, report.skipped_unrecoverable);
+        assert_eq!(counts, (3, 0), "{include}");
+        assert!(texts(&store).is_empty());
+        capture(&store);
+        assert_eq!(texts(&store), held);
+    }
+    // Entries the app has dropped are still kept.
+    write_window(
+        Path::new(&path),
+        json!([message("b", 1), message("c", 2)]),
+        Some(0),
+    );
+    capture(&store);
+    let held = texts(&store);
+    let report = forget(&store, ForgetOptions::default());
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (0, 1));
+    assert_eq!(texts(&store), held);
 }

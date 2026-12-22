@@ -240,9 +240,13 @@ impl SessionStore {
             .map_err(Error::query)?;
             // Opting in to lose evidence skips the check, and what it opens.
             let rechecked = targets.iter().filter(|_| !opts.include_unrecoverable);
-            let mut recheck =
-                recovery::Recheck::new(&conn, self.roots(), rechecked.map(|target| &target.key))
-                    .map_err(Error::query)?;
+            let mut recheck = recovery::Recheck::new(
+                &conn,
+                self.db_path(),
+                self.roots(),
+                rechecked.map(|target| &target.key),
+            )
+            .map_err(Error::query)?;
             let mut report = ForgetReport {
                 skipped_unrecoverable: skipped,
                 ..ForgetReport::default()
