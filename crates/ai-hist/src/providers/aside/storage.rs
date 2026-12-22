@@ -8,6 +8,7 @@ use crate::ingest::check_capture_cancelled;
 pub(super) use crate::providers::sqlite::in_scope;
 use crate::providers::sqlite::{self, hex};
 use anyhow::{ensure, Context};
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 const DATABASE: &str = "bayside.sqlite";
 const MAX_ACCOUNTS: usize = 64;
@@ -224,19 +225,25 @@ fn metadata(events: &[(i64, i64, String, Value)]) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn marker_type(kind: &str, body: &Value) -> String {
-    let custom = body["type"]
-        .as_str()
-        .filter(|t| {
-            !t.is_empty()
-                && t.len() <= 64
-                && t.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-        .filter(|_| kind == "custom");
-    match custom {
-        Some(custom) => custom.to_owned(),
-        None => format!("aside.{kind}"),
+/// A marker kind that can never collide with a Pi v3 envelope type
+/// (`message`, `session`): native `aside.*` custom types are kept, anything
+/// else is namespaced under `aside.`.
+pub(super) fn marker_type(kind: &str, body: &Value) -> String {
+    let token = |t: &&str| {
+        !t.is_empty()
+            && t.len() <= 64
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if kind == "custom" {
+        return match body["type"].as_str().filter(token) {
+            Some(native) if native.starts_with("aside.") => native.to_owned(),
+            _ => "aside.custom".to_owned(),
+        };
+    }
+    match Some(kind).filter(token) {
+        Some(kind) => format!("aside.{kind}"),
+        None => "aside.event".to_owned(),
     }
 }
 
@@ -327,10 +334,26 @@ pub(super) fn enumerate(roots: &ProviderRoots, limit: Option<usize>) -> Result<V
     let context = AcquisitionContext::new(ID, roots);
     let cap = limit.unwrap_or(MAX_SESSIONS).min(MAX_SESSIONS);
     let mut candidates = vec![];
+    let mut failure = None;
+    let mut readable = 0;
     for path in databases(roots)? {
         check_capture_cancelled()?;
-        let stamp = sqlite::stamp(&context, &path)?;
-        for row in read(&context, &path, |c| rows(c, roots, &path, cap + 1, None))? {
+        // One unreadable account (newer schema, lock, corruption) must not
+        // hide the others; it fails discovery only when none is readable.
+        let read_rows = sqlite::stamp(&context, &path).and_then(|stamp| {
+            read(&context, &path, |c| rows(c, roots, &path, cap + 1, None)).map(|r| (stamp, r))
+        });
+        let (stamp, found) = match read_rows {
+            Ok(found) => found,
+            Err(error) => {
+                check_capture_cancelled()?;
+                eprintln!("Aside {}: {error:#}", path.display());
+                failure.get_or_insert(error);
+                continue;
+            }
+        };
+        readable += 1;
+        for row in found {
             candidates.push(Candidate {
                 source: ID,
                 locator: path.to_string_lossy().into_owned(),
@@ -339,6 +362,9 @@ pub(super) fn enumerate(roots: &ProviderRoots, limit: Option<usize>) -> Result<V
                 stamp: stamp.clone(),
             });
         }
+    }
+    if let (0, Some(error)) = (readable, failure) {
+        return Err(error);
     }
     ensure!(
         candidates.len() <= MAX_SESSIONS,
@@ -353,28 +379,24 @@ pub(super) fn enumerate(roots: &ProviderRoots, limit: Option<usize>) -> Result<V
     Ok(candidates)
 }
 
+/// Shallow reads never copy whole event bodies: SQLite extracts at most
+/// `SHALLOW_TEXT` characters of the first user text.
+const SHALLOW_TEXT: i64 = 4096;
 fn first_prompt(conn: &Connection, native: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare(
-        "SELECT body FROM bayside_events WHERE session=?1 AND kind IN ('input','message') ORDER BY seq LIMIT 64",
+        "SELECT substr(CASE json_type(body,'$.message.content') \
+           WHEN 'text' THEN json_extract(body,'$.message.content') \
+           ELSE (SELECT group_concat(json_extract(b.value,'$.text'),char(10)) \
+                 FROM json_each(body,'$.message.content') b \
+                 WHERE json_extract(b.value,'$.type')='text') END,1,?2) \
+         FROM bayside_events WHERE session=?1 AND kind IN ('input','message') \
+         AND json_extract(body,'$.message.role')='user' ORDER BY seq LIMIT 64",
     )?;
-    for body in stmt.query_map([native], |r| r.get::<_, String>(0))? {
-        let body: Value = serde_json::from_str(&body?)?;
-        let message = &body["message"];
-        if message["role"] != "user" {
-            continue;
-        }
-        let text = match &message["content"] {
-            Value::String(text) => text.clone(),
-            Value::Array(blocks) => blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        if !text.is_empty() {
-            return Ok(Some(text.chars().take(4096).collect()));
+    for text in stmt.query_map(rusqlite::params![native, SHALLOW_TEXT], |r| {
+        r.get::<_, Option<String>>(0)
+    })? {
+        if let Some(text) = text?.filter(|t| !t.is_empty()) {
+            return Ok(Some(text));
         }
     }
     Ok(None)
@@ -398,16 +420,16 @@ pub(super) fn shallow(scan: &ScanEnv<'_>, c: &Candidate) -> Result<Option<Shallo
         };
         scan.note_records(1);
         scan.note_query();
-        let meta: Value = conn
+        let field = |r: &rusqlite::Row<'_>, i| r.get::<_, Option<String>>(i);
+        let (title, cwd, model) = conn
             .query_row(
-                "SELECT body FROM bayside_events WHERE session=?1 AND kind='custom' AND json_extract(body,'$.type')='aside.session' ORDER BY seq DESC LIMIT 1",
-                [&row.native],
-                |r| r.get::<_, String>(0),
+                "SELECT substr(json_extract(body,'$.data.title'),1,?2),substr(json_extract(body,'$.data.cwd'),1,?2),substr(json_extract(body,'$.data.model'),1,?2) FROM bayside_events WHERE session=?1 AND kind='custom' AND json_extract(body,'$.type')='aside.session' ORDER BY seq DESC LIMIT 1",
+                rusqlite::params![row.native, SHALLOW_TEXT],
+                |r| Ok((field(r, 0)?, field(r, 1)?, field(r, 2)?)),
             )
-            .ok()
-            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-            .map(|body| body["data"].clone())
-            .unwrap_or(Value::Null);
+            .optional()?
+            .unwrap_or_default();
+        let meta = serde_json::json!({"title": title, "cwd": cwd, "model": model});
         scan.note_query();
         Ok(Some(ShallowSession {
             source: ID.into(),

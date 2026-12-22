@@ -30,7 +30,7 @@ pub(crate) const METADATA: ProviderMetadata = ProviderMetadata {
     message_ids: MessageIdOrigin::Synthesized,
     usage: Some(UsageRegistration {
         accounting: UsageAccounting::PerMessage,
-        normalize: super::pi_usage::normalize,
+        normalize: usage,
         splits_requests: false,
     }),
 };
@@ -41,6 +41,17 @@ pub(crate) const ADAPTER: Option<ProviderAdapter> = Some(ProviderAdapter {
     resolve_roots: |home, use_env| roots::resolve_with(home, use_env, |key| std::env::var_os(key)),
     watch_roots: storage::watch_roots,
 });
+/// Pi counters plus Aside's recorded `reasoning` count. Reasoning is
+/// reported alongside, never added to, the provider's totals.
+fn usage(v: &Value) -> std::result::Result<Option<NormalizedUsage>, UsageError> {
+    let Some(mut usage) = super::pi_usage::normalize(v)? else {
+        return Ok(None);
+    };
+    let reasoning = super::counter(v, "reasoning")?;
+    usage.reasoning_tokens = reasoning;
+    usage.coverage.has_reasoning_tokens = reasoning.is_some();
+    Ok(Some(usage))
+}
 struct Provider;
 impl ShallowSessionProvider for Provider {
     fn source(&self) -> &'static str {
@@ -96,6 +107,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             continue;
         }
         crate::ingest::check_capture_cancelled()?;
+        let candidates = normalize::recorded(ctx.conn, &path)?;
         let ids = match storage::scan(&context, &path, |id, result| {
             let payload = match result {
                 Ok(payload) => payload,
@@ -132,7 +144,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         };
         let retire = || -> Result<()> {
             let tx = crate::store::immediate_transaction(ctx.conn)?;
-            normalize::retire_absent(&tx, &path, &ids)?;
+            normalize::retire_absent(&tx, &candidates, &ids)?;
             tx.commit()?;
             Ok(())
         };
@@ -166,7 +178,8 @@ fn retire_missing_databases(ctx: &SweepContext<'_>) -> Result<u64> {
             if storage::confirmed_missing(ctx.roots, &path)? {
                 crate::ingest::check_capture_cancelled()?;
                 let tx = crate::store::immediate_transaction(ctx.conn)?;
-                normalize::retire_absent(&tx, &path, &[])?;
+                let candidates = normalize::recorded(&tx, &path)?;
+                normalize::retire_absent(&tx, &candidates, &[])?;
                 tx.commit()?;
             }
             Ok(())

@@ -153,9 +153,11 @@ fn deleted_session_is_not_captured_and_is_retired() {
             [],
         )
         .unwrap();
+    let candidates = normalize::recorded(&conn, &path).unwrap();
+    assert_eq!(candidates, vec![sid()]);
     let live = storage::scan(&context, &path, |_, _| Ok(())).unwrap();
     assert!(live.is_empty());
-    normalize::retire_absent(&conn, &path, &live).unwrap();
+    normalize::retire_absent(&conn, &candidates, &live).unwrap();
     let events: i64 = conn
         .query_row(
             "SELECT count(*) FROM session_events WHERE source=?1 AND location='local'",
@@ -199,4 +201,144 @@ fn locator_outside_an_account_database_is_rejected() {
         .execute_batch(FIXTURE)
         .unwrap();
     assert_eq!(storage::databases(&roots).unwrap().len(), 1);
+}
+
+#[test]
+fn custom_types_cannot_collide_with_envelope_types() {
+    for (kind, native, expected) in [
+        ("custom", "aside.session", "aside.session"),
+        ("custom", "message", "aside.custom"),
+        ("custom", "session", "aside.custom"),
+        ("custom", "bad type", "aside.custom"),
+        ("turnEnd", "", "aside.turnEnd"),
+        ("bad kind", "", "aside.event"),
+    ] {
+        let body = serde_json::json!({"kind": kind, "type": native});
+        assert_eq!(
+            storage::marker_type(kind, &body),
+            expected,
+            "{kind}/{native}"
+        );
+    }
+}
+
+#[test]
+fn reasoning_is_reported_without_changing_totals() {
+    let base = serde_json::json!({"input": 10, "output": 4, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 14, "cost": {"total": 0.5}});
+    for (reasoning, expected) in [(Some(5), Some(5)), (Some(0), Some(0)), (None, None)] {
+        let mut v = base.clone();
+        if let Some(r) = reasoning {
+            v["reasoning"] = r.into();
+        }
+        let usage = usage(&v).unwrap().unwrap();
+        assert_eq!(usage.reasoning_tokens, expected);
+        assert_eq!(usage.coverage.has_reasoning_tokens, expected.is_some());
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.provider_total_tokens, Some(14));
+    }
+}
+
+#[test]
+fn one_unreadable_account_does_not_hide_the_others() {
+    let home = tempfile::tempdir().unwrap();
+    stage(home.path());
+    let bad = home.path().join(".aside/u/1/bayside.sqlite");
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    Connection::open(&bad)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (x)")
+        .unwrap();
+    let found = storage::enumerate(&enabled(home.path()), None).unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|c| c.session_id.clone().unwrap())
+            .collect::<Vec<_>>(),
+        vec![sid()]
+    );
+}
+
+#[test]
+fn complete_snapshot_clears_a_removed_cwd() {
+    let home = tempfile::tempdir().unwrap();
+    let path = stage(home.path());
+    let roots = enabled(home.path());
+    let context = AcquisitionContext::new(ID, &roots);
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    let write = |conn: &Connection| {
+        let captured = storage::capture(&context, &path, &sid()).unwrap();
+        normalize::write(conn, &captured.payload, &path).unwrap();
+    };
+    let cwd = |conn: &Connection| -> Option<String> {
+        conn.query_row("SELECT cwd FROM sessions WHERE source=?1", [ID], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    write(&conn);
+    assert_eq!(cwd(&conn).as_deref(), Some("/synthetic/aside/task"));
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO bayside_events VALUES ('SynthAsideTask01',11,1,1797000009000,'custom','{\"kind\":\"custom\",\"type\":\"aside.session\",\"data\":{\"id\":\"SynthAsideTask01\",\"title\":\"Renamed\"}}')",
+            [],
+        )
+        .unwrap();
+    write(&conn);
+    assert_eq!(cwd(&conn), None);
+}
+
+#[test]
+fn retirement_spares_sessions_admitted_after_the_scan_boundary() {
+    let home = tempfile::tempdir().unwrap();
+    let path = stage(home.path());
+    let roots = enabled(home.path());
+    let context = AcquisitionContext::new(ID, &roots);
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    // The sweep's candidates are read before another caller admits the task.
+    let candidates = normalize::recorded(&conn, &path).unwrap();
+    assert!(candidates.is_empty());
+    let captured = storage::capture(&context, &path, &sid()).unwrap();
+    normalize::write(&conn, &captured.payload, &path).unwrap();
+    normalize::retire_absent(&conn, &candidates, &[]).unwrap();
+    let events: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session_events WHERE source=?1",
+            [ID],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(events > 0);
+}
+
+#[test]
+fn equal_time_events_keep_native_sequence_order() {
+    let home = tempfile::tempdir().unwrap();
+    let path = stage(home.path());
+    // Lexical order of e10/e9 differs from native order 9, 10.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "UPDATE bayside_events SET at=1797000003000 WHERE session='SynthAsideTask01' AND seq IN (6,7);
+         UPDATE bayside_events SET body=json_set(body,'$.message.timestamp',1797000003000) WHERE session='SynthAsideTask01' AND seq IN (6,7);
+         UPDATE bayside_events SET seq=seq+100 WHERE session='SynthAsideTask01' AND seq>=7;
+         UPDATE bayside_events SET seq=10 WHERE session='SynthAsideTask01' AND seq=107;
+         UPDATE bayside_events SET seq=9 WHERE session='SynthAsideTask01' AND seq=6;",
+    )
+    .unwrap();
+    let roots = enabled(home.path());
+    let captured = storage::capture(&AcquisitionContext::new(ID, &roots), &path, &sid()).unwrap();
+    let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
+    normalize::write(&conn, &captured.payload, &path).unwrap();
+    let order: Vec<(String, Option<i64>)> = conn
+        .prepare("SELECT message_id,source_order FROM session_events WHERE source=?1 AND ts_ms=1797000003000 ORDER BY source_order")
+        .unwrap()
+        .query_map([ID], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        order.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+        vec!["e9", "e10"]
+    );
+    assert!(order.iter().all(|(_, o)| o.is_some()));
 }
