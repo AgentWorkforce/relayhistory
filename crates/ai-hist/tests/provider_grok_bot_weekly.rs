@@ -1254,3 +1254,39 @@ fn a_late_week_before_a_forgotten_one_keeps_the_entry_its_link_cites() {
     );
     weekly(false);
 }
+
+#[test]
+fn a_relinked_forgotten_week_keeps_the_time_of_the_entry_its_link_cites() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    let w01 = week("2027-W01");
+    let stored_ts = W01 + 86_400_000;
+    // Discovery sees an entry that leaves the window before any capture.
+    write_replica(&path, json!([text("seen", "user", "Seen.", W01)]), None);
+    discover(&store);
+    let first = text("t1", "user", "W52.", W52);
+    write_replica(
+        &path,
+        json!([first, text("t3", "user", "Stored.", stored_ts)]),
+        None,
+    );
+    sync(&store);
+    assert_eq!(start(&store, &w01), Some(W01));
+    let cited = |parent: &str| [(week(parent), Some("t3".to_owned()), Some(stored_ts))];
+    assert_eq!(continued_from(&store, &w01), cited("2026-W52"));
+    forget(&store, &w01);
+    write_replica(
+        &path,
+        json!([first, text("t2", "user", "Late.", W53)]),
+        None,
+    );
+    // The second sync relinks a week whose edge already has the right parent.
+    for _ in 0..2 {
+        sync(&store);
+        assert_eq!(continued_from(&store, &w01), cited("2026-W53"));
+    }
+    weekly(false);
+}

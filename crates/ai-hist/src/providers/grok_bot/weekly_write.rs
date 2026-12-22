@@ -310,18 +310,18 @@ impl Chain<'_> {
         })
     }
 
-    /// The entry the stored continuation edge `uid` cites.
-    fn cited_entry(&self, uid: &str) -> Result<Option<String>> {
+    /// The entry the stored continuation edge `uid` cites: its id and time.
+    fn cited_entry(&self, uid: &str) -> Result<Option<(String, Option<i64>)>> {
         Ok(self
             .conn
             .query_row(
                 &format!(
-                    "SELECT evidence_ref FROM session_relationships WHERE source=?1 \
+                    "SELECT evidence_ref, spawned_at_ms FROM session_relationships WHERE source=?1 \
                        AND parent_session_id IN (SELECT session_id FROM sessions WHERE {BOT_SESSION}) \
                        AND relationship_uid=?3 AND evidence_ref IS NOT NULL LIMIT 1"
                 ),
                 params![ID, self.bot, uid],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?)
     }
@@ -334,9 +334,14 @@ impl Chain<'_> {
         let uid = continuation_uid(child);
         let start = earliest_entry(self.conn, child)?;
         // A forgotten child has no entry to cite; the edge it has still does.
-        let evidence_ref = match &start {
-            Some((_, id)) => Some(id.clone()),
-            None => self.cited_entry(&uid)?,
+        // Its id and time stay together: the catalog's start can be that of an
+        // earlier entry discovery saw and no capture stored.
+        let (evidence_ref, spawned_at_ms) = match &start {
+            Some((ts, id)) => (Some(id.clone()), Some(*ts)),
+            None => match self.cited_entry(&uid)? {
+                Some((id, ts)) => (Some(id), ts),
+                None => (None, session_start(self.conn, child)?),
+            },
         };
         self.conn.execute(
             &format!(
@@ -357,7 +362,7 @@ impl Chain<'_> {
                 evidence_locator: Some(&self.path.to_string_lossy()),
                 evidence_ref: evidence_ref.as_deref(),
                 child_has_events: start.is_some(),
-                spawned_at_ms: session_start(self.conn, child)?,
+                spawned_at_ms,
                 relationship_uid: Some(&uid),
                 ..ObservedRelationship::default()
             },
