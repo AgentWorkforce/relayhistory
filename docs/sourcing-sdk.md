@@ -787,15 +787,24 @@ if report.sessions > 0 {
   connector other than the builtin local one (remote sync, plugin intake),
   and every transcript a sweep indexed under its id is one hydration reads (a
   Claude conversation forked into branch files keeps its id in each; a sweep
-  indexes all of them, hydration only the catalogued one). A catalog-less
+  indexes all of them, hydration only the catalogued one). The Grok Bot app
+  keeps only a bounded tail of each transcript, so a Grok Bot session is
+  forgotten only while that tail still holds every entry stored for it, checked
+  when the call starts and again just before the session is deleted. The app
+  takes no lock of this store, so the second check narrows the time in which it
+  can drop an entry unseen but cannot close it. The tail keeps moving
+  afterwards: an entry the app drops before the bot is next
+  captured is lost, so hydrate a Grok Bot session soon after forgetting it if
+  its history matters. A catalog-less
   child is forgotten only when one catalogued ancestor that passes the same
   test -- its nearest, through any catalog-less intermediaries -- reads every
   transcript its relationships name for it, the child's own, not an
   intermediary's. Everything else is
   **unrecoverable**: left exactly as it was, never treated as a kept parent,
   and counted in `ForgetReport::skipped_unrecoverable` when it holds evidence.
-  `include_unrecoverable: true` forgets it anyway, and that evidence is then
-  lost.
+  `include_unrecoverable: true` forgets it anyway: its catalog row stays and a
+  later `sync` can capture what its source still has, but entries hydration
+  cannot read back may be lost.
 - Removed: `session_events` and their full-text rows, `tool_calls`,
   `file_edits`, `session_markers`, `observation_evidence`, both hydration
   checkpoint tables, the transcript cursors of the session's transcript, its
@@ -835,7 +844,12 @@ if report.sessions > 0 {
   included: forgetting suits an embedder that discovers the catalog and
   hydrates only the sessions it keeps.
 - `ForgetReport` counts the sessions and rows removed and the sessions
-  skipped, and reports `reclaimable_bytes` (the freelist) and `db_bytes`.
+  skipped, and reports `reclaimable_bytes` (the freelist) and `db_bytes`. A
+  session named explicitly is skipped by the same rule, so when
+  `skipped_unrecoverable` is not zero, tell the person, for example: "2
+  sessions were kept because their local evidence cannot be fully restored.
+  Forget them with `include_unrecoverable` to remove that local evidence;
+  entries their source no longer has may be lost."
 
 Freed pages stay in the file for later writes to reuse, and the full-text
 index keeps its delete markers until its segments merge. `compact(CompactOptions
