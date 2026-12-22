@@ -586,7 +586,9 @@ week, else the per-bot session when that starts no later. Its time and
 evidence are the week's earliest stored entry. Whenever a capture writes a
 week, the edges into it and into the next later week are recomputed, so a
 week written late takes its place in the chain. A forgotten week
-stays a link; a week discovery listed but never wrote is not one. A per-bot
+stays a link, and its edge keeps the entry and time it cites, unless the week
+held no user prompt or assistant reply and had no edge yet: nothing then shows
+it was written, and the next week is linked past it. A week discovery listed but never wrote is not one. A per-bot
 session first created after the switch went off, later than the bot's weeks,
 gets no edge from the last week. The roster's
 `pinned` goes to the session holding the bot's newest entry, and every other
@@ -603,7 +605,8 @@ them. A week id hydrates through its bot's file, a week's profile is its
 bot's, and a sync re-reads the bot's file when any of its sessions needs
 repair. The switch is part of the discovery and sweep stamps, so changing it
 re-reads each bot once. With the switch off, a week
-hydrates only if the window still holds entries that belong to it. Hydrating one week writes every session
+hydrates only if it holds entries afterwards, already stored or restored from
+the window. Hydrating one week writes every session
 the window's entries belong to, so a hydration that overlaps a
 `forget_evidence` of another week can write that week's evidence back.
 
