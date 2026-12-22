@@ -112,7 +112,15 @@ fn window_markers(
         "firstEntryId": head["id"],
         "precedingTimestampMs": replica["value"]["precedingTimestampMs"]
     });
-    marker(conn, sid, &uid, "truncated_tail", Some(first), None, &details)?;
+    marker(
+        conn,
+        sid,
+        &uid,
+        "truncated_tail",
+        Some(first),
+        None,
+        &details,
+    )?;
     let preceding = replica["value"]["precedingTimestampMs"].as_i64();
     let Some(reason) = lost_tail(captured_through, preceding, first) else {
         return Ok(());
