@@ -21,7 +21,7 @@
     },
     {
       "evidence": "Control and lineage",
-      "coverage": "Widget responses, voice turns, approvals, attachments and app events retained; Cursor cloud-agent IDs recorded as observed delegation without a local child transcript."
+      "coverage": "Widget responses, voice turns, approvals, attachments and app events retained; trimmed windows recorded as `truncated_tail` markers, with a `lost_tail` marker where the app cut entries no capture held; Cursor cloud-agent IDs recorded as observed delegation without a local child transcript."
     },
     {
       "evidence": "Usage and acquisition",
