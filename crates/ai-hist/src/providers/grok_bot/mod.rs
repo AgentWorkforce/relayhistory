@@ -228,7 +228,7 @@ impl ShallowSessionProvider for Provider {
             // its id and time outside it. They choose the session, so read the
             // whole replica rather than list one the entry may not belong to.
             let context = AcquisitionContext::new(ID, scan.provider_roots);
-            last_entry = replica_last_entry(&context, path, scan);
+            last_entry = replica_last_entry(&context, path, scan)?;
             if last_entry.is_none() {
                 return Ok(None);
             }
@@ -281,22 +281,25 @@ impl ShallowSessionProvider for Provider {
     }
 }
 
-/// The last keyable entry of a whole replica, or `None` when full capture
-/// could not read one either.
+/// The last keyable entry of a whole replica, or `None` when it has none. A
+/// failed read is an error, not `None`: discovery remembers a file that is no
+/// session until it changes, but reads one that failed again.
 fn replica_last_entry(
     context: &AcquisitionContext<'_>,
     path: &Path,
     scan: &ScanEnv<'_>,
-) -> Option<Value> {
-    if std::fs::metadata(path).ok()?.len() > REPLICA_LIMIT {
-        return None;
-    }
-    let bytes = context.read(path).ok()?;
+) -> Result<Option<Value>> {
+    anyhow::ensure!(
+        std::fs::metadata(path)?.len() <= REPLICA_LIMIT,
+        "GROK_BOT_REPLICA_TOO_LARGE"
+    );
+    let bytes = context.read(path)?;
     scan.note_open();
     scan.note_bytes(bytes.len() as u64);
-    let replica: Value = serde_json::from_slice(&bytes).ok()?;
-    let entries = format::valid_replica(&replica).ok()?;
-    entries.last().map(|entry| (*entry).clone())
+    let replica: Value =
+        serde_json::from_slice(&bytes).context("GROK_BOT_INVALID_REPLICA: JSON")?;
+    let entries = format::valid_replica(&replica)?;
+    Ok(entries.last().map(|entry| (*entry).clone()))
 }
 
 fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {

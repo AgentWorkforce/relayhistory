@@ -983,3 +983,68 @@ fn a_late_per_bot_entry_before_the_first_week_becomes_its_predecessor() {
         [(BOT.to_owned(), Some("t1".into()), Some(W01))]
     );
 }
+
+#[test]
+fn a_per_bot_write_keeps_the_links_from_forgotten_weeks() {
+    let _guard = exclusive();
+    let weeks = [week("2026-W52"), week("2026-W53"), week("2027-W01")];
+    // A forgotten middle week, then a forgotten first week.
+    for (forgotten, late_ts) in [(&weeks[1], W01 + 1_000), (&weeks[0], W52 - 1_000)] {
+        weekly(true);
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        let entries = [
+            text("t1", "user", "W52.", W52),
+            text("t2", "user", "W53.", W53),
+            text("t3", "user", "W01.", W01),
+        ];
+        write_replica(&path, json!(entries), None);
+        let store = open(home.path());
+        sync(&store);
+        let links = || {
+            [&weeks[1], &weeks[2]].map(|child| {
+                continued_from(&store, child)
+                    .into_iter()
+                    .map(|(parent, ..)| parent)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = links();
+        assert_eq!(before, [[weeks[0].clone()], [weeks[1].clone()]]);
+        forget(&store, forgotten);
+        weekly(false);
+        write_replica(
+            &path,
+            json!([text("t4", "user", "Per bot.", late_ts)]),
+            None,
+        );
+        sync(&store);
+        assert_eq!(texts(&evidence(&store, BOT)), ["Per bot."]);
+        assert_eq!(links(), before);
+    }
+}
+
+#[test]
+fn a_replica_discovery_cannot_read_whole_is_reported_and_tried_again() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let first = text("tbs0", "user", &"Long opening. ".repeat(1_000), W53);
+    write_with_long_call(&path, &[first], ("call", W01, W01 + 1), 2_000, &[]);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let store = open(home.path());
+    // The file does not change between the two passes.
+    for _ in 0..2 {
+        let report = store
+            .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+            .unwrap();
+        assert!(!report.diagnostics.is_empty());
+        assert!(ids(&store).is_empty());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    discover(&store);
+    assert_eq!(ids(&store), [week("2027-W01")]);
+    weekly(false);
+}

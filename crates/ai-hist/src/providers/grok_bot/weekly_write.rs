@@ -184,11 +184,7 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
         chain.link(sid)?;
     }
     if routes.sessions.contains_key(bot) {
-        // An older entry may have moved the per-bot session's start before the
-        // first week, which then continues it.
-        if let Some(first) = chain.sessions.iter().find(|sid| *sid != bot) {
-            chain.link(first)?;
-        }
+        chain.link_first_week()?;
     }
     pin(conn, bot, roster)?;
     Ok(inserted)
@@ -278,6 +274,32 @@ impl Chain<'_> {
         Ok(())
     }
 
+    /// Links the per-bot session into the first week when an older entry has
+    /// moved its start before that week. Only a week with no predecessor is
+    /// linked: this capture did not write it, and the edge it has may come from
+    /// a forgotten week, which `sessions` leaves out.
+    fn link_first_week(&self) -> Result<()> {
+        let Some(first) = self.sessions.iter().find(|sid| *sid != self.bot) else {
+            return Ok(());
+        };
+        let linked: bool = self.conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM session_relationships WHERE source=?1 \
+                   AND parent_session_id IN (SELECT session_id FROM sessions WHERE {BOT_SESSION}) \
+                   AND relationship_uid=?3)"
+            ),
+            params![ID, self.bot, continuation_uid(first)],
+            |row| row.get(0),
+        )?;
+        if linked {
+            return Ok(());
+        }
+        match self.per_bot_before(first)? {
+            Some(bot) => self.continuation(bot, first),
+            None => Ok(()),
+        }
+    }
+
     /// The per-bot session, when it exists and starts no later than `week`:
     /// one created after the bot's weeks (the switch turned off) precedes none.
     fn per_bot_before(&self, week: &str) -> Result<Option<&str>> {
@@ -297,7 +319,7 @@ impl Chain<'_> {
     /// time and evidence are the child's earliest stored entry, not the first
     /// one of the current window.
     fn continuation(&self, parent: &str, child: &str) -> Result<()> {
-        let uid = format!("{RELATIONSHIP_CONTINUATION}:{child}");
+        let uid = continuation_uid(child);
         self.conn.execute(
             &format!(
                 "DELETE FROM session_relationships WHERE source=?1 \
@@ -324,6 +346,11 @@ impl Chain<'_> {
             },
         )
     }
+}
+
+/// The one uid every continuation edge into `child` has.
+fn continuation_uid(child: &str) -> String {
+    format!("{RELATIONSHIP_CONTINUATION}:{child}")
 }
 
 /// The bot's sessions that hold an entry, in id order. A catalog row with no
