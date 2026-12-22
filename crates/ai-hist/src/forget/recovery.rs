@@ -255,7 +255,7 @@ impl<'a> Recheck<'a> {
     ) -> anyhow::Result<Self> {
         let mut probe = crate::ingest::hydrate::HydrationProbe::default();
         let mut reader = None;
-        if targets.any(|key| drops_entries(key)) {
+        if targets.any(drops_entries) {
             probe.scratch()?;
             reader = Some(crate::store::open_db_readonly(db_path)?);
         }
@@ -282,31 +282,6 @@ impl<'a> Recheck<'a> {
 /// Whether the provider keeps a bounded tail and drops older entries.
 fn drops_entries((source, _): &Key) -> bool {
     source == "grok-bot"
-}
-
-/// Lets a test act between two targets of one batch. While a hook is set, a
-/// batch has no time limit, so a slow machine cannot split it.
-#[cfg(test)]
-pub(super) mod before_recheck {
-    use super::{Connection, Key};
-    use std::cell::RefCell;
-
-    type Hook = Box<dyn FnMut(&Key, &Connection)>;
-    thread_local! {static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };}
-
-    pub(crate) fn set(hook: Option<Hook>) {
-        HOOK.with(|slot| *slot.borrow_mut() = hook);
-    }
-    pub(crate) fn is_set() -> bool {
-        HOOK.with(|slot| slot.borrow().is_some())
-    }
-    pub(super) fn run(key: &Key, reader: &Connection) {
-        HOOK.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().as_mut() {
-                hook(key, reader);
-            }
-        });
-    }
 }
 
 /// Whether a local hydration reads a session's evidence back, answered by
@@ -490,5 +465,30 @@ impl<'a> Recovery<'a> {
     /// hydration reads only the builtin local adapter's source.
     fn foreign(&self, key: &Key) -> anyhow::Result<bool> {
         has_foreign_evidence(self.conn, key)
+    }
+}
+
+/// Lets a test act between two targets of one batch. While a hook is set, a
+/// batch has no time limit, so a slow machine cannot split it.
+#[cfg(test)]
+pub(super) mod before_recheck {
+    use super::{Connection, Key};
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&Key, &Connection)>;
+    thread_local! {static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };}
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+    pub(crate) fn is_set() -> bool {
+        HOOK.with(|slot| slot.borrow().is_some())
+    }
+    pub(super) fn run(key: &Key, reader: &Connection) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(key, reader);
+            }
+        });
     }
 }
