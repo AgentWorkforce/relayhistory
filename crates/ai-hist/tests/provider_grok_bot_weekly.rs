@@ -898,32 +898,88 @@ fn start(store: &SessionStore, id: &str) -> Option<i64> {
 fn a_call_longer_than_the_discovery_head_still_dates_its_own_week_only() {
     let _guard = exclusive();
     weekly(true);
-    let turns: Vec<Value> = (0..400)
-        .map(|n| json!({"speaker":"user","text":"A long invented call turn.","atMs":W01 + n}))
-        .collect();
-    let turns = json!(turns).to_string();
     for (call_ts, expected) in [(W01, Some(W01)), (W53, None)] {
         let home = tempfile::tempdir().unwrap();
         let path = grok_bot_fixture::stage(home.path());
-        write_replica(
-            &path,
-            json!([
-                {"kind":"voice-call","id":"tbs0","timestampMs":call_ts},
-                text("t1", "user", "Short.", W01 + 60_000)
-            ]),
-            None,
-        );
-        // The app writes a call's header before its body; `json!` sorts keys.
-        let replica = std::fs::read_to_string(&path).unwrap();
-        let header = json!({"kind":"voice-call","id":"tbs0","timestampMs":call_ts}).to_string();
-        assert!(replica.contains(&header));
-        let call = format!(
-            r#"{{"kind":"voice-call","id":"tbs0","timestampMs":{call_ts},"conversation":{{"turns":{turns}}}}}"#
-        );
-        std::fs::write(&path, replica.replace(&header, &call)).unwrap();
+        let after = text("t1", "user", "Short.", W01 + 60_000);
+        write_with_long_call(&path, &[], ("tbs0", call_ts, W01), 400, &[after]);
         let store = open(home.path());
         discover(&store);
         assert_eq!(start(&store, &week("2027-W01")), expected);
     }
     weekly(false);
+}
+
+/// Writes a replica whose call, between `before` and `after`, has `turns`
+/// turns from `turns_at`, with its header before its body as the app writes it.
+fn write_with_long_call(
+    path: &Path,
+    before: &[Value],
+    (id, ts, turns_at): (&str, i64, i64),
+    turns: i64,
+    after: &[Value],
+) {
+    let header = json!({"kind":"voice-call","id":id,"timestampMs":ts});
+    let mut entries = before.to_vec();
+    entries.push(header.clone());
+    entries.extend_from_slice(after);
+    write_replica(path, json!(entries), None);
+    let turns: Vec<Value> = (0..turns)
+        .map(|n| json!({"speaker":"user","text":"A long invented call turn.","atMs":turns_at + n}))
+        .collect();
+    let turns = json!(turns);
+    // `json!` sorts keys, which would put the body first.
+    let call = format!(
+        r#"{{"kind":"voice-call","id":"{id}","timestampMs":{ts},"conversation":{{"turns":{turns}}}}}"#
+    );
+    let replica = std::fs::read_to_string(path).unwrap();
+    assert!(replica.contains(&header.to_string()));
+    std::fs::write(path, replica.replace(&header.to_string(), &call)).unwrap();
+}
+
+#[test]
+fn a_final_call_longer_than_the_discovery_tail_is_listed_in_the_session_that_stores_it() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    // The first entry fills the head, so the call's header is in neither window.
+    let first = text("tbs0", "user", &"Long opening. ".repeat(1_000), W53);
+    write_with_long_call(&path, &[first], ("call", W01, W01 + 1), 2_000, &[]);
+    let store = open(home.path());
+    discover(&store);
+    let w01 = week("2027-W01");
+    assert_eq!(ids(&store), [week("2027-W01")]);
+    assert_eq!(start(&store, &w01), None);
+    sync(&store);
+    discover(&store);
+    assert_eq!(ids(&store), [week("2026-W53"), w01.clone()]);
+    assert_eq!(texts(&evidence(&store, &w01)).len(), 2_000);
+    assert_eq!(start(&store, &w01), Some(W01));
+    // Off, the call still belongs to the week that holds it.
+    weekly(false);
+    discover(&store);
+    assert_eq!(ids(&store), [week("2026-W53"), w01]);
+}
+
+#[test]
+fn a_late_per_bot_entry_before_the_first_week_becomes_its_predecessor() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("t1", "user", "Week.", W01)]), None);
+    let store = open(home.path());
+    sync(&store);
+    let w01 = week("2027-W01");
+    assert!(continued_from(&store, &w01).is_empty());
+    // Off, a late older entry is all the window holds: the week is not written.
+    weekly(false);
+    write_replica(&path, json!([text("t0", "user", "Late.", W53)]), None);
+    sync(&store);
+    assert_eq!(ids(&store), [BOT.to_owned(), w01.clone()]);
+    assert_eq!(
+        continued_from(&store, &w01),
+        [(BOT.to_owned(), Some("t1".into()), Some(W01))]
+    );
 }

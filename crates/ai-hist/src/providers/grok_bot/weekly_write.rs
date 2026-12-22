@@ -95,7 +95,8 @@ fn owner(conn: &Connection, bot: &str, id: &str, ts: Option<i64>) -> Result<Opti
 /// shallow discovery never sets, that it was written and not only listed. A
 /// week takes only entries of its own week, and is preferred to the per-bot
 /// session, whose window is wider. A forgotten session that held neither a
-/// prompt nor a reply has no excerpt, so its entries go where the switch says.
+/// prompt nor a reply has no excerpt, so its entries go where the switch says,
+/// as do those that come back only after others restored the session.
 fn forgotten_owner(conn: &Connection, bot: &str, ts: i64) -> Result<Option<String>> {
     let sql = format!(
         "SELECT session_id FROM sessions WHERE {BOT_SESSION} \
@@ -181,6 +182,13 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     };
     for sid in routes.sessions.keys() {
         chain.link(sid)?;
+    }
+    if routes.sessions.contains_key(bot) {
+        // An older entry may have moved the per-bot session's start before the
+        // first week, which then continues it.
+        if let Some(first) = chain.sessions.iter().find(|sid| *sid != bot) {
+            chain.link(first)?;
+        }
     }
     pin(conn, bot, roster)?;
     Ok(inserted)

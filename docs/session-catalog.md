@@ -570,7 +570,8 @@ moved, so a later update to it (a widget answered after capture) lands with
 it. Entries of a session whose evidence was forgotten go back to that session,
 matched by the activity window its catalog row keeps. A forgotten session
 that held neither a user prompt nor an assistant reply cannot be told from one
-discovery only listed, so its entries go where the switch says. With the switch off, a
+discovery only listed, so its entries go where the switch says. So do entries
+missing from the first capture after the forget that appear in a later one. With the switch off, a
 bot that has week sessions sends only entries no session owns to the per-bot
 session. A capture writes only the sessions its
 entries go to, and the window and lost-tail markers go with the window's
@@ -592,7 +593,9 @@ as for the per-bot session.
 
 Shallow discovery lists the session that holds the tail's last entry, else
 with the switch on the week of that entry's own time (a voice call's later
-turns do not move it); earlier weeks appear once a sync or hydration writes
+turns do not move it). When that entry starts before the tail discovery reads,
+as a long call can, the whole replica is read to identify it, and the bot is
+not listed if it cannot be. Earlier weeks appear once a sync or hydration writes
 them. A week id hydrates through its bot's file, a week's profile is its
 bot's, and a sync re-reads the bot's file when any of its sessions needs
 repair. The switch is part of the discovery and sweep stamps, so changing it
