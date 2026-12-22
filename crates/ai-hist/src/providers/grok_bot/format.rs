@@ -93,19 +93,26 @@ pub(super) fn valid_replica(value: &Value) -> Result<Vec<&Value>> {
 /// tail. Nested widget and call objects are skipped because they lack the
 /// entry's required kind, id and timestampMs trio.
 pub(super) fn last_entry(tail: &[u8]) -> Option<Value> {
-    for index in (0..tail.len()).rev().filter(|index| tail[*index] == b'{') {
-        let mut stream = serde_json::Deserializer::from_slice(&tail[index..]);
-        let Ok(entry) = Value::deserialize(&mut stream) else {
-            continue;
-        };
-        if entry.get("kind").and_then(Value::as_str).is_some()
-            && entry.get("id").and_then(Value::as_str).is_some()
-            && entry.get("timestampMs").and_then(Value::as_i64).is_some()
-        {
-            return Some(entry);
-        }
+    (0..tail.len())
+        .rev()
+        .find_map(|index| entry_at(tail, index))
+}
+
+/// The first native entry that fits whole in the bounded head.
+pub(super) fn first_entry(head: &[u8]) -> Option<Value> {
+    (0..head.len()).find_map(|index| entry_at(head, index))
+}
+
+fn entry_at(bytes: &[u8], index: usize) -> Option<Value> {
+    if bytes[index] != b'{' {
+        return None;
     }
-    None
+    let mut stream = serde_json::Deserializer::from_slice(&bytes[index..]);
+    let entry = Value::deserialize(&mut stream).ok()?;
+    (entry.get("kind").and_then(Value::as_str).is_some()
+        && entry.get("id").and_then(Value::as_str).is_some()
+        && entry.get("timestampMs").and_then(Value::as_i64).is_some())
+    .then_some(entry)
 }
 
 pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {

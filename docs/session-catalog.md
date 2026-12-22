@@ -567,8 +567,10 @@ new entry is stored in the session of its own UTC ISO week,
 session per bot never ends. An entry the store already holds, in any session
 of the bot, is written to that session again whichever way the switch has
 moved, so a later update to it (a widget answered after capture) lands with
-it. With the switch off, a bot that has week sessions sends only entries no
-session holds to the per-bot session. A capture writes only the sessions its
+it. Entries of a session whose evidence was forgotten go back to that session,
+matched by the activity window its catalog row keeps. With the switch off, a
+bot that has week sessions sends only entries no session owns to the per-bot
+session. A capture writes only the sessions its
 entries go to, and the window and lost-tail markers go with the window's
 first entry; the lost-tail check reads every session of the bot. The per-bot
 session from before the switch is never re-split: the app keeps only a tail,

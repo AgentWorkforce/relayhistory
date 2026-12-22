@@ -4,7 +4,8 @@
 //! An entry is routed by its native id first: one the store already holds in
 //! any session of the bot is written to that session again, so an entry the
 //! app updates later (a widget answered after it was captured) or a recapture
-//! lands where it lives, whichever way the switch moved since. Any other entry
+//! lands where it lives, whichever way the switch moved since. One whose
+//! session was forgotten goes back to that session. Any other entry
 //! goes where the switch says: the session of its own UTC ISO week, or the
 //! per-bot session with the switch off. Only sessions that receive an entry
 //! are written, and the window's markers go with its first routed entry.
@@ -75,7 +76,47 @@ pub(super) fn held_by(conn: &Connection, bot: &str, id: &str) -> Result<Option<S
         .optional()?)
 }
 
-/// The session shallow discovery lists for a bot: the one that already holds
+/// The session of the bot that an entry belongs to already: the one holding
+/// it, else the forgotten one that held it.
+fn owner(conn: &Connection, bot: &str, id: &str, ts: Option<i64>) -> Result<Option<String>> {
+    if let Some(sid) = held_by(conn, bot, id)? {
+        return Ok(Some(sid));
+    }
+    match ts {
+        Some(ts) => forgotten_owner(conn, bot, ts),
+        None => Ok(None),
+    }
+}
+
+/// The session whose evidence was forgotten that held entries around `ts`, so
+/// a recapture restores them there whichever way the switch has moved since.
+/// Forgetting deletes the entry ids but keeps the catalog row: its activity
+/// window says which entries it held, and its prompt or reply excerpt, which
+/// shallow discovery never sets, that it was written and not only listed. A
+/// week takes only entries of its own week, and is preferred to the per-bot
+/// session, whose window is wider.
+fn forgotten_owner(conn: &Connection, bot: &str, ts: i64) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT session_id FROM sessions WHERE {BOT_SESSION} \
+           AND ?3 BETWEEN first_activity_ms AND last_activity_ms \
+           AND (first_prompt IS NOT NULL OR last_assistant_text IS NOT NULL) \
+         ORDER BY session_id DESC"
+    );
+    let candidates = conn
+        .prepare_cached(&sql)?
+        .query_map(params![ID, bot, ts], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let own_week = weekly::week_of(ts);
+    for sid in candidates {
+        let week = weekly::week_in(bot, &sid);
+        if (week.is_none() || week == own_week.as_deref()) && !holds_entries(conn, &sid)? {
+            return Ok(Some(sid));
+        }
+    }
+    Ok(None)
+}
+
+/// The session shallow discovery lists for a bot: the one that already owns
 /// the tail's last entry, else with the switch on the week of that entry's
 /// own time (not a voice call's later turns, which stay with the call), else
 /// the bot itself.
@@ -86,7 +127,7 @@ pub(super) fn listed_session(
     last_ts: Option<i64>,
 ) -> Result<String> {
     if let (Some(conn), Some(id)) = (conn, last_id) {
-        if let Some(sid) = held_by(conn, bot, id)? {
+        if let Some(sid) = owner(conn, bot, id, last_ts)? {
             return Ok(sid);
         }
     }
@@ -172,18 +213,18 @@ fn route<'a>(
     Ok(routes)
 }
 
-/// Where one entry goes: the session that already holds it, else its own
+/// Where one entry goes: the session that already owns it, else its own
 /// week (switch on) or the per-bot session (switch off). An entry whose time
 /// has no ISO week (outside years 1-9999) is skipped rather than misfiled.
 fn target(conn: &Connection, bot: &str, entry: &Value, weekly: bool) -> Result<Option<String>> {
-    if let Some(sid) = held_by(conn, bot, format::string(entry, "id")?)? {
+    let ts = entry["timestampMs"].as_i64();
+    if let Some(sid) = owner(conn, bot, format::string(entry, "id")?, ts)? {
         return Ok(Some(sid));
     }
     if !weekly {
         return Ok(Some(bot.to_owned()));
     }
-    Ok(entry["timestampMs"]
-        .as_i64()
+    Ok(ts
         .and_then(weekly::week_of)
         .map(|week| weekly::session_id(bot, &week)))
 }
@@ -280,14 +321,20 @@ impl Chain<'_> {
 /// evidence (listed by discovery but never written, or forgotten) is no link
 /// in the continuation chain.
 fn holding_sessions(conn: &Connection, bot: &str) -> Result<Vec<String>> {
-    let sql = format!("SELECT EXISTS({})", entry_rows("session_id=?2"));
     let mut holding = Vec::new();
     for sid in bot_sessions(conn, bot)? {
-        if conn.query_row(&sql, params![ID, sid], |row| row.get(0))? {
+        if holds_entries(conn, &sid)? {
             holding.push(sid);
         }
     }
     Ok(holding)
+}
+
+fn holds_entries(conn: &Connection, sid: &str) -> Result<bool> {
+    let sql = format!("SELECT EXISTS({})", entry_rows("session_id=?2"));
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row(params![ID, sid], |row| row.get(0))?)
 }
 
 /// The rows native entries wrote (`session_id`, `ts`, `uid`) in `scope`, with
