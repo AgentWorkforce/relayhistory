@@ -241,4 +241,18 @@ mod tests {
         let body = head.windows(4).position(|w| w == b"\"Hi\"").unwrap();
         assert_eq!(first_entry(&head[..body]), whole);
     }
+
+    #[test]
+    fn a_bounded_window_yields_only_entries_capture_keeps() {
+        // The tail opens inside an entry and ends with entries capture skips.
+        let tail = br#"cut","timestampMs":1},{"kind":"message","id":"a","timestampMs":2},{"kind":"message","id":"","timestampMs":3},{"kind":"\n","id":"b","timestampMs":4}]}}"#;
+        assert_eq!(last_entry(tail).unwrap()["id"], "a");
+        let head = br#"[{"kind":"message","id":"\u0001","timestampMs":1},{"kind":"","id":"b","timestampMs":2},{"kind":"message","id":"a","timestampMs":3},{"#;
+        assert_eq!(first_entry(head), Some(("a".to_owned(), 3)));
+        // None usable: the caller reads the whole replica instead.
+        assert_eq!(
+            last_entry(br#"{"kind":"message","id":"","timestampMs":3}]}}"#),
+            None
+        );
+    }
 }

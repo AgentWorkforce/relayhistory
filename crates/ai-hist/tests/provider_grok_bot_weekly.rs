@@ -1421,3 +1421,103 @@ fn a_frozen_per_bot_session_is_kept_while_a_week_in_the_tail_is_forgotten() {
     assert_eq!(forget(BOT).1, 0);
     weekly(false);
 }
+
+/// Entries capture skips: an id or kind that is empty or holds a control
+/// character.
+fn skipped(ts: i64, content: &str) -> Vec<Value> {
+    [
+        ("", "message"),
+        ("a\u{1}b", "message"),
+        ("s", ""),
+        ("s", "\n"),
+    ]
+    .into_iter()
+    .map(|(id, kind)| json!({"kind":kind,"id":id,"role":"user","content":content,"timestampMs":ts}))
+    .collect()
+}
+
+fn last_activity(store: &SessionStore, id: &str) -> Option<i64> {
+    store
+        .sessions(CatalogQuery::default())
+        .map(Result::unwrap)
+        .find(|row| row.session_id == id)
+        .unwrap()
+        .last_activity_ms
+}
+
+/// Discovery lists only `id`, it hydrates to `held`, and a sweep adds nothing.
+fn assert_listed_and_stored(home: &Path, id: &str, held: &[&str], context: &str) {
+    let store = open(home);
+    discover(&store);
+    assert_eq!(ids(&store), [id], "{context}");
+    hydrate(&store, id).unwrap();
+    assert_eq!(texts(&evidence(&store, id)), held, "{context}");
+    sync(&store);
+    discover(&store);
+    assert_eq!(ids(&store), [id], "{context}");
+}
+
+#[test]
+fn a_final_entry_capture_skips_does_not_choose_the_listed_week() {
+    let _guard = exclusive();
+    for on in [true, false] {
+        weekly(on);
+        let id = if on { week("2026-W53") } else { BOT.into() };
+        for bad in skipped(W01, "Skipped.") {
+            let home = tempfile::tempdir().unwrap();
+            let path = grok_bot_fixture::stage(home.path());
+            write_replica(&path, json!([text("tbs0", "user", "W53.", W53), bad]), None);
+            let context = format!("weekly {on}: {bad}");
+            assert_listed_and_stored(home.path(), &id, &["W53."], &context);
+            let store = open(home.path());
+            assert_eq!(last_activity(&store, &id), Some(W53), "{context}");
+        }
+    }
+    weekly(false);
+}
+
+#[test]
+fn a_discovery_tail_of_only_skipped_entries_lists_the_week_capture_stores() {
+    let _guard = exclusive();
+    // More than the tail discovery reads, each short enough to parse in it.
+    let bad = skipped(W01, &"Skipped. ".repeat(1_500));
+    for on in [true, false] {
+        weekly(on);
+        let id = if on { week("2026-W53") } else { BOT.into() };
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        let mut entries = vec![text("tbs0", "user", "W53.", W53)];
+        entries.extend(bad.clone());
+        write_replica(&path, json!(entries), None);
+        let context = format!("weekly {on}");
+        assert_listed_and_stored(home.path(), &id, &["W53."], &context);
+    }
+    // With no entry capture would store, there is no week to list.
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!(bad), None);
+    let store = open(home.path());
+    discover(&store);
+    assert_eq!(ids(&store), Vec::<String>::new());
+    weekly(false);
+}
+
+#[test]
+fn a_first_entry_capture_skips_does_not_date_the_listed_week() {
+    let _guard = exclusive();
+    weekly(true);
+    for bad in skipped(W01, "Skipped.") {
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        let held = text("a", "user", "W01.", W01 + 5_000);
+        write_replica(&path, json!([bad, held]), None);
+        let store = open(home.path());
+        discover(&store);
+        let w01 = week("2027-W01");
+        assert_eq!(start(&store, &w01), Some(W01 + 5_000), "{bad}");
+        hydrate(&store, &w01).unwrap();
+        assert_eq!(start(&store, &w01), Some(W01 + 5_000), "{bad}");
+    }
+    weekly(false);
+}
