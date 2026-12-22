@@ -131,16 +131,21 @@ impl<'de> Visitor<'de> for &mut EntryHeader {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // A number cut off by the window still parses, as its visible digits, so
+        // the time counts only once the parser has read on past it.
+        let mut timestamp_ms = None;
         while let Some(key) = map.next_key::<String>()? {
+            self.timestamp_ms = timestamp_ms;
             match key.as_str() {
                 "kind" => self.kind = map.next_value::<Value>()?.as_str().map(str::to_owned),
                 "id" => self.id = map.next_value::<Value>()?.as_str().map(str::to_owned),
-                "timestampMs" => self.timestamp_ms = map.next_value::<Value>()?.as_i64(),
+                "timestampMs" => timestamp_ms = map.next_value::<Value>()?.as_i64(),
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
+        self.timestamp_ms = timestamp_ms;
         Ok(())
     }
 }
@@ -218,4 +223,22 @@ fn decimal_hint(rest: &[u8]) -> Option<i64> {
         .take_while(|b| b.is_ascii_digit())
         .collect();
     std::str::from_utf8(&digits).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_entry_cut_off_by_the_window_never_yields_part_of_its_time() {
+        let head = br#"{"schemaVersion":1,"value":{"entries":[{"kind":"message","id":"a","timestampMs":1700000006000,"content":"Hi"}"#;
+        let whole = Some(("a".to_owned(), 1_700_000_006_000));
+        assert_eq!(first_entry(head), whole);
+        for end in 0..head.len() {
+            let found = first_entry(&head[..end]);
+            assert!(found.is_none() || found == whole, "cut at {end}: {found:?}");
+        }
+        let body = head.windows(4).position(|w| w == b"\"Hi\"").unwrap();
+        assert_eq!(first_entry(&head[..body]), whole);
+    }
 }
