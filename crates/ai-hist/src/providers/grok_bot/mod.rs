@@ -246,13 +246,14 @@ impl ShallowSessionProvider for Provider {
                 None => false,
             };
         if split {
-            let head_entry = format::first_entry(&head);
-            let head_ts = head_entry
-                .as_ref()
-                .and_then(|entry| entry["timestampMs"].as_i64());
-            let head_id = head_entry.as_ref().and_then(|entry| entry["id"].as_str());
-            let head_session = weekly_write::listed_session(conn, &sid, head_id, head_ts)?;
-            first_activity_ms = head_ts.filter(|_| head_session == listed);
+            first_activity_ms = match format::first_entry(&head) {
+                Some((id, ts))
+                    if weekly_write::listed_session(conn, &sid, Some(&id), Some(ts))? == listed =>
+                {
+                    Some(ts)
+                }
+                _ => None,
+            };
         }
         if let Some(week) = weekly::week_in(&sid, &listed) {
             title = title.map(|name| format!("{name} · {week}"));

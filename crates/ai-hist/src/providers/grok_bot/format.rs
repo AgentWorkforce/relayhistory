@@ -1,5 +1,6 @@
 use super::*;
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::HashSet;
 
 const PREFIX: &str = "sand.client.slice.account.";
@@ -98,9 +99,50 @@ pub(super) fn last_entry(tail: &[u8]) -> Option<Value> {
         .find_map(|index| entry_at(tail, index))
 }
 
-/// The first native entry that fits whole in the bounded head.
-pub(super) fn first_entry(head: &[u8]) -> Option<Value> {
-    (0..head.len()).find_map(|index| entry_at(head, index))
+/// The id and time of the first native entry in the bounded head. Its body
+/// may run past the head, as a long voice call's does.
+pub(super) fn first_entry(head: &[u8]) -> Option<(String, i64)> {
+    (0..head.len())
+        .filter(|index| head[*index] == b'{')
+        .find_map(|index| {
+            let mut header = EntryHeader::default();
+            // An object cut off by the window errors after its leading fields
+            // were read, and those are all this needs.
+            let _ =
+                serde_json::Deserializer::from_slice(&head[index..]).deserialize_map(&mut header);
+            header.kind?;
+            Some((header.id?, header.timestamp_ms?))
+        })
+}
+
+/// An object's own `kind`, `id` and `timestampMs`, kept as they are read.
+#[derive(Default)]
+struct EntryHeader {
+    kind: Option<String>,
+    id: Option<String>,
+    timestamp_ms: Option<i64>,
+}
+
+impl<'de> Visitor<'de> for &mut EntryHeader {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "kind" => self.kind = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                "id" => self.id = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                "timestampMs" => self.timestamp_ms = map.next_value::<Value>()?.as_i64(),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn entry_at(bytes: &[u8], index: usize) -> Option<Value> {

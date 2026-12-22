@@ -94,7 +94,8 @@ fn owner(conn: &Connection, bot: &str, id: &str, ts: Option<i64>) -> Result<Opti
 /// window says which entries it held, and its prompt or reply excerpt, which
 /// shallow discovery never sets, that it was written and not only listed. A
 /// week takes only entries of its own week, and is preferred to the per-bot
-/// session, whose window is wider.
+/// session, whose window is wider. A forgotten session that held neither a
+/// prompt nor a reply has no excerpt, so its entries go where the switch says.
 fn forgotten_owner(conn: &Connection, bot: &str, ts: i64) -> Result<Option<String>> {
     let sql = format!(
         "SELECT session_id FROM sessions WHERE {BOT_SESSION} \
