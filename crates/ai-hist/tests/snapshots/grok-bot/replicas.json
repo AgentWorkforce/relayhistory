@@ -510,6 +510,19 @@
       "turn_id": null
     },
     {
+      "kind": "lost_tail",
+      "marker_uid": "lost:t7s1",
+      "message_id": "lost:t7s1",
+      "parent_id": null,
+      "payload_json": "{\"basis\":\"preceding_timestamp\",\"capturedThroughMs\":null,\"firstEntryId\":\"t7s1\",\"precedingTimestampMs\":1700000009000,\"reason\":\"before_first_capture\"}",
+      "session_id": "fixture-bot-window",
+      "source": "grok-bot",
+      "subkind": null,
+      "text": null,
+      "ts_ms": 1700000009000,
+      "turn_id": null
+    },
+    {
       "kind": "truncated_tail",
       "marker_uid": "window:t7s1",
       "message_id": "window:t7s1",
