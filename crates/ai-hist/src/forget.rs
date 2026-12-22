@@ -7,8 +7,9 @@
 //! Whether hydration reads a session back is answered by the snapshot
 //! hydration itself takes (`HydrationProbe` in `ingest::hydrate`), not
 //! by a second heuristic; a session it would refuse, one with evidence from
-//! another connector, or one a sweep indexed from transcripts hydration does
-//! not read is skipped unless the caller opts in.
+//! another connector, one a sweep indexed from transcripts hydration does
+//! not read, or a Grok Bot session with entries the app has since dropped from
+//! its bounded local tail is skipped unless the caller opts in.
 //!
 //! A session is forgotten with the catalog-less delegated descendants reached
 //! from it without passing through a catalogued session (Claude subagents,
