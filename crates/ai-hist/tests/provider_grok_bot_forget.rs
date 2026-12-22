@@ -165,3 +165,45 @@ fn a_session_whose_entries_are_all_in_the_window_is_forgotten_and_restored() {
     assert_eq!(marker_kinds(&store), ["lost_tail", "truncated_tail"]);
     assert_forgotten_and_restored(&store);
 }
+
+#[test]
+fn a_replica_the_writer_refuses_is_skipped_and_other_sessions_proceed() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let day = home.path().join(".codex/sessions/2026/04/20");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/with-tool-call.jsonl"),
+        day.join("rollout-2026-04-20T00-00-00-with-tool-call.jsonl"),
+    )
+    .unwrap();
+    let store = open(home.path());
+    capture(&store);
+    let held = (texts(&store), marker_kinds(&store));
+    assert!(!held.0.is_empty() && !held.1.is_empty());
+    // The app clears the chat and its roster: the replica still parses, but
+    // the writer finds no time in it.
+    std::fs::write(&path, r#"{"schemaVersion":1,"value":{"entries":[]}}"#).unwrap();
+    for blob in std::fs::read_dir(path.parent().unwrap()).unwrap() {
+        let blob = blob.unwrap().path();
+        if blob != path {
+            std::fs::remove_file(blob).unwrap();
+        }
+    }
+
+    let report = store
+        .forget_evidence(ForgetScope::AllExcept(vec![]), ForgetOptions::default())
+        .unwrap();
+    assert_eq!((texts(&store), marker_kinds(&store)), held);
+    let codex = store
+        .sessions(ai_hist::CatalogQuery::default())
+        .map(Result::unwrap)
+        .find(|row| row.source == Source::Codex)
+        .unwrap();
+    assert_eq!(codex.discovery_state, ai_hist::DiscoveryState::Shallow);
+    assert!(report.sessions >= 1);
+    assert_eq!(
+        forget(&store, ForgetOptions::default()).skipped_unrecoverable,
+        1
+    );
+}
