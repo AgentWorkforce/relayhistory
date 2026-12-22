@@ -343,7 +343,7 @@ fn a_gap_between_weekly_captures_is_reported_in_the_first_week_written() {
 }
 
 #[test]
-fn with_the_switch_off_a_week_id_does_not_hydrate() {
+fn with_the_switch_off_a_week_the_store_does_not_list_does_not_hydrate() {
     let _guard = exclusive();
     weekly(false);
     let home = tempfile::tempdir().unwrap();
@@ -1047,4 +1047,151 @@ fn a_replica_discovery_cannot_read_whole_is_reported_and_tried_again() {
     discover(&store);
     assert_eq!(ids(&store), [week("2027-W01")]);
     weekly(false);
+}
+
+fn parents(store: &SessionStore, child: &str) -> Vec<String> {
+    continued_from(store, child)
+        .into_iter()
+        .map(|(parent, ..)| parent)
+        .collect()
+}
+
+#[test]
+fn writing_the_week_after_a_forgotten_one_keeps_its_link() {
+    let _guard = exclusive();
+    let (w52, w53, w01) = (week("2026-W52"), week("2026-W53"), week("2027-W01"));
+    let entries = [
+        text("t1", "user", "W52.", W52),
+        text("t2", "user", "W53.", W53),
+        text("t3", "user", "W01.", W01),
+    ];
+    // Weekly throughout, and with W52 in a per-bot session from before the switch.
+    for per_bot_first in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        let store = open(home.path());
+        weekly(!per_bot_first);
+        write_replica(&path, json!(entries[..1]), None);
+        sync(&store);
+        weekly(true);
+        write_replica(&path, json!(entries), None);
+        sync(&store);
+        let first = if per_bot_first {
+            BOT.to_owned()
+        } else {
+            w52.clone()
+        };
+        assert_eq!(parents(&store, &w53), std::slice::from_ref(&first));
+        assert_eq!(parents(&store, &w01), std::slice::from_ref(&w53));
+        // W53 is forgotten and out of the window; the bot keeps talking in W01.
+        forget(&store, &w53);
+        write_replica(
+            &path,
+            json!([entries[2], text("t4", "user", "More.", W01 + 1_000)]),
+            Some(W53),
+        );
+        sync(&store);
+        assert_eq!(texts(&evidence(&store, &w01)), ["W01.", "More."]);
+        assert_eq!(parents(&store, &w01), std::slice::from_ref(&w53));
+        assert_eq!(parents(&store, &w53), std::slice::from_ref(&first));
+    }
+    weekly(false);
+}
+
+#[test]
+fn writing_the_week_after_a_forgotten_first_week_keeps_its_link() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    let (w53, w01) = (week("2026-W53"), week("2027-W01"));
+    let last = text("t3", "user", "W01.", W01);
+    write_replica(&path, json!([text("t2", "user", "W53.", W53), last]), None);
+    sync(&store);
+    forget(&store, &w53);
+    // A late entry gives the bot a per-bot session older than both weeks.
+    weekly(false);
+    write_replica(&path, json!([text("t0", "user", "Old.", W52)]), None);
+    sync(&store);
+    weekly(true);
+    write_replica(&path, json!([last]), Some(W53));
+    sync(&store);
+    assert_eq!(parents(&store, &w01), std::slice::from_ref(&w53));
+    assert_eq!(parents(&store, &w53), [BOT.to_owned()]);
+    weekly(false);
+}
+
+#[test]
+fn a_forgotten_week_of_only_markers_is_restored_by_its_link() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let event = json!({"kind":"event","id":"tbs0","timestampMs":W53,"event":{"type":"approval"}});
+    write_replica(&path, json!([event, text("t1", "user", "W01.", W01)]), None);
+    let store = open(home.path());
+    sync(&store);
+    let w53 = week("2026-W53");
+    assert_eq!(evidence(&store, &w53).markers.len(), 1);
+    forget(&store, &w53);
+    assert!(evidence(&store, &w53).markers.is_empty());
+    weekly(false);
+    sync(&store);
+    assert_eq!(evidence(&store, &w53).markers.len(), 1);
+    assert_eq!(ids(&store), [w53, week("2027-W01")]);
+}
+
+#[test]
+fn an_entry_with_no_iso_week_is_stored_in_the_per_bot_session() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    // 10000-01-11: the year's first two days are still in ISO week 9999-W52.
+    let far = 253_402_300_800_000 + 10 * 86_400_000;
+    write_replica(
+        &path,
+        json!([
+            text("t1", "user", "W01.", W01),
+            text("t2", "user", "Far.", far)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    sync(&store);
+    let w01 = week("2027-W01");
+    assert_eq!(ids(&store), [BOT.to_owned(), w01.clone()]);
+    assert_eq!(texts(&evidence(&store, BOT)), ["Far."]);
+    assert_eq!(texts(&evidence(&store, &w01)), ["W01."]);
+    weekly(false);
+}
+
+#[test]
+fn with_the_switch_off_a_forgotten_week_hydrates() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("t1", "user", "W53.", W53),
+            text("t2", "user", "W01.", W01)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    sync(&store);
+    let w53 = week("2026-W53");
+    forget(&store, &w53);
+    weekly(false);
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, w53.as_str()),
+            HydrateOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+    assert_eq!(ids(&store), [w53, week("2027-W01")]);
 }

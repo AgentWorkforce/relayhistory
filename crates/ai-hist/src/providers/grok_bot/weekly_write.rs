@@ -18,10 +18,14 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
 
 /// A `sessions` row of the bot `?2` (source `?1`): the bot id itself or a
-/// `<bot>@…` session. The range keeps the lookup on the catalog's key; the
-/// `substr` makes it exact.
+/// `<bot>@YYYY-Www` session, not another bot whose native id only starts so.
+/// The range keeps the lookup on the catalog's key; the rest makes it exact.
 const BOT_SESSION: &str = "source=?1 AND session_id>=?2 AND session_id<?2||'A' \
-     AND (session_id=?2 OR substr(session_id,1,length(?2)+1)=?2||'@')";
+     AND (session_id=?2 OR (substr(session_id,1,length(?2))=?2 \
+       AND substr(session_id,length(?2)+1) GLOB '@[0-9][0-9][0-9][0-9]-W[0-9][0-9]'))";
+
+/// The evidence kind of a continuation edge between a bot's sessions.
+const WEEK_EVIDENCE: &str = "grok_bot_iso_week";
 
 /// `session_id IN` the bot's sessions, with the bot bound to `?2`.
 pub(super) fn in_bot_sessions() -> String {
@@ -91,17 +95,14 @@ fn owner(conn: &Connection, bot: &str, id: &str, ts: Option<i64>) -> Result<Opti
 /// The session whose evidence was forgotten that held entries around `ts`, so
 /// a recapture restores them there whichever way the switch has moved since.
 /// Forgetting deletes the entry ids but keeps the catalog row: its activity
-/// window says which entries it held, and its prompt or reply excerpt, which
-/// shallow discovery never sets, that it was written and not only listed. A
-/// week takes only entries of its own week, and is preferred to the per-bot
-/// session, whose window is wider. A forgotten session that held neither a
-/// prompt nor a reply has no excerpt, so its entries go where the switch says,
-/// as do those that come back only after others restored the session.
+/// window says which entries it held. It must have been written, not only
+/// listed (see [`was_written`]). A week takes only entries of its own week, and is preferred to the per-bot
+/// session, whose window is wider. Entries that come back only
+/// after others restored the session go where the switch says.
 fn forgotten_owner(conn: &Connection, bot: &str, ts: i64) -> Result<Option<String>> {
     let sql = format!(
         "SELECT session_id FROM sessions WHERE {BOT_SESSION} \
            AND ?3 BETWEEN first_activity_ms AND last_activity_ms \
-           AND (first_prompt IS NOT NULL OR last_assistant_text IS NOT NULL) \
          ORDER BY session_id DESC"
     );
     let candidates = conn
@@ -111,11 +112,32 @@ fn forgotten_owner(conn: &Connection, bot: &str, ts: i64) -> Result<Option<Strin
     let own_week = weekly::week_of(ts);
     for sid in candidates {
         let week = weekly::week_in(bot, &sid);
-        if (week.is_none() || week == own_week.as_deref()) && !holds_entries(conn, &sid)? {
+        if (week.is_none() || week == own_week.as_deref())
+            && !holds_entries(conn, &sid)?
+            && was_written(conn, bot, &sid)?
+        {
             return Ok(Some(sid));
         }
     }
     Ok(None)
+}
+
+/// Whether a capture ever wrote a session that may hold no evidence now. Forgetting
+/// keeps its prompt or reply excerpt and its continuation edges, and discovery
+/// sets neither on a session it only lists.
+fn was_written(conn: &Connection, bot: &str, sid: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE source=?1 AND session_id=?3 \
+             AND (first_prompt IS NOT NULL OR last_assistant_text IS NOT NULL)) \
+           OR EXISTS(SELECT 1 FROM session_relationships WHERE source=?1 \
+             AND parent_session_id IN (SELECT session_id FROM sessions WHERE {BOT_SESSION}) \
+             AND relationship=?4 AND evidence_kind=?5 \
+             AND (parent_session_id=?3 OR child_session_id=?3))"
+    );
+    Ok(conn.prepare_cached(&sql)?.query_row(
+        params![ID, bot, sid, RELATIONSHIP_CONTINUATION, WEEK_EVIDENCE],
+        |row| row.get(0),
+    )?)
 }
 
 /// The session shallow discovery lists for a bot: the one that already owns
@@ -178,13 +200,17 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
         conn,
         bot,
         path,
-        sessions: holding_sessions(conn, bot)?,
+        sessions: written_sessions(conn, bot)?,
     };
     for sid in routes.sessions.keys() {
         chain.link(sid)?;
     }
     if routes.sessions.contains_key(bot) {
-        chain.link_first_week()?;
+        // An older entry may have moved the per-bot session's start before the
+        // first week, which then continues it.
+        if let Some(first) = chain.sessions.iter().find(|sid| *sid != bot) {
+            chain.link(first)?;
+        }
     }
     pin(conn, bot, roster)?;
     Ok(inserted)
@@ -209,9 +235,7 @@ fn route<'a>(
     };
     for &entry in entries {
         crate::ingest::check_capture_cancelled()?;
-        let Some(sid) = target(conn, bot, entry, weekly)? else {
-            continue;
-        };
+        let sid = target(conn, bot, entry, weekly)?;
         routes.markers.get_or_insert_with(|| sid.clone());
         routes.sessions.entry(sid).or_default().push(entry);
     }
@@ -219,19 +243,17 @@ fn route<'a>(
 }
 
 /// Where one entry goes: the session that already owns it, else its own
-/// week (switch on) or the per-bot session (switch off). An entry whose time
-/// has no ISO week (outside years 1-9999) is skipped rather than misfiled.
-fn target(conn: &Connection, bot: &str, entry: &Value, weekly: bool) -> Result<Option<String>> {
+/// week (switch on) or the per-bot session (switch off, or a time with no ISO
+/// week, outside years 1-9999).
+fn target(conn: &Connection, bot: &str, entry: &Value, weekly: bool) -> Result<String> {
     let ts = entry["timestampMs"].as_i64();
     if let Some(sid) = owner(conn, bot, format::string(entry, "id")?, ts)? {
-        return Ok(Some(sid));
+        return Ok(sid);
     }
-    if !weekly {
-        return Ok(Some(bot.to_owned()));
-    }
-    Ok(ts
-        .and_then(weekly::week_of)
-        .map(|week| weekly::session_id(bot, &week)))
+    Ok(match ts.filter(|_| weekly).and_then(weekly::week_of) {
+        Some(week) => weekly::session_id(bot, &week),
+        None => bot.to_owned(),
+    })
 }
 
 /// The bot's sessions after a capture wrote, for its continuation edges.
@@ -274,40 +296,14 @@ impl Chain<'_> {
         Ok(())
     }
 
-    /// Links the per-bot session into the first week when an older entry has
-    /// moved its start before that week. Only a week with no predecessor is
-    /// linked: this capture did not write it, and the edge it has may come from
-    /// a forgotten week, which `sessions` leaves out.
-    fn link_first_week(&self) -> Result<()> {
-        let Some(first) = self.sessions.iter().find(|sid| *sid != self.bot) else {
-            return Ok(());
-        };
-        let linked: bool = self.conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM session_relationships WHERE source=?1 \
-                   AND parent_session_id IN (SELECT session_id FROM sessions WHERE {BOT_SESSION}) \
-                   AND relationship_uid=?3)"
-            ),
-            params![ID, self.bot, continuation_uid(first)],
-            |row| row.get(0),
-        )?;
-        if linked {
-            return Ok(());
-        }
-        match self.per_bot_before(first)? {
-            Some(bot) => self.continuation(bot, first),
-            None => Ok(()),
-        }
-    }
-
     /// The per-bot session, when it exists and starts no later than `week`:
     /// one created after the bot's weeks (the switch turned off) precedes none.
     fn per_bot_before(&self, week: &str) -> Result<Option<&str>> {
         if self.sessions.first().map(String::as_str) != Some(self.bot) {
             return Ok(None);
         }
-        let bot_start = earliest_entry(self.conn, self.bot)?.map(|(ts, _)| ts);
-        let week_start = earliest_entry(self.conn, week)?.map(|(ts, _)| ts);
+        let bot_start = session_start(self.conn, self.bot)?;
+        let week_start = session_start(self.conn, week)?;
         Ok(match (bot_start, week_start) {
             (Some(bot), Some(week)) if bot > week => None,
             _ => Some(self.bot),
@@ -336,11 +332,11 @@ impl Chain<'_> {
                 parent_session_id: parent,
                 child_session_id: Some(child),
                 relationship: RELATIONSHIP_CONTINUATION,
-                evidence_kind: "grok_bot_iso_week",
+                evidence_kind: WEEK_EVIDENCE,
                 evidence_locator: Some(&self.path.to_string_lossy()),
                 evidence_ref: start.as_ref().map(|(_, id)| id.as_str()),
-                child_has_events: true,
-                spawned_at_ms: start.as_ref().map(|(ts, _)| *ts),
+                child_has_events: start.is_some(),
+                spawned_at_ms: session_start(self.conn, child)?,
                 relationship_uid: Some(&uid),
                 ..ObservedRelationship::default()
             },
@@ -353,17 +349,17 @@ fn continuation_uid(child: &str) -> String {
     format!("{RELATIONSHIP_CONTINUATION}:{child}")
 }
 
-/// The bot's sessions that hold an entry, in id order. A catalog row with no
-/// evidence (listed by discovery but never written, or forgotten) is no link
-/// in the continuation chain.
-fn holding_sessions(conn: &Connection, bot: &str) -> Result<Vec<String>> {
-    let mut holding = Vec::new();
+/// The links of the bot's continuation chain, in id order: the sessions that
+/// hold an entry, and those that were written and then forgotten, whose edges
+/// forgetting keeps. A session discovery only listed is no link.
+fn written_sessions(conn: &Connection, bot: &str) -> Result<Vec<String>> {
+    let mut written = Vec::new();
     for sid in bot_sessions(conn, bot)? {
-        if holds_entries(conn, &sid)? {
-            holding.push(sid);
+        if holds_entries(conn, &sid)? || was_written(conn, bot, &sid)? {
+            written.push(sid);
         }
     }
-    Ok(holding)
+    Ok(written)
 }
 
 fn holds_entries(conn: &Connection, sid: &str) -> Result<bool> {
@@ -400,6 +396,22 @@ fn earliest_entry(conn: &Connection, sid: &str) -> Result<Option<(i64, String)>>
         .optional()?)
 }
 
+/// When a session starts: its earliest stored entry, else (forgotten) the start
+/// its catalog row keeps.
+fn session_start(conn: &Connection, sid: &str) -> Result<Option<i64>> {
+    if let Some((ts, _)) = earliest_entry(conn, sid)? {
+        return Ok(Some(ts));
+    }
+    Ok(conn
+        .query_row(
+            "SELECT first_activity_ms FROM sessions WHERE source=?1 AND session_id=?2",
+            params![ID, sid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
 /// The roster's `pinned` goes to the bot's newest session, the one holding
 /// its latest entry, and every other session of the bot is explicitly not
 /// pinned, including weeks no longer in the window. A roster that does not
@@ -426,4 +438,34 @@ fn pin(conn: &Connection, bot: &str, roster: Option<&Value>) -> Result<()> {
         crate::session_lifecycle::set_session_lifecycle(conn, ID, &sid, &lifecycle)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bots_sessions_leave_out_another_bot_whose_id_starts_the_same() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sessions (source TEXT, session_id TEXT)")
+            .unwrap();
+        for sid in [
+            "bot",
+            "bot@2026-W53",
+            "bot@x",
+            "bot@x@2026-W53",
+            "bot@2026-W5",
+            "bot2",
+        ] {
+            conn.execute("INSERT INTO sessions VALUES (?1, ?2)", params![ID, sid])
+                .unwrap();
+        }
+        assert_eq!(bot_sessions(&conn, "bot").unwrap(), ["bot", "bot@2026-W53"]);
+        assert_eq!(
+            bot_sessions(&conn, "bot@x").unwrap(),
+            ["bot@x", "bot@x@2026-W53"]
+        );
+        assert!(has_weeks(&conn, "bot").unwrap());
+        assert!(!has_weeks(&conn, "bot2").unwrap());
+    }
 }
