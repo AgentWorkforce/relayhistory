@@ -381,16 +381,17 @@ fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
         &snapshot.payload,
         ctx.path.context("Grok Bot path missing")?,
     )?;
-    // With the switch off, entries no week owns go to the per-bot session. A
-    // week left empty was only listed, or never existed: failing rolls the
-    // writes back rather than marking it hydrated.
+    // The window's entries go to the sessions they belong to, which need not
+    // include the requested one: the tail may have moved past its week, or
+    // belong to weeks when the per-bot session was asked for. Failing rolls
+    // the writes back rather than marking an empty session hydrated. A
+    // replica with no entries at all is the per-bot session's own.
     let bot = format::string(&snapshot.payload, "session_id")?;
     let requested = &ctx.options.session_id;
     anyhow::ensure!(
-        requested == bot
-            || snapshot.payload["weekly"] == true
+        (requested == bot && snapshot.records == 0)
             || weekly_write::holds_entries(ctx.conn, requested)?,
-        "GROK_BOT_WEEK_NOT_STORED: weekly sessions are off and this week holds no entries"
+        "GROK_BOT_WEEK_NOT_STORED: the app's local tail has no entries of this session and none are stored"
     );
     Ok((
         IngestOutcome {
