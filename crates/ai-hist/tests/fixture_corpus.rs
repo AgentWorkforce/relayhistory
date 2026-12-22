@@ -390,8 +390,15 @@ fn capture(fixture: &Fixture, home: &Path) -> Value {
     // layout has to win over whatever the machine running the tests sets.
     std::env::remove_var("XDG_DATA_HOME");
 
-    let cowork = fixture.source == "claude-cowork";
-    std::env::set_var("AI_HIST_CLAUDE_COWORK", if cowork { "1" } else { "0" });
+    // Off-by-default providers are read only through the environment opt-in,
+    // and only for their own fixtures.
+    let cowork = matches!(fixture.source, "claude-cowork" | "aside");
+    for (source, flag) in [
+        ("claude-cowork", "AI_HIST_CLAUDE_COWORK"),
+        ("aside", "AI_HIST_ASIDE"),
+    ] {
+        std::env::set_var(flag, if fixture.source == source { "1" } else { "0" });
+    }
     let db = home.join("ai-history.db");
     let mut notes: Vec<String> = Vec::new();
     if let Err(error) = sync_scoped_at(&db, SessionScope::Local) {

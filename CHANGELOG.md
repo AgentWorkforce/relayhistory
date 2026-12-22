@@ -8,6 +8,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Aside desktop task history is a new opt-in source, `aside`. It is off by default because these tasks record browsing on signed-in sites: set `AI_HIST_ASIDE=1` or configure an explicit provider root. Each local account's `~/.aside/u/<n>/bayside.sqlite` is read from one coherent WAL snapshot: prompts, answers, thinking, tool calls and results, and per-message usage. Deleted tasks are skipped and retired. Settings, credentials, the vault and image bytes are never read.
+
 - The object-store plugin supports sealed `backfill` epochs and `resumed` epochs in manifest v1. Live clients continue from their own source offset. The Rust reader also validates `adopted` epochs from cold exports. Writer takeover remains outside the plugin.
 
 - Grok Bot sessions record a `lost_tail` marker when the app's bounded local window moved past entries the store never captured, with the reason, the time captured through and the cut boundary, so readers can show where history is missing.
@@ -17,6 +19,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `SessionStore::forget_evidence` no longer deletes the only local copy of older Grok Bot entries. A Grok Bot session is now skipped, and counted in `skipped_unrecoverable`, once the app has dropped any entry stored for it from its bounded local tail; `include_unrecoverable` still forgets it. Previously such a session was forgotten by default and hydrating it restored only the entries still in the tail.
 
 - Interrupted first imports of large Claude Code transcripts now resume from committed batches during ordinary and exact-path sync. An actively growing file can wait for the next pass while sibling transcripts finish.
+
+### Rust API
+
+- Added `Source::Aside` for filtering and reading persisted Aside desktop task history.
 
 ## [0.66.2] - 2026-12-17
 

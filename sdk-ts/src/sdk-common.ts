@@ -44,6 +44,7 @@ export const SOURCES = Object.freeze([
   'openclaw',
   'capy',
   'claude-cowork',
+  'aside',
 ] as const);
 // END GENERATED PROVIDER SOURCES
 

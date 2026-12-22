@@ -1,0 +1,28 @@
+{
+  "id": "aside",
+  "rust_id": "aside",
+  "variant": "Aside",
+  "order": 530,
+  "aliases": [],
+  "fixtures": [
+    {
+      "source": "aside",
+      "name": "bayside-v1",
+      "layout": "SqliteProviderDefault",
+      "target": "0/bayside.sqlite",
+      "origin": "RelayHistory",
+      "files": ["aside/bayside-v1.sql"],
+      "quirk": "Synthetic Aside 2.26 bayside.sqlite (native DDL, synthetic rows): session metadata and site-skill custom events, a user input, tool call/result with usage, turn lifecycle, a deleted tombstone task and a message-less child stream."
+    }
+  ],
+  "capture": [
+    {
+      "evidence": "Local Aside tasks",
+      "coverage": "Off by default. Set AI_HIST_ASIDE=1 for environment discovery or configure explicit provider roots. Per-account bayside.sqlite read from one coherent WAL snapshot: user inputs, assistant text and thinking, tool calls and results by native call ID, per-message usage with reported cost, and every other event as a bounded marker. Tasks whose latest event is a delete tombstone and child streams without messages are skipped or retired. No settings, credentials, vault, accounts, image bytes, browser state or legacy v1 messages.jsonl."
+    }
+  ],
+  "population": {
+    "evidence": ["history", "session_event", "tool_call", "session_marker"],
+    "usage_accounting": "per-message"
+  }
+}
