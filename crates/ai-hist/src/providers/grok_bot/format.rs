@@ -82,11 +82,7 @@ pub(super) fn valid_replica(value: &Value) -> Result<Vec<&Value>> {
     let mut ids = HashSet::new();
     Ok(entries
         .iter()
-        .filter(|entry| {
-            string(entry, "kind").is_ok()
-                && timestamp(entry).is_ok()
-                && string(entry, "id").is_ok_and(|id| ids.insert(id))
-        })
+        .filter(|entry| keyable(entry) && string(entry, "id").is_ok_and(|id| ids.insert(id)))
         .collect())
 }
 
@@ -110,8 +106,9 @@ pub(super) fn first_entry(head: &[u8]) -> Option<(String, i64)> {
             // were read, and those are all this needs.
             let _ =
                 serde_json::Deserializer::from_slice(&head[index..]).deserialize_map(&mut header);
-            header.kind?;
-            Some((header.id?, header.timestamp_ms?))
+            header.kind.filter(|kind| usable(kind))?;
+            let id = header.id.filter(|id| usable(id))?;
+            Some((id, header.timestamp_ms?))
         })
 }
 
@@ -156,16 +153,24 @@ fn entry_at(bytes: &[u8], index: usize) -> Option<Value> {
     }
     let mut stream = serde_json::Deserializer::from_slice(&bytes[index..]);
     let entry = Value::deserialize(&mut stream).ok()?;
-    (entry.get("kind").and_then(Value::as_str).is_some()
-        && entry.get("id").and_then(Value::as_str).is_some()
-        && entry.get("timestampMs").and_then(Value::as_i64).is_some())
-    .then_some(entry)
+    keyable(&entry).then_some(entry)
+}
+
+/// Whether capture can store an entry. Discovery applies the same rule, so an
+/// entry without a usable key never chooses or dates the session it lists.
+/// Capture also skips a repeated id, which only the whole replica can show.
+fn keyable(entry: &Value) -> bool {
+    string(entry, "kind").is_ok() && string(entry, "id").is_ok() && timestamp(entry).is_ok()
+}
+
+fn usable(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control)
 }
 
 pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     value[field]
         .as_str()
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .filter(|s| usable(s))
         .with_context(|| format!("GROK_BOT_INVALID_RECORD: missing/invalid {field}"))
 }
 
