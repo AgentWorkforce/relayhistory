@@ -1290,3 +1290,91 @@ fn a_relinked_forgotten_week_keeps_the_time_of_the_entry_its_link_cites() {
     }
     weekly(false);
 }
+
+fn hydrate(store: &SessionStore, id: &str) -> Result<(), String> {
+    store
+        .hydrate(
+            &SessionRef::id(Source::GrokBot, id),
+            HydrateOptions::default(),
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_week_the_tail_moved_past_is_not_forgotten_by_default() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let first = text("tbs0", "user", "W53.", W53);
+    let second = text("t2", "user", "W01.", W01);
+    write_replica(&path, json!([first, second]), None);
+    let store = open(home.path());
+    sync(&store);
+    let (w53, w01) = (week("2026-W53"), week("2027-W01"));
+    write_replica(&path, json!([second]), Some(W53));
+    sync(&store);
+    let forget = |id: &str| {
+        let report = store
+            .forget_evidence(
+                ForgetScope::Sessions(vec![SessionRef::id(Source::GrokBot, id)]),
+                ForgetOptions::default(),
+            )
+            .unwrap();
+        (report.sessions, report.skipped_unrecoverable)
+    };
+    assert_eq!(forget(&w53), (0, 1));
+    assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+    // The week still in the tail is forgotten and comes back.
+    assert_eq!(forget(&w01), (1, 0));
+    assert!(texts(&evidence(&store, &w01)).is_empty());
+    hydrate(&store, &w01).unwrap();
+    assert_eq!(texts(&evidence(&store, &w01)), ["W01."]);
+    weekly(false);
+}
+
+#[test]
+fn a_week_the_tail_no_longer_holds_does_not_count_as_hydrated() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("t1", "user", "W53.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    let (w53, w01) = (week("2026-W53"), week("2027-W01"));
+    write_replica(&path, json!([text("t2", "user", "W01.", W01)]), Some(W53));
+    // Repeating the request must not find the empty week marked complete.
+    for _ in 0..2 {
+        let error = hydrate(&store, &w53).unwrap_err();
+        assert!(error.contains("GROK_BOT_WEEK_NOT_STORED"), "{error}");
+        assert_eq!(ids(&store), std::slice::from_ref(&w53));
+    }
+    // The week the tail does hold hydrates.
+    discover(&store);
+    hydrate(&store, &w01).unwrap();
+    assert_eq!(texts(&evidence(&store, &w01)), ["W01."]);
+    weekly(false);
+}
+
+#[test]
+fn an_empty_per_bot_session_whose_tail_belongs_to_weeks_does_not_count_as_hydrated() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("t1", "user", "W53.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    assert_eq!(ids(&store), [BOT]);
+    weekly(true);
+    for _ in 0..2 {
+        let error = hydrate(&store, BOT).unwrap_err();
+        assert!(error.contains("GROK_BOT_WEEK_NOT_STORED"), "{error}");
+    }
+    // With the switch off the same entries are the bot's own.
+    weekly(false);
+    hydrate(&store, BOT).unwrap();
+    assert_eq!(texts(&evidence(&store, BOT)), ["W53."]);
+}
