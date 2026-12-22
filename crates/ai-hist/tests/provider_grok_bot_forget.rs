@@ -1,0 +1,167 @@
+//! `SessionStore::forget_evidence` on Grok Bot sessions, whose app keeps only
+//! a bounded tail of each transcript.
+#[path = "provider_support/grok_bot_fixture.rs"]
+mod grok_bot_fixture;
+
+use ai_hist::{
+    DiscoveryOptions, ForgetOptions, ForgetReport, ForgetScope, HydrateOptions, ProviderRoots,
+    SessionEvidence, SessionQuery, SessionRef, SessionStore, Source, StoreOptions, SyncOptions,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const BOT: &str = "fixture-bot-complete";
+const START: i64 = 1_798_711_200_000;
+
+fn open(home: &Path) -> SessionStore {
+    SessionStore::open(
+        StoreOptions::default()
+            .db_path(home.join("forget.db"))
+            .roots(ProviderRoots::from_home(
+                home.into(),
+                home.join("opencode.db"),
+            )),
+    )
+    .unwrap()
+}
+
+fn bot() -> SessionRef {
+    SessionRef::id(Source::GrokBot, BOT)
+}
+
+fn capture(store: &SessionStore) {
+    store
+        .discover(DiscoveryOptions::default().sources([Source::GrokBot]))
+        .unwrap();
+    store.sync(SyncOptions::default().force(true)).unwrap();
+}
+
+fn message(id: &str, minute: i64) -> Value {
+    json!({"kind":"message","id":id,"role":"user","content":format!("Say {id}."),
+        "timestampMs":START + minute * 60_000})
+}
+
+/// Replace the app's window; `cut` is the time of the newest entry it dropped.
+fn write_window(path: &Path, entries: Value, cut: Option<i64>) {
+    let mut replica: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let value = replica["value"].as_object_mut().unwrap();
+    value.insert("entries".into(), entries);
+    value.insert("persistedAt".into(), (START + 86_400_000).into());
+    value.remove("precedingTimestampMs");
+    if let Some(minute) = cut {
+        value.insert(
+            "precedingTimestampMs".into(),
+            (START + minute * 60_000).into(),
+        );
+    }
+    std::fs::write(path, serde_json::to_vec(&replica).unwrap()).unwrap();
+}
+
+fn evidence(store: &SessionStore) -> SessionEvidence {
+    store
+        .session(&bot(), SessionQuery::default())
+        .unwrap()
+        .expect("catalogued")
+}
+
+fn texts(store: &SessionStore) -> Vec<String> {
+    evidence(store)
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| block.text.clone())
+        .collect()
+}
+
+fn marker_kinds(store: &SessionStore) -> Vec<String> {
+    let mut kinds: Vec<_> = evidence(store)
+        .markers
+        .into_iter()
+        .map(|marker| marker.kind)
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+fn forget(store: &SessionStore, options: ForgetOptions) -> ForgetReport {
+    store
+        .forget_evidence(ForgetScope::Sessions(vec![bot()]), options)
+        .unwrap()
+}
+
+fn assert_forgotten_and_restored(store: &SessionStore) {
+    let (before, markers) = (texts(store), marker_kinds(store));
+    assert!(!before.is_empty());
+    let report = forget(store, ForgetOptions::default());
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (1, 0));
+    assert!(texts(store).is_empty());
+    store.hydrate(&bot(), HydrateOptions::default()).unwrap();
+    assert_eq!(texts(store), before);
+    assert_eq!(marker_kinds(store), markers);
+}
+
+#[test]
+fn a_session_with_entries_the_app_dropped_is_kept_and_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    write_window(&path, json!([message("tbs0", 0), message("b", 1)]), None);
+    capture(&store);
+    // The tail overlaps what is stored, but the first entry is gone from it.
+    write_window(&path, json!([message("b", 1), message("c", 2)]), Some(0));
+    capture(&store);
+    let held = ["Say tbs0.", "Say b.", "Say c."];
+    assert_eq!(texts(&store), held);
+
+    let report = forget(&store, ForgetOptions::default());
+    assert_eq!((report.sessions, report.events), (0, 0));
+    assert_eq!(report.skipped_unrecoverable, 1);
+    assert_eq!(texts(&store), held);
+
+    // The same through the scope an embedder evicts with.
+    let report = store
+        .forget_evidence(ForgetScope::AllExcept(vec![]), ForgetOptions::default())
+        .unwrap();
+    assert!(report.skipped_unrecoverable >= 1);
+    assert_eq!(texts(&store), held);
+
+    let report = forget(&store, ForgetOptions::default().include_unrecoverable(true));
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (1, 0));
+    assert!(texts(&store).is_empty());
+}
+
+#[test]
+fn a_dropped_entry_stored_only_as_a_marker_keeps_its_session() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    let event = json!({"kind":"event","id":"tbs0","event":{"type":"renamed"},"timestampMs":START});
+    write_window(&path, json!([event, message("b", 1)]), None);
+    capture(&store);
+    write_window(&path, json!([message("b", 1)]), Some(0));
+
+    let report = forget(&store, ForgetOptions::default());
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (0, 1));
+    assert!(marker_kinds(&store).contains(&"renamed".to_string()));
+}
+
+#[test]
+fn a_session_whose_entries_are_all_in_the_window_is_forgotten_and_restored() {
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    // Every entry kind the fixture has: text, widgets, voice turns, markers.
+    capture(&store);
+    assert_forgotten_and_restored(&store);
+
+    // A window that was already trimmed at the first capture holds everything
+    // stored; its own window markers do not count as entries.
+    let home = tempfile::tempdir().unwrap();
+    let trimmed = grok_bot_fixture::stage(home.path());
+    assert_ne!(path, trimmed);
+    let store = open(home.path());
+    write_window(&trimmed, json!([message("m", 5), message("n", 6)]), Some(4));
+    capture(&store);
+    assert_eq!(marker_kinds(&store), ["lost_tail", "truncated_tail"]);
+    assert_forgotten_and_restored(&store);
+}

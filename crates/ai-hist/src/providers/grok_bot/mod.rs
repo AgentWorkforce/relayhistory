@@ -11,6 +11,7 @@ use anyhow::Context;
 mod format;
 mod normalize;
 pub(crate) mod profile;
+pub(crate) mod recovery;
 mod roster;
 
 const ID: &str = "grok-bot";

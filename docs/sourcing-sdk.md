@@ -787,7 +787,10 @@ if report.sessions > 0 {
   connector other than the builtin local one (remote sync, plugin intake),
   and every transcript a sweep indexed under its id is one hydration reads (a
   Claude conversation forked into branch files keeps its id in each; a sweep
-  indexes all of them, hydration only the catalogued one). A catalog-less
+  indexes all of them, hydration only the catalogued one). The Grok Bot app
+  keeps only a bounded tail of each transcript, so a Grok Bot session is
+  forgotten only while that tail still holds every entry stored for it, checked
+  when the call starts. A catalog-less
   child is forgotten only when one catalogued ancestor that passes the same
   test -- its nearest, through any catalog-less intermediaries -- reads every
   transcript its relationships name for it, the child's own, not an
