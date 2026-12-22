@@ -233,6 +233,82 @@ pub(super) fn has_foreign_evidence(
         .query_row(params![source, session_id], |row| row.get(0))?)
 }
 
+/// Repeats the check of a source that drops entries as it runs, just before
+/// its session is deleted. The app takes no lock of ours, so this narrows the
+/// time in which it can drop one unseen; it cannot close it.
+pub(super) struct Recheck<'a> {
+    roots: &'a ProviderRoots,
+    /// Its own connection, since the probe opens a snapshot and the caller is
+    /// inside a write transaction. That transaction blocks every other writer,
+    /// so this reads the rows it is about to delete. `None` when no target
+    /// needs the check.
+    reader: Option<Connection>,
+    probe: crate::ingest::hydrate::HydrationProbe,
+}
+
+impl<'a> Recheck<'a> {
+    /// Opens what the check needs up front, not under the write lock.
+    pub(super) fn new<'k>(
+        db_path: &std::path::Path,
+        roots: &'a ProviderRoots,
+        mut targets: impl Iterator<Item = &'k Key>,
+    ) -> anyhow::Result<Self> {
+        let mut probe = crate::ingest::hydrate::HydrationProbe::default();
+        let mut reader = None;
+        if targets.any(|key| drops_entries(key)) {
+            probe.scratch()?;
+            reader = Some(crate::store::open_db_readonly(db_path)?);
+        }
+        Ok(Self {
+            roots,
+            reader,
+            probe,
+        })
+    }
+
+    /// `false` only when the source lacks a stored entry or refuses the
+    /// session; a failing store or a cancelled run is an error.
+    pub(super) fn still_recoverable(&mut self, key: &Key) -> anyhow::Result<bool> {
+        let Some(reader) = self.reader.as_ref().filter(|_| drops_entries(key)) else {
+            return Ok(true);
+        };
+        #[cfg(test)]
+        before_recheck::run(key, reader);
+        let reads = self.probe.reads(reader, &key.0, &key.1, self.roots)?;
+        Ok(reads.is_some())
+    }
+}
+
+/// Whether the provider keeps a bounded tail and drops older entries.
+fn drops_entries((source, _): &Key) -> bool {
+    source == "grok-bot"
+}
+
+/// Lets a test act between two targets of one batch. While a hook is set, a
+/// batch has no time limit, so a slow machine cannot split it.
+#[cfg(test)]
+pub(super) mod before_recheck {
+    use super::{Connection, Key};
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&Key, &Connection)>;
+    thread_local! {static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };}
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        HOOK.with(|slot| *slot.borrow_mut() = hook);
+    }
+    pub(crate) fn is_set() -> bool {
+        HOOK.with(|slot| slot.borrow().is_some())
+    }
+    pub(super) fn run(key: &Key, reader: &Connection) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(key, reader);
+            }
+        });
+    }
+}
+
 /// Whether a local hydration reads a session's evidence back, answered by
 /// the snapshot hydration itself takes.
 pub(super) struct Recovery<'a> {

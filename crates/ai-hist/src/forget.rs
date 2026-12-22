@@ -9,7 +9,12 @@
 //! by a second heuristic; a session it would refuse, one with evidence from
 //! another connector, one a sweep indexed from transcripts hydration does
 //! not read, or a Grok Bot session with entries the app has since dropped from
-//! its bounded local tail is skipped unless the caller opts in.
+//! its bounded local tail is skipped unless the caller opts in. That tail is
+//! read again in the transaction that deletes the session.
+//!
+//! What comes back is what the source holds when it is read again, not what it
+//! held at the forget. The Grok Bot tail keeps moving, so an entry the app
+//! drops between a forget and the next capture of that bot is lost.
 //!
 //! A session is forgotten with the catalog-less delegated descendants reached
 //! from it without passing through a catalogued session (Claude subagents,
@@ -119,8 +124,13 @@ pub struct ForgetReport {
     pub sessions: u64,
     /// Sessions in scope holding evidence that were left as they were
     /// because a local hydration could not read it back: the transcript is gone (Claude Code
-    /// deletes old ones), the source has no local parser, or evidence came
-    /// from a remote connector or plugin intake.
+    /// deletes old ones), the source has no local parser, evidence came
+    /// from a remote connector or plugin intake, or the Grok Bot app's bounded
+    /// local tail no longer holds every entry stored for the session. Counts
+    /// whole sessions: one dropped entry keeps all of a session's evidence.
+    /// When it is not zero, tell the person that many sessions were kept
+    /// because they cannot be restored, and that
+    /// [`ForgetOptions::include_unrecoverable`] removes them for good.
     pub skipped_unrecoverable: u64,
     pub events: u64,
     pub tool_calls: u64,
@@ -225,6 +235,12 @@ impl SessionStore {
                 opts.include_unrecoverable,
             )
             .map_err(Error::query)?;
+            let mut recheck = recovery::Recheck::new(
+                self.db_path(),
+                self.roots(),
+                targets.iter().map(|target| &target.key),
+            )
+            .map_err(Error::query)?;
             let mut report = ForgetReport {
                 skipped_unrecoverable: skipped,
                 ..ForgetReport::default()
@@ -236,6 +252,7 @@ impl SessionStore {
                     &mut conn,
                     &mut pending,
                     opts.include_unrecoverable,
+                    &mut |key| recheck.still_recoverable(key),
                     &mut report,
                 )
                 .map_err(Error::query)?;
@@ -465,6 +482,7 @@ fn forget_batch<'a>(
     conn: &mut Connection,
     pending: &mut std::iter::Peekable<impl Iterator<Item = &'a Target>>,
     include_unrecoverable: bool,
+    still_recoverable: &mut dyn FnMut(&Key) -> anyhow::Result<bool>,
     report: &mut ForgetReport,
 ) -> anyhow::Result<()> {
     let Some(source) = pending.peek().map(|target| target.key.0.clone()) else {
@@ -488,7 +506,7 @@ fn forget_batch<'a>(
     let mut rows = 0;
     // A new source needs its own fence, acquired before the next transaction.
     while rows < BATCH_ROWS
-        && started.elapsed() < BATCH_TIME
+        && batch_time_left(started)
         && pending.peek().is_some_and(|target| target.key.0 == source)
     {
         let Some(target) = pending.next() else {
@@ -497,8 +515,11 @@ fn forget_batch<'a>(
         // Revalidate under IMMEDIATE: a remote connector or plugin intake does
         // not hold `SyncRunLock` and may have attached foreign evidence to this
         // session or to a catalogued ancestor after `plan()` ran or between
-        // earlier batches.
-        if !include_unrecoverable && target_has_foreign_evidence(&tx, target)? {
+        // earlier batches. A bounded source may have dropped entries since, or
+        // a hydration stored more of them.
+        if !include_unrecoverable
+            && (target_has_foreign_evidence(&tx, target)? || !still_recoverable(&target.key)?)
+        {
             if recovery::holds_evidence(&tx, &target.key)? {
                 report.skipped_unrecoverable += 1;
             }
@@ -525,6 +546,14 @@ fn forget_batch<'a>(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn batch_time_left(started: Instant) -> bool {
+    #[cfg(test)]
+    if recovery::before_recheck::is_set() {
+        return true;
+    }
+    started.elapsed() < BATCH_TIME
 }
 
 /// Whether `target` or any catalogued ancestor whose local recoverability it

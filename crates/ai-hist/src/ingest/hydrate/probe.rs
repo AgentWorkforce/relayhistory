@@ -41,6 +41,20 @@ impl HydrationProbe {
             scope: SessionScope::Local,
             include_related: true,
         };
+        // Grok Bot replicas are JSON, so an SQLite error is this store failing,
+        // not hydration refusing the session.
+        let store_failed = |error: &anyhow::Error| {
+            source == "grok-bot" && error.chain().any(|cause| cause.is::<rusqlite::Error>())
+        };
+        if source == "grok-bot" {
+            if let Err(error) = catalog_target(conn, &options) {
+                return if store_failed(&error) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                };
+            }
+        }
         let Some(target) = observed_target(conn, &options)? else {
             return Ok(None);
         };
@@ -71,7 +85,8 @@ impl HydrationProbe {
             Err(error)
                 if error
                     .chain()
-                    .any(|cause| cause.is::<crate::ingest::CaptureCancelled>()) =>
+                    .any(|cause| cause.is::<crate::ingest::CaptureCancelled>())
+                    || store_failed(&error) =>
             {
                 return Err(error)
             }
@@ -95,6 +110,18 @@ impl HydrationProbe {
         Ok(Some(reads))
     }
 
+    /// The store the Grok Bot check writes to, created on first use.
+    pub(crate) fn scratch(&mut self) -> Result<&Connection> {
+        Ok(match &mut self.scratch {
+            Some(scratch) => scratch,
+            empty => {
+                let scratch = Connection::open_in_memory()?;
+                crate::store::init_db(&scratch)?;
+                empty.insert(scratch)
+            }
+        })
+    }
+
     /// The Grok Bot app keeps only a bounded tail, so hydration accepts a
     /// replica that has dropped entries the store still holds. One the writer
     /// refuses restores nothing.
@@ -107,14 +134,7 @@ impl HydrationProbe {
         let Some(path) = acquired.read_paths.first() else {
             return Ok(false);
         };
-        let scratch = match &mut self.scratch {
-            Some(scratch) => scratch,
-            empty => {
-                let scratch = Connection::open_in_memory()?;
-                crate::store::init_db(&scratch)?;
-                empty.insert(scratch)
-            }
-        };
+        let scratch = self.scratch()?;
         crate::providers::grok_bot::recovery::restores(conn, scratch, session_id, acquired, path)
     }
 

@@ -790,7 +790,12 @@ if report.sessions > 0 {
   indexes all of them, hydration only the catalogued one). The Grok Bot app
   keeps only a bounded tail of each transcript, so a Grok Bot session is
   forgotten only while that tail still holds every entry stored for it, checked
-  when the call starts. A catalog-less
+  when the call starts and again just before the session is deleted. The app
+  takes no lock of this store, so the second check narrows the time in which it
+  can drop an entry unseen but cannot close it. The tail keeps moving
+  afterwards: an entry the app drops before the bot is next
+  captured is lost, so hydrate a Grok Bot session soon after forgetting it if
+  its history matters. A catalog-less
   child is forgotten only when one catalogued ancestor that passes the same
   test -- its nearest, through any catalog-less intermediaries -- reads every
   transcript its relationships name for it, the child's own, not an
@@ -838,7 +843,11 @@ if report.sessions > 0 {
   included: forgetting suits an embedder that discovers the catalog and
   hydrates only the sessions it keeps.
 - `ForgetReport` counts the sessions and rows removed and the sessions
-  skipped, and reports `reclaimable_bytes` (the freelist) and `db_bytes`.
+  skipped, and reports `reclaimable_bytes` (the freelist) and `db_bytes`. A
+  session named explicitly is skipped by the same rule, so when
+  `skipped_unrecoverable` is not zero, tell the person, for example: "2
+  sessions were kept because they cannot be restored. Forget them with
+  `include_unrecoverable` to remove them for good."
 
 Freed pages stay in the file for later writes to reuse, and the full-text
 index keeps its delete markers until its segments merge. `compact(CompactOptions

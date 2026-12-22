@@ -5,7 +5,8 @@ mod grok_bot_fixture;
 
 use ai_hist::{
     DiscoveryOptions, ForgetOptions, ForgetReport, ForgetScope, HydrateOptions, ProviderRoots,
-    SessionEvidence, SessionQuery, SessionRef, SessionStore, Source, StoreOptions, SyncOptions,
+    SessionEvidence, SessionQuery, SessionRef, SessionStore, Source, StopToken, StoreOptions,
+    SyncOptions,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -122,7 +123,8 @@ fn a_session_with_entries_the_app_dropped_is_kept_and_reported() {
     let report = store
         .forget_evidence(ForgetScope::AllExcept(vec![]), ForgetOptions::default())
         .unwrap();
-    assert!(report.skipped_unrecoverable >= 1);
+    // The fixture's two other bots still have everything in their tails.
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (2, 1));
     assert_eq!(texts(&store), held);
 
     let report = forget(&store, ForgetOptions::default().include_unrecoverable(true));
@@ -201,9 +203,29 @@ fn a_replica_the_writer_refuses_is_skipped_and_other_sessions_proceed() {
         .find(|row| row.source == Source::Codex)
         .unwrap();
     assert_eq!(codex.discovery_state, ai_hist::DiscoveryState::Shallow);
-    assert!(report.sessions >= 1);
+    // The Codex session goes; this bot and the two whose files are gone stay.
+    assert_eq!((report.sessions, report.skipped_unrecoverable), (1, 3));
     assert_eq!(
         forget(&store, ForgetOptions::default()).skipped_unrecoverable,
         1
     );
+}
+
+#[test]
+fn a_cancelled_forget_deletes_nothing_and_is_not_a_skip() {
+    let home = tempfile::tempdir().unwrap();
+    grok_bot_fixture::stage(home.path());
+    let store = open(home.path());
+    capture(&store);
+    let held = (texts(&store), marker_kinds(&store));
+    let stop = StopToken::new();
+    stop.stop();
+    let error = store
+        .forget_evidence(
+            ForgetScope::Sessions(vec![bot()]),
+            ForgetOptions::default().stop(stop),
+        )
+        .unwrap_err();
+    assert!(matches!(error, ai_hist::Error::Cancelled(_)), "{error}");
+    assert_eq!((texts(&store), marker_kinds(&store)), held);
 }

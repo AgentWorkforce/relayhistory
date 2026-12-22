@@ -8,7 +8,8 @@ use std::collections::HashSet;
 /// Whether hydrating from `replica` writes back every event and marker stored
 /// for `session_id`. The adapter's own writer answers, on `scratch`, an empty
 /// store whose transaction is rolled back, so the row ids are never derived a
-/// second way. A replica the writer refuses restores nothing; a store that
+/// second way. A row counts only when it is written to the same session: entry
+/// ids repeat across sessions. A replica the writer refuses restores nothing; a store that
 /// fails, or a cancelled run, is an error. Window markers are left out: they
 /// describe a capture, not an entry, and the next capture records its own.
 pub(crate) fn restores(
@@ -20,7 +21,8 @@ pub(crate) fn restores(
 ) -> Result<bool> {
     let tx = crate::store::immediate_transaction(scratch)?;
     if let Err(error) = normalize::write(&tx, &replica.payload, path) {
-        tx.rollback()?;
+        // Dropping rolls back without hiding `error` behind a failed rollback.
+        drop(tx);
         let refused = !error.chain().any(|cause| {
             cause.is::<rusqlite::Error>() || cause.is::<crate::ingest::CaptureCancelled>()
         });
@@ -36,20 +38,22 @@ pub(crate) fn restores(
 const ONE_SESSION: &str = "source=?1 AND session_id=?2";
 
 /// The ids of the stored events and entry markers in `scope`, each with its
-/// table.
+/// table and session.
 fn stored_ids(scope: &str) -> String {
     format!(
-        "SELECT 0, event_uid FROM session_events WHERE {scope} \
+        "SELECT 0, session_id, event_uid FROM session_events WHERE {scope} \
          UNION ALL \
-         SELECT 1, marker_uid FROM session_markers WHERE {scope} \
+         SELECT 1, session_id, marker_uid FROM session_markers WHERE {scope} \
            AND kind NOT IN ('truncated_tail','lost_tail')"
     )
 }
 
-fn ids(conn: &Connection, sql: &str, scope: &[&str]) -> Result<HashSet<(bool, String)>> {
+type RowId = (bool, String, String);
+
+fn ids(conn: &Connection, sql: &str, scope: &[&str]) -> Result<HashSet<RowId>> {
     let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(scope), |row| {
-        Ok((row.get(0)?, row.get(1)?))
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -92,6 +96,16 @@ mod tests {
         assert!(!check("b", "later"));
         assert!(check("b", "tbs0"));
         assert_eq!(events(&live), 2);
+    }
+
+    #[test]
+    fn a_row_written_to_another_session_does_not_vouch() {
+        let (live, scratch) = (store(), store());
+        let path = Path::new("bot.blob");
+        normalize::write(&live, &replica("a", "tbs0").payload, path).unwrap();
+        // The same entry id, which this replica writes to "b".
+        let other = replica("b", "tbs0");
+        assert!(!restores(&live, &scratch, "a", &other, path).unwrap());
     }
 
     #[test]
