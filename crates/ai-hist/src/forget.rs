@@ -88,7 +88,9 @@ pub struct ForgetOptions {
     #[serde(skip)]
     pub stop: Option<StopToken>,
     /// Also forget sessions whose evidence a local hydration cannot read back
-    /// (see [`ForgetReport::skipped_unrecoverable`]). That evidence is lost.
+    /// (see [`ForgetReport::skipped_unrecoverable`]). Their catalog rows stay
+    /// and a later sync can capture what the source still has, but entries
+    /// hydration cannot read back may be lost.
     pub include_unrecoverable: bool,
 }
 
@@ -129,8 +131,9 @@ pub struct ForgetReport {
     /// local tail no longer holds every entry stored for the session. Counts
     /// whole sessions: one dropped entry keeps all of a session's evidence.
     /// When it is not zero, tell the person that many sessions were kept
-    /// because they cannot be restored, and that
-    /// [`ForgetOptions::include_unrecoverable`] removes them for good.
+    /// because their local evidence cannot be fully restored, and that
+    /// [`ForgetOptions::include_unrecoverable`] removes that local evidence,
+    /// which may lose entries.
     pub skipped_unrecoverable: u64,
     pub events: u64,
     pub tool_calls: u64,
@@ -235,12 +238,11 @@ impl SessionStore {
                 opts.include_unrecoverable,
             )
             .map_err(Error::query)?;
-            let mut recheck = recovery::Recheck::new(
-                self.db_path(),
-                self.roots(),
-                targets.iter().map(|target| &target.key),
-            )
-            .map_err(Error::query)?;
+            // Opting in to lose evidence skips the check, and what it opens.
+            let rechecked = targets.iter().filter(|_| !opts.include_unrecoverable);
+            let mut recheck =
+                recovery::Recheck::new(&conn, self.roots(), rechecked.map(|target| &target.key))
+                    .map_err(Error::query)?;
             let mut report = ForgetReport {
                 skipped_unrecoverable: skipped,
                 ..ForgetReport::default()

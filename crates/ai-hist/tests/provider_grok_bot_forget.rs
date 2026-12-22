@@ -4,9 +4,9 @@
 mod grok_bot_fixture;
 
 use ai_hist::{
-    DiscoveryOptions, ForgetOptions, ForgetReport, ForgetScope, HydrateOptions, ProviderRoots,
-    SessionEvidence, SessionQuery, SessionRef, SessionStore, Source, StopToken, StoreOptions,
-    SyncOptions,
+    DiscoveryOptions, ForgetOptions, ForgetReport, ForgetScope, HydrateOptions, Marker,
+    ProviderRoots, SessionEvidence, SessionQuery, SessionRef, SessionStore, Source, StopToken,
+    StoreOptions, SyncOptions,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -74,9 +74,15 @@ fn texts(store: &SessionStore) -> Vec<String> {
         .collect()
 }
 
+/// Whole records, so a changed id or payload shows, in a stable order.
+fn markers(store: &SessionStore) -> Vec<Marker> {
+    let mut markers = evidence(store).markers;
+    markers.sort_by(|a, b| a.marker_uid.cmp(&b.marker_uid));
+    markers
+}
+
 fn marker_kinds(store: &SessionStore) -> Vec<String> {
-    let mut kinds: Vec<_> = evidence(store)
-        .markers
+    let mut kinds: Vec<_> = markers(store)
         .into_iter()
         .map(|marker| marker.kind)
         .collect();
@@ -91,14 +97,14 @@ fn forget(store: &SessionStore, options: ForgetOptions) -> ForgetReport {
 }
 
 fn assert_forgotten_and_restored(store: &SessionStore) {
-    let (before, markers) = (texts(store), marker_kinds(store));
+    let (before, marked) = (texts(store), markers(store));
     assert!(!before.is_empty());
     let report = forget(store, ForgetOptions::default());
     assert_eq!((report.sessions, report.skipped_unrecoverable), (1, 0));
     assert!(texts(store).is_empty());
     store.hydrate(&bot(), HydrateOptions::default()).unwrap();
     assert_eq!(texts(store), before);
-    assert_eq!(marker_kinds(store), markers);
+    assert_eq!(markers(store), marked);
 }
 
 #[test]
@@ -181,7 +187,7 @@ fn a_replica_the_writer_refuses_is_skipped_and_other_sessions_proceed() {
     .unwrap();
     let store = open(home.path());
     capture(&store);
-    let held = (texts(&store), marker_kinds(&store));
+    let held = (texts(&store), markers(&store));
     assert!(!held.0.is_empty() && !held.1.is_empty());
     // The app clears the chat and its roster: the replica still parses, but
     // the writer finds no time in it.
@@ -196,7 +202,7 @@ fn a_replica_the_writer_refuses_is_skipped_and_other_sessions_proceed() {
     let report = store
         .forget_evidence(ForgetScope::AllExcept(vec![]), ForgetOptions::default())
         .unwrap();
-    assert_eq!((texts(&store), marker_kinds(&store)), held);
+    assert_eq!((texts(&store), markers(&store)), held);
     let codex = store
         .sessions(ai_hist::CatalogQuery::default())
         .map(Result::unwrap)
@@ -217,7 +223,7 @@ fn a_cancelled_forget_deletes_nothing_and_is_not_a_skip() {
     grok_bot_fixture::stage(home.path());
     let store = open(home.path());
     capture(&store);
-    let held = (texts(&store), marker_kinds(&store));
+    let held = (texts(&store), markers(&store));
     let stop = StopToken::new();
     stop.stop();
     let error = store
@@ -227,5 +233,74 @@ fn a_cancelled_forget_deletes_nothing_and_is_not_a_skip() {
         )
         .unwrap_err();
     assert!(matches!(error, ai_hist::Error::Cancelled(_)), "{error}");
-    assert_eq!((texts(&store), marker_kinds(&store)), held);
+    assert_eq!((texts(&store), markers(&store)), held);
+}
+
+/// The URI is relative, so the test runs again in a child whose directory is
+/// the store's.
+#[test]
+fn a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions() {
+    const CHILD: &str = "AI_HIST_FORGET_URI_CHILD";
+    let Some(path) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        write_window(&path, json!([message("tbs0", 0), message("b", 1)]), None);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_store_opened_with_a_writable_uri_forgets_grok_bot_sessions",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let home = std::env::current_dir().unwrap();
+    // Reads need a store opened by path: they refuse a writable URI.
+    let store = open(&home);
+    capture(&store);
+    let held = texts(&store);
+    assert!(!held.is_empty());
+    let addressed = |db: &str| {
+        let roots = ProviderRoots::from_home(home.clone(), home.join("opencode.db"));
+        SessionStore::open(StoreOptions::default().db_path(db).roots(roots)).unwrap()
+    };
+    let addresses = [
+        "forget.db",
+        "file:forget.db?mode=rw",
+        "file:forget.db?mode=rwc",
+    ];
+    for db in addresses {
+        for include in [false, true] {
+            let options = ForgetOptions::default().include_unrecoverable(include);
+            let report = forget(&addressed(db), options);
+            let counts = (report.sessions, report.skipped_unrecoverable);
+            assert_eq!(counts, (1, 0), "{db} {include}");
+            assert!(texts(&store).is_empty());
+            store.hydrate(&bot(), HydrateOptions::default()).unwrap();
+            assert_eq!(texts(&store), held);
+        }
+    }
+    // Entries the app has dropped are still kept, however the store is named.
+    write_window(
+        Path::new(&path),
+        json!([message("b", 1), message("c", 2)]),
+        Some(0),
+    );
+    capture(&store);
+    let held = texts(&store);
+    for db in addresses {
+        let report = forget(&addressed(db), ForgetOptions::default());
+        let counts = (report.sessions, report.skipped_unrecoverable);
+        assert_eq!(counts, (0, 1), "{db}");
+        assert_eq!(texts(&store), held);
+    }
 }

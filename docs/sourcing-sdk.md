@@ -802,8 +802,9 @@ if report.sessions > 0 {
   intermediary's. Everything else is
   **unrecoverable**: left exactly as it was, never treated as a kept parent,
   and counted in `ForgetReport::skipped_unrecoverable` when it holds evidence.
-  `include_unrecoverable: true` forgets it anyway, and that evidence is then
-  lost.
+  `include_unrecoverable: true` forgets it anyway: its catalog row stays and a
+  later `sync` can capture what its source still has, but entries hydration
+  cannot read back may be lost.
 - Removed: `session_events` and their full-text rows, `tool_calls`,
   `file_edits`, `session_markers`, `observation_evidence`, both hydration
   checkpoint tables, the transcript cursors of the session's transcript, its
@@ -846,8 +847,9 @@ if report.sessions > 0 {
   skipped, and reports `reclaimable_bytes` (the freelist) and `db_bytes`. A
   session named explicitly is skipped by the same rule, so when
   `skipped_unrecoverable` is not zero, tell the person, for example: "2
-  sessions were kept because they cannot be restored. Forget them with
-  `include_unrecoverable` to remove them for good."
+  sessions were kept because their local evidence cannot be fully restored.
+  Forget them with `include_unrecoverable` to remove that local evidence;
+  entries their source no longer has may be lost."
 
 Freed pages stay in the file for later writes to reuse, and the full-text
 index keeps its delete markers until its segments merge. `compact(CompactOptions

@@ -248,8 +248,13 @@ pub(super) struct Recheck<'a> {
 
 impl<'a> Recheck<'a> {
     /// Opens what the check needs up front, not under the write lock.
+    ///
+    /// The reader opens the file `conn` resolved to, never the configured
+    /// path: that may be a URI whose `mode=rw` SQLite refuses to open
+    /// read-only. Probing on the deleting transaction itself would nest the
+    /// snapshot the probe opens and rolls back.
     pub(super) fn new<'k>(
-        db_path: &std::path::Path,
+        conn: &Connection,
         roots: &'a ProviderRoots,
         mut targets: impl Iterator<Item = &'k Key>,
     ) -> anyhow::Result<Self> {
@@ -257,7 +262,11 @@ impl<'a> Recheck<'a> {
         let mut reader = None;
         if targets.any(drops_entries) {
             probe.scratch()?;
-            reader = Some(crate::store::open_db_readonly(db_path)?);
+            let file = conn
+                .path()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("the history database is not a file"))?;
+            reader = Some(crate::store::open_db_readonly(std::path::Path::new(file))?);
         }
         Ok(Self {
             roots,
