@@ -568,7 +568,9 @@ session per bot never ends. An entry the store already holds, in any session
 of the bot, is written to that session again whichever way the switch has
 moved, so a later update to it (a widget answered after capture) lands with
 it. Entries of a session whose evidence was forgotten go back to that session,
-matched by the activity window its catalog row keeps. With the switch off, a
+matched by the activity window its catalog row keeps. A forgotten session
+that held neither a user prompt nor an assistant reply cannot be told from one
+discovery only listed, so its entries go where the switch says. With the switch off, a
 bot that has week sessions sends only entries no session owns to the per-bot
 session. A capture writes only the sessions its
 entries go to, and the window and lost-tail markers go with the window's

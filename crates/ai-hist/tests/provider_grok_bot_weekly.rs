@@ -860,14 +860,6 @@ fn discovery_dates_a_session_only_from_an_entry_it_owns() {
     weekly(true);
     let home = tempfile::tempdir().unwrap();
     let path = grok_bot_fixture::stage(home.path());
-    let start = |store: &SessionStore, id: &str| {
-        store
-            .sessions(CatalogQuery::default())
-            .map(Result::unwrap)
-            .find(|row| row.session_id == id)
-            .unwrap()
-            .first_activity_ms
-    };
     let sunday = text("tbs0", "user", "W53.", W53);
     let monday = text("t1", "user", "Per bot.", W01);
     write_replica(&path, json!([sunday]), None);
@@ -890,5 +882,48 @@ fn discovery_dates_a_session_only_from_an_entry_it_owns() {
     discover(&store);
     assert_eq!(start(&store, &week("2027-W01")), Some(W01 + 1_000));
     assert_eq!(start(&store, BOT), Some(W01));
+    weekly(false);
+}
+
+fn start(store: &SessionStore, id: &str) -> Option<i64> {
+    store
+        .sessions(CatalogQuery::default())
+        .map(Result::unwrap)
+        .find(|row| row.session_id == id)
+        .unwrap()
+        .first_activity_ms
+}
+
+#[test]
+fn a_call_longer_than_the_discovery_head_still_dates_its_own_week_only() {
+    let _guard = exclusive();
+    weekly(true);
+    let turns: Vec<Value> = (0..400)
+        .map(|n| json!({"speaker":"user","text":"A long invented call turn.","atMs":W01 + n}))
+        .collect();
+    let turns = json!(turns).to_string();
+    for (call_ts, expected) in [(W01, Some(W01)), (W53, None)] {
+        let home = tempfile::tempdir().unwrap();
+        let path = grok_bot_fixture::stage(home.path());
+        write_replica(
+            &path,
+            json!([
+                {"kind":"voice-call","id":"tbs0","timestampMs":call_ts},
+                text("t1", "user", "Short.", W01 + 60_000)
+            ]),
+            None,
+        );
+        // The app writes a call's header before its body; `json!` sorts keys.
+        let replica = std::fs::read_to_string(&path).unwrap();
+        let header = json!({"kind":"voice-call","id":"tbs0","timestampMs":call_ts}).to_string();
+        assert!(replica.contains(&header));
+        let call = format!(
+            r#"{{"kind":"voice-call","id":"tbs0","timestampMs":{call_ts},"conversation":{{"turns":{turns}}}}}"#
+        );
+        std::fs::write(&path, replica.replace(&header, &call)).unwrap();
+        let store = open(home.path());
+        discover(&store);
+        assert_eq!(start(&store, &week("2027-W01")), expected);
+    }
     weekly(false);
 }
