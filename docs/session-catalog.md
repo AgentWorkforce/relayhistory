@@ -604,9 +604,11 @@ not listed if it cannot be. Earlier weeks appear once a sync or hydration writes
 them. A week id hydrates through its bot's file, a week's profile is its
 bot's, and a sync re-reads the bot's file when any of its sessions needs
 repair. The switch is part of the discovery and sweep stamps, so changing it
-re-reads each bot once. With the switch off, a week
-hydrates only if it holds entries afterwards, already stored or restored from
-the window. Hydrating one week writes every session
+re-reads each bot once. Whichever way the
+switch is set, a session of the bot hydrates only if it holds entries
+afterwards, already stored or restored from the window; otherwise hydration
+fails with `GROK_BOT_WEEK_NOT_STORED`, writes nothing and leaves it `shallow`.
+Hydrating one week writes every session
 the window's entries belong to, so a hydration that overlaps a
 `forget_evidence` of another week can write that week's evidence back.
 
