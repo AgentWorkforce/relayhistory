@@ -237,10 +237,24 @@ impl ShallowSessionProvider for Provider {
                 .and_then(|entry| entry["timestampMs"].as_i64())
                 .or_else(|| format::number_hint(last, "timestampMs")),
         )?;
+        // With several sessions the window's head may be another one's entry:
+        // it dates the listed session only when it belongs there, else full
+        // capture sets the start.
+        let split = listed != sid
+            || match conn {
+                Some(conn) => weekly_write::has_weeks(conn, &sid)?,
+                None => false,
+            };
+        if split {
+            let head_entry = format::first_entry(&head);
+            let head_ts = head_entry
+                .as_ref()
+                .and_then(|entry| entry["timestampMs"].as_i64());
+            let head_id = head_entry.as_ref().and_then(|entry| entry["id"].as_str());
+            let head_session = weekly_write::listed_session(conn, &sid, head_id, head_ts)?;
+            first_activity_ms = head_ts.filter(|_| head_session == listed);
+        }
         if let Some(week) = weekly::week_in(&sid, &listed) {
-            if first_activity_ms.and_then(weekly::week_of).as_deref() != Some(week) {
-                first_activity_ms = None;
-            }
             title = title.map(|name| format!("{name} · {week}"));
         }
         Ok(Some(ShallowSession {

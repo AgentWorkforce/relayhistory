@@ -761,3 +761,134 @@ fn a_week_listed_but_never_written_takes_no_pin_and_no_place_in_the_chain() {
     );
     weekly(false);
 }
+
+fn forget(store: &SessionStore, id: &str) {
+    store
+        .forget_evidence(
+            ForgetScope::Sessions(vec![SessionRef::id(Source::GrokBot, id)]),
+            ForgetOptions::default(),
+        )
+        .unwrap();
+    assert!(texts(&evidence(store, id)).is_empty());
+}
+
+#[test]
+fn a_week_forgotten_before_switching_off_is_restored_to_its_week() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(
+        &path,
+        json!([
+            text("tbs0", "user", "W53.", W53),
+            text("t1", "user", "W01.", W01)
+        ]),
+        None,
+    );
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    let (w53, w01) = (week("2026-W53"), week("2027-W01"));
+    // The older week, then the one the tail is in.
+    for forgotten in [&w53, &w01] {
+        weekly(true);
+        forget(&store, forgotten);
+        weekly(false);
+        discover(&store);
+        sync(&store);
+        assert_eq!(ids(&store), [w53.clone(), w01.clone()]);
+        weekly(true);
+        sync(&store);
+        assert_eq!(ids(&store), [w53.clone(), w01.clone()]);
+        assert_eq!(texts(&evidence(&store, &w53)), ["W53."]);
+        assert_eq!(texts(&evidence(&store, &w01)), ["W01."]);
+    }
+    weekly(false);
+}
+
+#[test]
+fn a_per_bot_session_forgotten_before_switching_on_is_restored_whole() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let before = [
+        text("tbs0", "user", "W53.", W53),
+        text("t1", "user", "W01.", W01),
+    ];
+    write_replica(&path, json!(before), None);
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    forget(&store, BOT);
+    weekly(true);
+    let [first, second] = before;
+    write_replica(
+        &path,
+        json!([first, second, text("t2", "user", "After.", W01 + 1_000)]),
+        None,
+    );
+    discover(&store);
+    sync(&store);
+    let w01 = week("2027-W01");
+    assert_eq!(ids(&store), [BOT.to_owned(), w01.clone()]);
+    assert_eq!(texts(&evidence(&store, BOT)), ["W53.", "W01."]);
+    assert_eq!(texts(&evidence(&store, &w01)), ["After."]);
+    weekly(false);
+}
+
+#[test]
+fn a_per_bot_session_listed_but_never_written_does_not_take_weekly_entries() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    write_replica(&path, json!([text("tbs0", "user", "W53.", W53)]), None);
+    let store = open(home.path());
+    discover(&store);
+    weekly(true);
+    sync(&store);
+    assert_eq!(texts(&evidence(&store, &week("2026-W53"))), ["W53."]);
+    assert!(texts(&evidence(&store, BOT)).is_empty());
+    weekly(false);
+}
+
+#[test]
+fn discovery_dates_a_session_only_from_an_entry_it_owns() {
+    let _guard = exclusive();
+    weekly(true);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let start = |store: &SessionStore, id: &str| {
+        store
+            .sessions(CatalogQuery::default())
+            .map(Result::unwrap)
+            .find(|row| row.session_id == id)
+            .unwrap()
+            .first_activity_ms
+    };
+    let sunday = text("tbs0", "user", "W53.", W53);
+    let monday = text("t1", "user", "Per bot.", W01);
+    write_replica(&path, json!([sunday]), None);
+    let store = open(home.path());
+    discover(&store);
+    sync(&store);
+    weekly(false);
+    write_replica(&path, json!([sunday, monday]), None);
+    discover(&store);
+    sync(&store);
+    assert_eq!(start(&store, BOT), Some(W01));
+    weekly(true);
+    discover(&store);
+    assert_eq!(start(&store, BOT), Some(W01));
+    // The per-bot session's entry heads the window of a later week entry.
+    let tuesday = text("t2", "user", "Week.", W01 + 1_000);
+    write_replica(&path, json!([monday, tuesday]), Some(W53));
+    discover(&store);
+    sync(&store);
+    discover(&store);
+    assert_eq!(start(&store, &week("2027-W01")), Some(W01 + 1_000));
+    assert_eq!(start(&store, BOT), Some(W01));
+    weekly(false);
+}
