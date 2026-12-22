@@ -1378,3 +1378,46 @@ fn an_empty_per_bot_session_whose_tail_belongs_to_weeks_does_not_count_as_hydrat
     hydrate(&store, BOT).unwrap();
     assert_eq!(texts(&evidence(&store, BOT)), ["W53."]);
 }
+
+#[test]
+fn a_frozen_per_bot_session_is_kept_while_a_week_in_the_tail_is_forgotten() {
+    let _guard = exclusive();
+    weekly(false);
+    let home = tempfile::tempdir().unwrap();
+    let path = grok_bot_fixture::stage(home.path());
+    let first = text("tbs0", "user", "Before.", W53);
+    write_replica(&path, json!([first]), None);
+    let store = open(home.path());
+    sync(&store);
+    weekly(true);
+    write_replica(
+        &path,
+        json!([first, text("t2", "user", "After.", W01)]),
+        None,
+    );
+    sync(&store);
+    let w01 = week("2027-W01");
+    assert_eq!(ids(&store), [BOT.to_owned(), w01.clone()]);
+    let forget = |id: &str| {
+        let report = store
+            .forget_evidence(
+                ForgetScope::Sessions(vec![SessionRef::id(Source::GrokBot, id)]),
+                ForgetOptions::default(),
+            )
+            .unwrap();
+        let held = texts(&evidence(&store, id));
+        println!(
+            "COMPARE {id}: forgot={} skipped={} retained={held:?}",
+            report.sessions, report.skipped_unrecoverable
+        );
+        (report.sessions, report.skipped_unrecoverable, held.len())
+    };
+    // The populated week first, then the session frozen at the switch.
+    assert_eq!(forget(&w01), (1, 0, 0));
+    hydrate(&store, &w01).unwrap();
+    assert_eq!(texts(&evidence(&store, &w01)), ["After."]);
+    assert_eq!(forget(BOT), (0, 1, 1));
+    weekly(false);
+    assert_eq!(forget(BOT).1, 0);
+    weekly(false);
+}
