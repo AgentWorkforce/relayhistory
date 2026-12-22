@@ -360,13 +360,12 @@ fn acquire(
     context: &AcquisitionContext<'_>,
 ) -> Result<AcquiredSession> {
     let snapshot = snapshot(path, context)?;
-    // In weekly mode a week session hydrates through its bot's file, which
-    // writes every week the window holds.
+    // A week session hydrates through its bot's file, which writes every
+    // session the window's entries belong to. `ingest` checks the week.
     let bot = snapshot.payload["session_id"].as_str();
     let requested = options.session_id.as_str();
     anyhow::ensure!(
-        bot == Some(requested)
-            || (snapshot.payload["weekly"] == true && bot == Some(weekly::bot_of(requested))),
+        bot == Some(requested) || bot == Some(weekly::bot_of(requested)),
         "SESSION_SOURCE_MISMATCH: Grok Bot native identity changed"
     );
     Ok(snapshot)
@@ -376,6 +375,16 @@ fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
     let snapshot = ctx
         .provider_session
         .context("Grok Bot acquisition snapshot missing")?;
+    // With the switch off no capture creates a week, so only one the store
+    // already lists can be hydrated.
+    let bot = format::string(&snapshot.payload, "session_id")?;
+    let requested = &ctx.options.session_id;
+    anyhow::ensure!(
+        requested == bot
+            || snapshot.payload["weekly"] == true
+            || weekly_write::bot_sessions(ctx.conn, bot)?.contains(requested),
+        "GROK_BOT_WEEK_NOT_STORED: weekly sessions are off and this week is not in the store"
+    );
     normalize::write(
         ctx.conn,
         &snapshot.payload,

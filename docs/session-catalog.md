@@ -569,11 +569,12 @@ of the bot, is written to that session again whichever way the switch has
 moved, so a later update to it (a widget answered after capture) lands with
 it. Entries of a session whose evidence was forgotten go back to that session,
 matched by the activity window its catalog row keeps. A forgotten session
-that held neither a user prompt nor an assistant reply cannot be told from one
-discovery only listed, so its entries go where the switch says. So do entries
-missing from the first capture after the forget that appear in a later one. With the switch off, a
-bot that has week sessions sends only entries no session owns to the per-bot
-session. A capture writes only the sessions its
+with no user prompt, assistant reply or continuation edge cannot be told from
+one discovery only listed, so its entries go where the switch says. So do
+entries missing from the first capture after the forget that appear in a later
+one. With the switch off, a bot that has week sessions sends only entries no
+session owns to the per-bot session; with it on, so does an entry whose time
+has no ISO week (outside years 1-9999). A capture writes only the sessions its
 entries go to, and the window and lost-tail markers go with the window's
 first entry; the lost-tail check reads every session of the bot. The per-bot
 session from before the switch is never re-split: the app keeps only a tail,
@@ -584,8 +585,10 @@ Each week has one `continuation` relationship (evidence kind
 week, else the per-bot session when that starts no later. Its time and
 evidence are the week's earliest stored entry. Whenever a capture writes a
 week, the edges into it and into the next later week are recomputed, so a
-week written late takes its place in the chain. Only sessions that hold an
-entry are links: a week discovery listed but never wrote is not. The roster's
+week written late takes its place in the chain. A forgotten week
+stays a link; a week discovery listed but never wrote is not one. A per-bot
+session first created after the switch went off, later than the bot's weeks,
+gets no edge from the last week. The roster's
 `pinned` goes to the session holding the bot's newest entry, and every other
 session of the bot is recorded as not pinned. A replica file is refused when
 any session of its bot is bound to another replica file that still exists,
@@ -599,7 +602,10 @@ not listed if it cannot be. Earlier weeks appear once a sync or hydration writes
 them. A week id hydrates through its bot's file, a week's profile is its
 bot's, and a sync re-reads the bot's file when any of its sessions needs
 repair. The switch is part of the discovery and sweep stamps, so changing it
-re-reads each bot once. With the switch off, a week id does not hydrate.
+re-reads each bot once. With the switch off, only a
+week the store already lists hydrates. Hydrating one week writes every session
+the window's entries belong to, so a hydration that overlaps a
+`forget_evidence` of another week can write that week's evidence back.
 
 Shallow discovery reads the companion roster in the replica's own account
 slot for its bot name. The roster participates in the change stamp, so a
