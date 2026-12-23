@@ -145,6 +145,11 @@ const REGISTRATIONS: &[Registration] = &[
         metadata: claude_cowork::METADATA,
         adapter: claude_cowork::ADAPTER,
     },
+    Registration {
+        id: "aside",
+        metadata: aside::METADATA,
+        adapter: aside::ADAPTER,
+    },
     #[cfg(test)]
     Registration {
         id: "test-fixture",

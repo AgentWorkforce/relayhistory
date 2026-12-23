@@ -1095,6 +1095,7 @@ handle.
 | Source | history | session_event | tool_call | file_edit | relationship | usage accounting |
 | --- | --- | --- | --- | --- | --- | --- |
 | antigravity | ✓ | ✓ | — | — | ✓ | none |
+| aside | ✓ | ✓ | ✓ | — | — | per-message |
 | capy | — | — | — | — | — | none |
 | claude | ✓ | ✓ | ✓ | ✓ | ✓ | per-message |
 | claude-cowork | ✓ | ✓ | ✓ | — | — | none |

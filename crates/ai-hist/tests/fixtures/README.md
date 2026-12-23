@@ -399,4 +399,5 @@ source without deciding which one fails the test.
 | openclaw/agent23 | OpenClaw 2026.9.6 writer, agent schema 23: writer-compressed zstd rows, the transcript layout schema 24 keeps. |
 | openclaw/legacy-jsonl | OpenClaw 2026.7.35 writer, the pre-database store: per-agent `sessions/sessions.json` index (label, chat type, channel, model, absolute `sessionFile`) beside Pi v3 JSONL transcripts, for main and ops agents; same synthetic turns as agent24. |
 | claude-cowork/local | Synthetic desktop manifest with distinct local and CLI IDs, account fields and control records. |
+| aside/bayside-v1 | Synthetic Aside 2.26 bayside.sqlite (native DDL, synthetic rows): session metadata and site-skill custom events, a user input, tool call/result with usage, turn lifecycle, a deleted tombstone task and a message-less child stream. |
 <!-- END GENERATED PROVIDER FIXTURES -->
