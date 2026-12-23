@@ -19,18 +19,29 @@ pub(super) fn resolve_with(
     use_env: bool,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> ResolvedProviderRoots {
-    let default_root = home.join(".aside").join("u");
+    let default_home = home.join(".aside");
+    let default_root = default_home.join("u");
     let scan = use_env
         .then(|| env(HOME_OVERRIDE))
         .flatten()
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        // Another spelling of the default home (a symlink, or different case
+        // on a case-insensitive volume) keeps the default root and its IDs.
+        .filter(|aside_home| !same_directory(aside_home, &default_home))
         .map_or_else(|| default_root.clone(), |aside_home| aside_home.join("u"));
     let enabled = use_env && env(OPT_IN).as_deref() == Some(std::ffi::OsStr::new("1"));
     ResolvedProviderRoots {
         paths: if enabled { vec![scan] } else { vec![] },
         default_root: Some(default_root),
         error: None,
+    }
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -88,5 +99,23 @@ mod tests {
         // An explicit home ignores the override as well as the opt-in.
         let resolved = resolve_with(&home, false, |_| panic!("read host env"));
         assert_eq!(resolved.default_root, Some(home.join(".aside/u")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_alias_of_the_default_home_keeps_the_default_root() {
+        let isolated = tempfile::tempdir().unwrap();
+        let home = isolated.path().join("home");
+        std::fs::create_dir_all(home.join(".aside/u/0")).unwrap();
+        let alias = isolated.path().join("aside-alias");
+        std::os::unix::fs::symlink(home.join(".aside"), &alias).unwrap();
+        for spelling in [alias, home.join(".aside/u/..")] {
+            let resolved = resolve_with(&home, true, |key| match key {
+                HOME_OVERRIDE => Some(spelling.clone().into()),
+                OPT_IN => Some("1".into()),
+                _ => None,
+            });
+            assert_eq!(resolved.paths, vec![home.join(".aside/u")], "{spelling:?}");
+        }
     }
 }
