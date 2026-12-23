@@ -21,18 +21,20 @@ pub(super) fn resolve_with(
 ) -> ResolvedProviderRoots {
     let default_home = home.join(".aside");
     let default_root = default_home.join("u");
-    let scan = use_env
-        .then(|| env(HOME_OVERRIDE))
-        .flatten()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        // Another spelling of the default home (a symlink, or different case
-        // on a case-insensitive volume) keeps the default root and its IDs.
-        .filter(|aside_home| !same_directory(aside_home, &default_home))
-        .map_or_else(|| default_root.clone(), |aside_home| aside_home.join("u"));
     let enabled = use_env && env(OPT_IN).as_deref() == Some(std::ffi::OsStr::new("1"));
+    // Without the opt-in nothing is scanned, so the override is not even read.
+    let scan = || {
+        env(HOME_OVERRIDE)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            // Another spelling of the default home (a symlink, or different
+            // case on a case-insensitive volume) keeps the default root and
+            // its IDs.
+            .filter(|aside_home| !same_directory(aside_home, &default_home))
+            .map_or_else(|| default_root.clone(), |aside_home| aside_home.join("u"))
+    };
     ResolvedProviderRoots {
-        paths: if enabled { vec![scan] } else { vec![] },
+        paths: if enabled { vec![scan()] } else { vec![] },
         default_root: Some(default_root),
         error: None,
     }
@@ -88,8 +90,14 @@ mod tests {
         assert_eq!(resolved.paths, vec![custom.join("u")]);
         // The override chooses where to scan, never the identity root.
         assert_eq!(resolved.default_root, Some(home.join(".aside/u")));
-        // The override names where Aside lives; it never opts in on its own.
+        // The override names where Aside lives; it never opts in on its own,
+        // and without the opt-in it is not even read.
         let resolved = resolve_with(&home, true, env(custom.clone().into(), false));
+        assert!(resolved.paths.is_empty());
+        let resolved = resolve_with(&home, true, |key| {
+            assert_ne!(key, HOME_OVERRIDE, "read ASIDE_HOME without the opt-in");
+            None
+        });
         assert!(resolved.paths.is_empty());
         // Blank, relative and `~` values fall back to the default home.
         for ignored in ["", "relative/aside", "~/aside"] {
