@@ -18,7 +18,7 @@
   "capture": [
     {
       "evidence": "Local Aside tasks",
-      "coverage": "Off by default. Set AI_HIST_ASIDE=1 for environment discovery or configure explicit provider roots. Per-account bayside.sqlite read from one coherent WAL snapshot: user inputs, assistant text and thinking, tool calls and results by native call ID, per-message usage with reported cost, and every other event as a bounded marker. Tasks whose latest event is a delete tombstone and child streams without messages are skipped or retired. No settings, credentials, vault, accounts, image bytes, browser state or legacy v1 messages.jsonl."
+      "coverage": "Off by default. Set AI_HIST_ASIDE=1 for environment discovery or configure explicit provider roots. Environment discovery follows an absolute ASIDE_HOME. Per-account bayside.sqlite read from one coherent WAL snapshot: user inputs, assistant text and thinking, tool calls and results by native call ID, per-message usage with reported cost, and every other event as a bounded marker. Tasks whose latest event is a delete tombstone and child streams without messages are skipped or retired. No settings, credentials, vault, accounts, image bytes, browser state or legacy v1 messages.jsonl."
     }
   ],
   "population": {

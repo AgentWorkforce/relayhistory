@@ -383,6 +383,8 @@ fn capture(fixture: &Fixture, home: &Path) -> Value {
     // The corpus stages Goose's default root. A host override must not make
     // the environment-backed sync read a different database from discovery.
     std::env::remove_var("GOOSE_PATH_ROOT");
+    // Likewise Aside's home override: the corpus stages `~/.aside/u`.
+    std::env::remove_var("ASIDE_HOME");
     // Historical fixtures deliberately predate the production 30-day Codex
     // SQLite recovery window; the corpus tests parser fidelity, not recency.
     std::env::set_var("AI_HIST_CODEX_SQLITE_MAX_AGE_DAYS", "0");
