@@ -376,3 +376,33 @@ fn equal_time_events_keep_native_sequence_order() {
     );
     assert!(order.iter().all(|(_, o)| o.is_some()));
 }
+
+/// Reaching a custom Aside home through `ASIDE_HOME` must not change task IDs
+/// from reaching the same database through an explicit provider root.
+#[test]
+fn aside_home_and_an_explicit_root_give_one_namespace() {
+    let isolated = tempfile::tempdir().unwrap();
+    let home = isolated.path().join("home");
+    let custom = isolated.path().join("custom-aside");
+    let path = custom.join("u/0/bayside.sqlite");
+    let base = serde_json::to_value(disabled(&home)).unwrap();
+    let explicit = {
+        let mut wire = base.clone();
+        wire["provider_roots"][ID] = serde_json::json!([custom.join("u")]);
+        serde_json::from_value::<ProviderRoots>(wire).unwrap()
+    };
+    let from_env = {
+        let resolved = roots::resolve_with(&home, true, |key| match key {
+            roots::HOME_OVERRIDE => Some(custom.clone().into()),
+            roots::OPT_IN => Some("1".into()),
+            _ => None,
+        });
+        let mut wire = base;
+        wire["provider_roots"][ID] = serde_json::json!(resolved.paths);
+        wire["provider_default_roots"][ID] = serde_json::json!(resolved.default_root);
+        serde_json::from_value::<ProviderRoots>(wire).unwrap()
+    };
+    let explicit = storage::namespace(&explicit, &path).unwrap();
+    assert_eq!(storage::namespace(&from_env, &path).unwrap(), explicit);
+    assert!(explicit.starts_with("root:"), "{explicit}");
+}

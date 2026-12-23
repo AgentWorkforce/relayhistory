@@ -9,7 +9,9 @@ use std::ffi::OsString;
 pub(super) const OPT_IN: &str = "AI_HIST_ASIDE";
 /// Aside's own home override. Only an absolute path is honoured: Aside
 /// resolves a relative one against its own working directory, which is not
-/// knowable here, and it does not expand `~`.
+/// knowable here, and it does not expand `~`. It selects where to scan only;
+/// `~/.aside/u` stays the default root, so a database keeps the same task IDs
+/// whether it is reached through `ASIDE_HOME` or an explicit root.
 pub(super) const HOME_OVERRIDE: &str = "ASIDE_HOME";
 
 pub(super) fn resolve_with(
@@ -17,17 +19,17 @@ pub(super) fn resolve_with(
     use_env: bool,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> ResolvedProviderRoots {
-    let aside_home = use_env
+    let default_root = home.join(".aside").join("u");
+    let scan = use_env
         .then(|| env(HOME_OVERRIDE))
         .flatten()
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home.join(".aside"));
-    let root = aside_home.join("u");
+        .map_or_else(|| default_root.clone(), |aside_home| aside_home.join("u"));
     let enabled = use_env && env(OPT_IN).as_deref() == Some(std::ffi::OsStr::new("1"));
     ResolvedProviderRoots {
-        paths: if enabled { vec![root.clone()] } else { vec![] },
-        default_root: Some(root),
+        paths: if enabled { vec![scan] } else { vec![] },
+        default_root: Some(default_root),
         error: None,
     }
 }
@@ -73,11 +75,11 @@ mod tests {
         };
         let resolved = resolve_with(&home, true, env(custom.clone().into(), true));
         assert_eq!(resolved.paths, vec![custom.join("u")]);
-        assert_eq!(resolved.default_root, Some(custom.join("u")));
+        // The override chooses where to scan, never the identity root.
+        assert_eq!(resolved.default_root, Some(home.join(".aside/u")));
         // The override names where Aside lives; it never opts in on its own.
         let resolved = resolve_with(&home, true, env(custom.clone().into(), false));
         assert!(resolved.paths.is_empty());
-        assert_eq!(resolved.default_root, Some(custom.join("u")));
         // Blank, relative and `~` values fall back to the default home.
         for ignored in ["", "relative/aside", "~/aside"] {
             let resolved = resolve_with(&home, true, env(ignored.into(), true));
