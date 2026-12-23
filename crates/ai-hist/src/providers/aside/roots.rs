@@ -1,18 +1,29 @@
 //! Aside keeps one data directory per local account under `~/.aside/u`
-//! (`%USERPROFILE%\.aside\u` on Windows). The provider is off by default:
-//! environment discovery needs `AI_HIST_ASIDE=1`, and an embedder may name
-//! the root explicitly instead.
+//! (`%USERPROFILE%\.aside\u` on Windows), or under `$ASIDE_HOME/u` when Aside
+//! runs with that override. The provider is off by default: environment
+//! discovery needs `AI_HIST_ASIDE=1`, and an embedder may name the root
+//! explicitly instead.
 use super::*;
 use std::ffi::OsString;
 
 pub(super) const OPT_IN: &str = "AI_HIST_ASIDE";
+/// Aside's own home override. Only an absolute path is honoured: Aside
+/// resolves a relative one against its own working directory, which is not
+/// knowable here, and it does not expand `~`.
+pub(super) const HOME_OVERRIDE: &str = "ASIDE_HOME";
 
 pub(super) fn resolve_with(
     home: &Path,
     use_env: bool,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> ResolvedProviderRoots {
-    let root = home.join(".aside").join("u");
+    let aside_home = use_env
+        .then(|| env(HOME_OVERRIDE))
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".aside"));
+    let root = aside_home.join("u");
     let enabled = use_env && env(OPT_IN).as_deref() == Some(std::ffi::OsStr::new("1"));
     ResolvedProviderRoots {
         paths: if enabled { vec![root.clone()] } else { vec![] },
@@ -46,5 +57,34 @@ mod tests {
             resolve_with(home.path(), false, |_| None).default_root,
             Some(root)
         );
+    }
+
+    #[test]
+    fn an_absolute_aside_home_moves_the_account_root() {
+        let isolated = tempfile::tempdir().unwrap();
+        let home = isolated.path().join("home");
+        let custom = isolated.path().join("custom-aside");
+        let env = |aside_home: OsString, opt_in: bool| {
+            move |key: &str| match key {
+                HOME_OVERRIDE => Some(aside_home.clone()),
+                OPT_IN if opt_in => Some(OsString::from("1")),
+                _ => None,
+            }
+        };
+        let resolved = resolve_with(&home, true, env(custom.clone().into(), true));
+        assert_eq!(resolved.paths, vec![custom.join("u")]);
+        assert_eq!(resolved.default_root, Some(custom.join("u")));
+        // The override names where Aside lives; it never opts in on its own.
+        let resolved = resolve_with(&home, true, env(custom.clone().into(), false));
+        assert!(resolved.paths.is_empty());
+        assert_eq!(resolved.default_root, Some(custom.join("u")));
+        // Blank, relative and `~` values fall back to the default home.
+        for ignored in ["", "relative/aside", "~/aside"] {
+            let resolved = resolve_with(&home, true, env(ignored.into(), true));
+            assert_eq!(resolved.paths, vec![home.join(".aside/u")], "{ignored:?}");
+        }
+        // An explicit home ignores the override as well as the opt-in.
+        let resolved = resolve_with(&home, false, |_| panic!("read host env"));
+        assert_eq!(resolved.default_root, Some(home.join(".aside/u")));
     }
 }

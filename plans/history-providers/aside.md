@@ -12,6 +12,9 @@ Aside 2.0.2651 app with daemon 2.26.1222.1923, macOS arm64, December 2026:
 
 - `~/.aside/u/<n>/` is one directory per local account (`u0`, `u1` in the
   CLI). On Windows the same layout sits under `%USERPROFILE%\.aside`.
+  Aside's `ASIDE_HOME` moves the whole home; environment discovery follows
+  it when it is absolute (Aside resolves a relative one against its own
+  working directory and does not expand `~`).
 - `bayside.sqlite` (WAL) is the task event store. `bayside_sessions(session,
   tree, last_seq, open)` lists streams. `bayside_events(session, seq, epoch,
   at, kind, body)` holds ordered JSON events keyed by `(session, seq)`.
