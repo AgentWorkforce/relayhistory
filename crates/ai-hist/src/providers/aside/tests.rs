@@ -155,9 +155,10 @@ fn deleted_session_is_not_captured_and_is_retired() {
         .unwrap();
     let candidates = normalize::recorded(&conn, &path).unwrap();
     assert_eq!(candidates, vec![sid()]);
-    let live = storage::scan(&context, &path, |_, _| Ok(())).unwrap();
-    assert!(live.is_empty());
-    normalize::retire_absent(&conn, &candidates, &live).unwrap();
+    let scanned = storage::scan(&context, &path, |_, _| Ok(())).unwrap();
+    assert!(scanned.live.is_empty());
+    assert!(scanned.dead.contains(&sid()));
+    normalize::retire_absent(&conn, &path, &candidates, &scanned).unwrap();
     let events: i64 = conn
         .query_row(
             "SELECT count(*) FROM session_events WHERE source=?1 AND location='local'",
@@ -286,29 +287,62 @@ fn complete_snapshot_clears_a_removed_cwd() {
         .unwrap();
     write(&conn);
     assert_eq!(cwd(&conn), None);
+    let key: (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT project_key,project_key_method FROM sessions WHERE source=?1",
+            [ID],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(key, (None, None));
+    let stale: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session_events WHERE source=?1 AND project_key='/synthetic/aside/task'",
+            [ID],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0);
 }
 
 #[test]
-fn retirement_spares_sessions_admitted_after_the_scan_boundary() {
+fn retirement_spares_unknown_late_admissions_but_not_late_tombstones() {
     let home = tempfile::tempdir().unwrap();
     let path = stage(home.path());
     let roots = enabled(home.path());
     let context = AcquisitionContext::new(ID, &roots);
     let conn = crate::store::open_db(&home.path().join("index.db")).unwrap();
-    // The sweep's candidates are read before another caller admits the task.
-    let candidates = normalize::recorded(&conn, &path).unwrap();
-    assert!(candidates.is_empty());
-    let captured = storage::capture(&context, &path, &sid()).unwrap();
-    normalize::write(&conn, &captured.payload, &path).unwrap();
-    normalize::retire_absent(&conn, &candidates, &[]).unwrap();
-    let events: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM session_events WHERE source=?1",
+    let events = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM session_events WHERE source=?1 AND location='local'",
             [ID],
             |r| r.get(0),
         )
+        .unwrap()
+    };
+    // The sweep reads its candidates and snapshot before the task exists
+    // there; another caller then admits it. It must survive.
+    let before = normalize::recorded(&conn, &path).unwrap();
+    let unknown = storage::Scanned {
+        live: vec![],
+        dead: vec![],
+    };
+    let captured = storage::capture(&context, &path, &sid()).unwrap();
+    normalize::write(&conn, &captured.payload, &path).unwrap();
+    normalize::retire_absent(&conn, &path, &before, &unknown).unwrap();
+    assert!(events(&conn) > 0);
+    // A discovery that read the task before its delete publishes late; the
+    // sweep's snapshot holds the tombstone, so the task is still retired.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO bayside_events VALUES ('SynthAsideTask01',11,2,1797000009000,'delete','{\"kind\":\"delete\"}')",
+            [],
+        )
         .unwrap();
-    assert!(events > 0);
+    let scanned = storage::scan(&context, &path, |_, _| Ok(())).unwrap();
+    normalize::retire_absent(&conn, &path, &before, &scanned).unwrap();
+    assert_eq!(events(&conn), 0);
 }
 
 #[test]

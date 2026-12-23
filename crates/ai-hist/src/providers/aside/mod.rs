@@ -108,7 +108,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         }
         crate::ingest::check_capture_cancelled()?;
         let candidates = normalize::recorded(ctx.conn, &path)?;
-        let ids = match storage::scan(&context, &path, |id, result| {
+        let scanned = match storage::scan(&context, &path, |id, result| {
             let payload = match result {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -134,7 +134,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             }
             Ok(())
         }) {
-            Ok(ids) => ids,
+            Ok(scanned) => scanned,
             Err(error) => {
                 crate::ingest::check_capture_cancelled()?;
                 eprintln!("Aside {}: {error:#}", path.display());
@@ -144,7 +144,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
         };
         let retire = || -> Result<()> {
             let tx = crate::store::immediate_transaction(ctx.conn)?;
-            normalize::retire_absent(&tx, &candidates, &ids)?;
+            normalize::retire_absent(&tx, &path, &candidates, &scanned)?;
             tx.commit()?;
             Ok(())
         };
@@ -179,7 +179,11 @@ fn retire_missing_databases(ctx: &SweepContext<'_>) -> Result<u64> {
                 crate::ingest::check_capture_cancelled()?;
                 let tx = crate::store::immediate_transaction(ctx.conn)?;
                 let candidates = normalize::recorded(&tx, &path)?;
-                normalize::retire_absent(&tx, &candidates, &[])?;
+                let gone = storage::Scanned {
+                    live: vec![],
+                    dead: vec![],
+                };
+                normalize::retire_absent(&tx, &path, &candidates, &gone)?;
                 tx.commit()?;
             }
             Ok(())

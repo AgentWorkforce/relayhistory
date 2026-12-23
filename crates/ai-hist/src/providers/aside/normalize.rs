@@ -45,8 +45,20 @@ fn refresh_metadata(conn: &Connection, sid: &str, header: &Value, entries: &[Val
             .into_iter()
             .collect::<Vec<_>>(),
     )?;
-    // The snapshot is complete: a cleared cwd clears the catalog's too.
+    // The snapshot is complete: a cleared cwd clears the catalog's too, with
+    // any identity derived only from that path. Remote, inherited and
+    // remote-owned evidence keep theirs.
     let cwd = header["cwd"].as_str();
+    if cwd.is_none() {
+        conn.execute(
+            "UPDATE sessions SET project_key=NULL,project_key_method=NULL,project_key_origin=NULL,repo_url=NULL WHERE source=?1 AND session_id=?2 AND project_key_method='path'",
+            rusqlite::params![ID, sid],
+        )?;
+        conn.execute(
+            "UPDATE session_events SET project_key=NULL,project_key_method=NULL WHERE source=?1 AND session_id=?2 AND location='local' AND project_key_method='path'",
+            rusqlite::params![ID, sid],
+        )?;
+    }
     conn.execute(
         "UPDATE sessions SET first_prompt=?3,models_json=?4,cwd=?5 WHERE source=?1 AND session_id=?2 AND (first_prompt IS NOT ?3 OR models_json IS NOT ?4 OR cwd IS NOT ?5)",
         rusqlite::params![ID, sid, first_prompt, models, cwd],
@@ -65,19 +77,26 @@ pub(super) fn recorded(conn: &Connection, path: &Path) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-/// Retire the sessions in `candidates` that the complete snapshot no longer
-/// holds live: deleted in Aside, or gone with its database. Candidates are
-/// read before the source scan, so a session another caller admits after
-/// that boundary is never retired by this sweep.
+/// Retire the local sessions at `path` that a complete snapshot proves are
+/// not tasks: tombstoned or message-less in the snapshot (whenever they were
+/// admitted, even by a discovery that read them before the delete), or
+/// recorded before the scan began and absent from it. A session first
+/// admitted after the scan and unknown to its snapshot is left alone.
 pub(super) fn retire_absent(
     conn: &Connection,
-    candidates: &[String],
-    live: &[String],
+    path: &Path,
+    before: &[String],
+    scanned: &storage::Scanned,
 ) -> Result<()> {
-    let live: std::collections::BTreeSet<_> = live.iter().collect();
-    for id in candidates.iter().filter(|id| !live.contains(id)) {
-        crate::ingest::check_capture_cancelled()?;
-        crate::providers::file_history::retire_local_session(conn, ID, id)?;
+    use std::collections::BTreeSet;
+    let before: BTreeSet<_> = before.iter().collect();
+    let live: BTreeSet<_> = scanned.live.iter().collect();
+    let dead: BTreeSet<_> = scanned.dead.iter().collect();
+    for id in recorded(conn, path)? {
+        if dead.contains(&id) || (before.contains(&id) && !live.contains(&id)) {
+            crate::ingest::check_capture_cancelled()?;
+            crate::providers::file_history::retire_local_session(conn, ID, &id)?;
+        }
     }
     Ok(())
 }

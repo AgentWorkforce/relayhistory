@@ -448,14 +448,42 @@ pub(super) fn shallow(scan: &ScanEnv<'_>, c: &Candidate) -> Result<Option<Shallo
     })
 }
 
+/// What one coherent snapshot of a database says about its sessions.
+pub(super) struct Scanned {
+    /// Every live session, including ones whose body failed to decode.
+    pub live: Vec<String>,
+    /// Sessions the snapshot holds as tombstones or message-less streams:
+    /// positive proof they are not tasks, whenever they were admitted.
+    pub dead: Vec<String>,
+}
+
+fn dead(conn: &Connection, roots: &ProviderRoots, path: &Path) -> Result<Vec<String>> {
+    let namespace = namespace(roots, path)?;
+    let mut stmt = conn.prepare(
+        "SELECT s.session FROM bayside_sessions s \
+         WHERE (SELECT kind FROM bayside_events e WHERE e.session=s.session ORDER BY seq DESC LIMIT 1) IS 'delete' \
+         OR NOT EXISTS (SELECT 1 FROM bayside_events e WHERE e.session=s.session AND e.kind IN ('message','input')) \
+         LIMIT ?1",
+    )?;
+    let ids = stmt
+        .query_map([(MAX_SESSIONS + 1) as i64], |r| r.get::<_, String>(0))?
+        .map(|native| native.map(|native| identity(&namespace, &native)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        ids.len() <= MAX_SESSIONS,
+        "Aside tombstone scan exceeds safety limit"
+    );
+    Ok(ids)
+}
+
 /// Enumerate every live session before decoding any, on one snapshot. A
-/// malformed session is a per-session result; the returned IDs are every
-/// live session, so absence is deletion proof only after a complete read.
+/// malformed session is a per-session result; `live` still lists it, so a
+/// read failure is never deletion proof.
 pub(super) fn scan(
     context: &AcquisitionContext<'_>,
     path: &Path,
     mut visit: impl FnMut(&str, Result<Value>) -> Result<()>,
-) -> Result<Vec<String>> {
+) -> Result<Scanned> {
     read(context, path, |conn| {
         let namespace = namespace(context.roots, path)?;
         let rows = rows(conn, context.roots, path, MAX_SESSIONS + 1, None)?;
@@ -463,12 +491,13 @@ pub(super) fn scan(
             rows.len() <= MAX_SESSIONS,
             "Aside session capture exceeds safety limit"
         );
-        let ids = rows.iter().map(|row| row.id.clone()).collect();
+        let live = rows.iter().map(|row| row.id.clone()).collect();
+        let dead = dead(conn, context.roots, path)?;
         for row in rows {
             check_capture_cancelled()?;
             visit(&row.id, payload(&row, &namespace, conn))?;
         }
-        Ok(ids)
+        Ok(Scanned { live, dead })
     })
 }
 
