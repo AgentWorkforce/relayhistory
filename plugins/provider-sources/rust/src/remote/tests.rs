@@ -405,6 +405,93 @@ fn claude_targeted_evidence_hydrates_one_session_across_pages() {
 }
 
 #[test]
+fn claude_chat_evidence_uses_native_events_when_no_teleport_transcript_exists() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (404, r#"{"error":{"type":"not_found_error"}}"#.into()),
+        (200, serde_json::json!({
+            "data": [{"created_at": "2026-12-24T08:53:00Z", "sequence_num": 1,
+                "payload": {"session_id": "11111111-1111-4111-8111-111111111111", "uuid": "u1", "type": "user",
+                    "message": {"role": "user", "content": "original chat prompt"}}}],
+            "next_cursor": "older page", "resume_cursor": "live-only"
+        }).to_string()),
+        (200, serde_json::json!({
+            "data": [{"created_at": "2026-12-24T08:54:00Z", "sequence_num": 2,
+                "payload": {"session_id": "11111111-1111-4111-8111-111111111111", "uuid": "a1", "type": "assistant",
+                    "timestamp": "2026-12-24T08:53:59Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "injected message acknowledged"}]}}}],
+            "resume_cursor": "live-only"
+        }).to_string()),
+    ]));
+    let acquired = acquire_claude_remote_session_at(
+        home.path(),
+        "cse_01ChatTest",
+        "https://api.example.test",
+        &transport,
+    )
+    .unwrap();
+    let RemoteSessionEvidence::Normalized(evidence) = acquired else {
+        panic!("expected normalized native container evidence")
+    };
+    let text = serde_json::to_string(&evidence).unwrap();
+    assert!(text.contains("original chat prompt"));
+    assert!(text.contains("injected message acknowledged"));
+    assert!(evidence.source_stamp.starts_with("native-container:"));
+    assert!(!evidence
+        .covered_kinds
+        .contains(&ai_hist::EvidenceKind::Relationship));
+    let calls = transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1].url.contains("/teleport-events?"));
+    assert!(calls[2].url.ends_with("/events?limit=1000"));
+    assert!(calls[3]
+        .url
+        .ends_with("/events?limit=1000&cursor=older%20page"));
+    assert_eq!(calls[2].headers, calls[1].headers);
+}
+
+#[test]
+fn claude_chat_transport_does_not_fallback_on_auth_failure_or_a_missing_later_page() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    for status in [401, 403] {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+            (status, "credential-must-not-escape".into()),
+        ]));
+        let error = acquire_claude_remote_session_at(
+            home.path(),
+            "cse_01ChatTest",
+            "https://api.example.test",
+            &transport,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!error.contains("credential-must-not-escape"));
+        assert_eq!(transport.calls.lock().unwrap().len(), 2);
+    }
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (200, r#"{"data":[],"next_cursor":"next"}"#.into()),
+        (404, "missing page".into()),
+    ]));
+    let error = acquire_claude_remote_session_at(
+        home.path(),
+        "cse_01ChatTest",
+        "https://api.example.test",
+        &transport,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.starts_with("SESSION_NOT_FOUND:"));
+    assert_eq!(transport.calls.lock().unwrap().len(), 3);
+}
+
+#[test]
 fn claude_targeted_evidence_distinguishes_auth_missing_and_malformed_records() {
     let _credentials = without_credentials_override();
     let home = tempfile::tempdir().unwrap();
@@ -477,9 +564,12 @@ fn claude_targeted_evidence_rejects_redirects_and_is_page_bounded() {
     assert!(error.contains("OAuth profile failed (HTTP 302)"), "{error}");
 
     let mut pages = vec![(200, r#"{"organization":{"uuid":"org-test"}}"#.into())];
-    pages.extend(
-        (0..MAX_LIST_PAGES).map(|_| (200, r#"{"data":[],"next_cursor":"again"}"#.to_string())),
-    );
+    pages.extend((0..MAX_LIST_PAGES).map(|index| {
+        (
+            200,
+            serde_json::json!({"data":[],"next_cursor":format!("page-{index}")}).to_string(),
+        )
+    }));
     let bounded = Arc::new(ScriptedTransport::new(pages));
     let error = acquire_claude_remote_session_at(
         home.path(),
@@ -2560,4 +2650,198 @@ fn explicit_devin_send_hides_base_url_on_request_failure() {
     let request = request.join().unwrap();
     assert!(request.starts_with("POST "));
     assert!(request.contains("\"message\":\"hello\""));
+}
+
+#[test]
+fn claude_teleport_never_reads_an_unreadable_desktop_cache() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let app = tempfile::tempdir().unwrap();
+    let db = app
+        .path()
+        .join("IndexedDB/https_claude.ai_0.indexeddb.leveldb");
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(db.join("CURRENT"), "invalid").unwrap();
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (200, r#"{"data":[],"next_cursor":null}"#.into()),
+    ]));
+    let evidence = super::claude_web::acquire_claude_with_cache(
+        home.path(),
+        "cse_test",
+        "https://api.example.test",
+        &transport,
+        &[app.path().into()],
+        true,
+    )
+    .unwrap();
+    assert!(matches!(evidence, RemoteSessionEvidence::ClaudeFull { .. }));
+}
+
+#[test]
+fn deleted_cached_chat_does_not_poison_a_healthy_chat() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let a = "11111111-1111-4111-8111-111111111111";
+    let b = "22222222-2222-4222-8222-222222222222";
+    let app = super::claude_chat::snapshot_tests::cache(
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a","updated_at":"2026-12-24T08:00:00Z"},{"uuid":b,"workspace_session_id":"cse_b","updated_at":"2026-12-23T08:00:00Z"}]}]}}}]}}),
+    );
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        (200, r#"{"data":[],"next_cursor":null}"#.into()),
+        (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (404, "{}".into()),
+        (
+            200,
+            serde_json::json!({"id":"cse_b","tags":[format!("bard-conversation:{b}")]}).to_string(),
+        ),
+    ]));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport,
+        Some(1),
+    )
+    .with_app_data(vec![app.path().into()]);
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let rows = provider.enumerate(&env, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].locator, "cse_b");
+}
+
+#[test]
+fn a_full_observation_cannot_downgrade_from_teleport_to_a_native_container() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let transport=Arc::new(ScriptedTransport::new(vec![(200,r#"{"organization":{"uuid":"org-test"}}"#.into()),(404,"{}".into()),(200,serde_json::json!({"data":[{"sequence_num":1,"created_at":"2026-12-24T08:00:00Z","payload":{"type":"user","uuid":"first","message":{"content":"native-only"}}}],"resume_cursor":"terminal"}).to_string())]));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport,
+        None,
+    );
+    let observation = ai_hist::observations::SessionObservation {
+        key: ai_hist::observations::ObservationKey {
+            source: "claude".into(),
+            session_id: "cse_test".into(),
+            location: ai_hist::SessionLocation::Remote,
+            connector_id: "claude-web".into(),
+            connector_instance: "default".into(),
+        },
+        raw_locator: Some("cse_test".into()),
+        source_stamp: Some("teleport:previous".into()),
+        discovery_state: "full".into(),
+        access_state: "available".into(),
+        updated_ms: 0,
+        first_prompt: None,
+        last_assistant_text: None,
+    };
+    let error = provider.acquire(home.path(), &observation).unwrap_err();
+    assert!(error.to_string().starts_with("EVIDENCE_PARTIAL:"));
+    assert!(error.to_string().contains("previously full observation"));
+}
+
+#[test]
+fn existing_code_rows_do_not_spend_the_cached_chat_limit() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let a = "11111111-1111-4111-8111-111111111111";
+    let b = "22222222-2222-4222-8222-222222222222";
+    let app = super::claude_chat::snapshot_tests::cache(
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a","updated_at":"2026-12-24T08:00:00Z"},{"uuid":b,"workspace_session_id":"cse_b","updated_at":"2026-12-23T08:00:00Z"}]}]}}}]}}),
+    );
+    let transport=Arc::new(ScriptedTransport::new(vec![
+        (200,serde_json::json!({"data":[{"id":"cse_a","last_event_at":"2026-12-10T08:00:00Z"}],"next_cursor":null}).to_string()),
+        (200,r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (200,serde_json::json!({"id":"cse_b","tags":[format!("bard-conversation:{b}")]}).to_string()),
+    ]));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport.clone(),
+        Some(1),
+    )
+    .with_app_data(vec![app.path().into()]);
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let rows = provider.enumerate(&env, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].locator, "cse_b");
+    assert_eq!(transport.calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn cached_chat_limit_stops_after_success_and_keeps_remote_recency() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let a = "11111111-1111-4111-8111-111111111111";
+    let b = "22222222-2222-4222-8222-222222222222";
+    let app = super::claude_chat::snapshot_tests::cache(
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a","updated_at":"2026-12-20T08:00:00Z"},{"uuid":b,"workspace_session_id":"cse_b","updated_at":"2026-12-19T08:00:00Z"}]}]}}}]}}),
+    );
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        (200,serde_json::json!({"data":[{"id":"cse_code","last_event_at":"2026-12-23T08:00:00Z"}],"next_cursor":null}).to_string()),
+        (200,r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (200,serde_json::json!({"id":"cse_a","tags":[format!("bard-conversation:{a}")],"last_event_at":"2026-12-24T08:00:00Z"}).to_string()),
+        (403,"must not reach this later row".into()),
+    ]));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport.clone(),
+        Some(1),
+    )
+    .with_app_data(vec![app.path().into()]);
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let rows = provider.enumerate(&env, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].locator, "cse_a");
+    assert_eq!(
+        rows[0].recency_hint_ms,
+        crate::parse_iso_ms("2026-12-24T08:00:00Z")
+    );
+    assert_eq!(
+        transport.calls.lock().unwrap().len(),
+        3,
+        "one Code list, one profile, exactly one Chat validation"
+    );
+}
+
+#[test]
+fn cached_chat_validation_scan_never_exceeds_one_hundred_rows() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let data:Vec<_> = (0..101).map(|n| serde_json::json!({"uuid":format!("{n:08x}-1111-4111-8111-111111111111"),"workspace_session_id":format!("cse_{n}"),"updated_at":"2026-12-24T08:00:00Z"})).collect();
+    let app = super::claude_chat::snapshot_tests::cache(
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":data}]}}}]}}),
+    );
+    let mut responses = vec![
+        (200, r#"{"data":[],"next_cursor":null}"#.into()),
+        (200, r#"{"organization":{"uuid":"org-test"}}"#.into()),
+    ];
+    responses.extend((0..100).map(|_| (404, "deleted".into())));
+    let transport = Arc::new(ScriptedTransport::new(responses));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport.clone(),
+        Some(1),
+    )
+    .with_app_data(vec![app.path().into()]);
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    assert!(provider.enumerate(&env, None).unwrap().is_empty());
+    assert_eq!(
+        transport.calls.lock().unwrap().len(),
+        102,
+        "one list/profile plus exactly 100 Chat validations"
+    );
 }

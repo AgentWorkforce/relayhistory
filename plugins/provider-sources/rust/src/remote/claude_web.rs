@@ -115,101 +115,22 @@ pub(super) fn acquire_remote_session_at(
     }
 }
 
+#[cfg(test)]
 pub(super) fn acquire_claude_remote_session_at(
     home: &Path,
     session_id: &str,
     base_url: &str,
     transport: &dyn ClaudeSessionsTransport,
 ) -> Result<RemoteSessionEvidence> {
-    let credentials_path = claude_credentials_path(home);
-    if !credentials_path.is_file() {
-        return Ok(RemoteSessionEvidence::CapabilityLimited {
-            code: "CONNECTOR_NOT_CONFIGURED",
-            message: "claude-web is not configured; sign in with Claude Code or set RELAYHISTORY_CLAUDE_CREDENTIALS".to_string(),
-        });
-    }
-    anyhow::ensure!(
-        is_claude_web_session_id(session_id),
-        "INVALID_ARGUMENT: remote Claude session id is malformed"
-    );
-    require_https_or_loopback(base_url)?;
-    let oauth = load_claude_oauth(&credentials_path)?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    if oauth.expires_at_ms.is_some_and(|expires| expires <= now_ms) {
-        anyhow::bail!("AUTHENTICATION_EXPIRED: the stored claude.ai OAuth token has expired; run Claude Code once to refresh it");
-    }
-
-    // Claude Code itself resolves the organization this way before calling
-    // teleport-events. Both interfaces are private implementation contracts,
-    // so parser failures are explicit rather than treated as empty evidence.
-    let profile_url = format!("{base_url}/api/oauth/profile");
-    let profile = transport.get_with_headers(&profile_url, &oauth.access_token, &[])?;
-    ensure_claude_profile_status(profile.status)?;
-    anyhow::ensure!(
-        profile.body.len() <= MAX_REMOTE_EVIDENCE_BYTES,
-        "CONNECTOR_FAILURE: Claude OAuth profile exceeded the response-size limit"
-    );
-    let profile_json: Value = serde_json::from_str(&profile.body)
-        .context("CONNECTOR_FAILURE: Claude OAuth profile returned malformed JSON")?;
-    let org_uuid = profile_json
-        .pointer("/organization/uuid")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .context("CONNECTOR_FAILURE: Claude OAuth profile omitted organization.uuid")?;
-
-    let mut records = Vec::new();
-    let mut cursor: Option<String> = None;
-    let mut source_bytes = profile.body.len();
-    for _ in 0..MAX_LIST_PAGES {
-        let mut url = format!(
-            "{base_url}/v1/code/sessions/{session_id}/teleport-events?limit={CLAUDE_EVIDENCE_PAGE_LIMIT}"
-        );
-        if let Some(value) = cursor.as_deref() {
-            url.push_str("&cursor=");
-            url.push_str(&urlencode(value));
-        }
-        let response = transport.get_with_headers(
-            &url,
-            &oauth.access_token,
-            &[("x-organization-uuid", org_uuid)],
-        )?;
-        ensure_claude_teleport_status(response.status)?;
-        source_bytes = source_bytes.saturating_add(response.body.len());
-        anyhow::ensure!(
-            source_bytes <= MAX_REMOTE_EVIDENCE_BYTES,
-            "CONNECTOR_FAILURE: remote Claude evidence exceeded the 16 MiB response-size limit"
-        );
-        let payload: Value = serde_json::from_str(&response.body)
-            .context("CONNECTOR_FAILURE: Claude teleport evidence returned malformed JSON")?;
-        let page = payload
-            .get("data")
-            .and_then(Value::as_array)
-            .context("CONNECTOR_FAILURE: Claude teleport evidence response has no data array")?;
-        for entry in page {
-            let record = entry
-                .get("payload")
-                .filter(|value| value.is_object())
-                .context(
-                    "CONNECTOR_FAILURE: Claude teleport evidence contains a malformed record",
-                )?;
-            records.push(record.clone());
-        }
-        cursor = string_field(&payload, "next_cursor");
-        if cursor.is_none() {
-            let encoded = serde_json::to_vec(&records)?;
-            let source_stamp = format!("teleport:{:x}", Sha256::digest(&encoded));
-            return Ok(RemoteSessionEvidence::ClaudeFull {
-                records,
-                source_stamp,
-                source_bytes: source_bytes as i64,
-            });
-        }
-    }
-    anyhow::bail!("EVIDENCE_PARTIAL: Claude teleport evidence exceeded the 100-page bound")
+    acquire_claude_with_cache(home, session_id, base_url, transport, &[], true)
 }
+
+mod acquire;
+#[cfg(test)]
+pub(super) use acquire::acquire_claude_with_cache;
+mod native;
+#[cfg(not(test))]
+use acquire::acquire_claude_with_cache;
 
 /// The Claude OAuth profile response status, as the connector error it
 /// stands for.
@@ -307,7 +228,7 @@ fn load_claude_oauth(path: &Path) -> Result<ClaudeOauth> {
 }
 
 /// Is this a claude.ai code-session id (`session_…` / `cse_…`)?
-fn is_claude_web_session_id(id: &str) -> bool {
+pub(super) fn is_claude_web_session_id(id: &str) -> bool {
     let rest = id
         .strip_prefix("session_")
         .or_else(|| id.strip_prefix("cse_"));
@@ -376,147 +297,8 @@ pub(super) fn map_claude_web_session(value: &Value) -> Option<(Candidate, Shallo
     Some((candidate, session))
 }
 
-/// Shallow adapter over the claude.ai/code session list.
-pub struct ClaudeWebProvider {
-    credentials_path: PathBuf,
-    base_url: String,
-    transport: Box<dyn ClaudeSessionsTransport>,
-    limit: Option<usize>,
-    fetched: FetchedRows,
-}
-
-impl ClaudeWebProvider {
-    pub fn new(
-        credentials_path: PathBuf,
-        base_url: String,
-        transport: impl ClaudeSessionsTransport + 'static,
-        limit: Option<usize>,
-    ) -> Self {
-        Self {
-            credentials_path,
-            base_url,
-            transport: Box::new(transport),
-            limit,
-            fetched: FetchedRows::default(),
-        }
-    }
-}
-
-impl ShallowSessionProvider for ClaudeWebProvider {
-    fn check_available(&self, _home: &Path) -> Result<()> {
-        anyhow::ensure!(
-            self.credentials_path.is_file(),
-            "CONNECTOR_NOT_CONFIGURED: Claude credentials unavailable"
-        );
-        Ok(())
-    }
-
-    fn acquire(
-        &self,
-        home: &Path,
-        observation: &ai_hist::observations::SessionObservation,
-    ) -> Result<RemoteSessionEvidence> {
-        acquire_claude_remote_session_at(
-            home,
-            &observation.key.session_id,
-            &self.base_url,
-            self.transport.as_ref(),
-        )
-    }
-
-    fn connector_id(&self) -> &str {
-        CLAUDE_WEB_CONNECTOR
-    }
-    fn source(&self) -> &'static str {
-        "claude"
-    }
-
-    fn location(&self) -> SessionLocation {
-        SessionLocation::Remote
-    }
-
-    fn enumerate(
-        &self,
-        _env: &DiscoveryEnv<'_>,
-        _requested_limit: Option<usize>,
-    ) -> Result<Vec<Candidate>> {
-        require_https_or_loopback(&self.base_url)?;
-        let oauth = load_claude_oauth(&self.credentials_path)?;
-        if let Some(expires_at_ms) = oauth.expires_at_ms {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis() as i64)
-                .unwrap_or_default();
-            anyhow::ensure!(
-                expires_at_ms > now_ms,
-                "the stored claude.ai OAuth token has expired; run the Claude Code CLI once to refresh it"
-            );
-        }
-        let mut candidates = Vec::new();
-        let mut rows = BTreeMap::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_LIST_PAGES {
-            let page_limit = match self.limit {
-                Some(limit) => limit
-                    .saturating_sub(candidates.len())
-                    .clamp(1, CLAUDE_PAGE_LIMIT),
-                None => CLAUDE_PAGE_LIMIT,
-            };
-            let mut url = format!("{}/v1/code/sessions?limit={page_limit}", self.base_url);
-            if let Some(cursor) = cursor.as_deref() {
-                url.push_str("&cursor=");
-                url.push_str(&urlencode(cursor));
-            }
-            let response = self
-                .transport
-                .get_with_headers(&url, &oauth.access_token, &[])?;
-            match response.status {
-                200 => {}
-                401 | 403 => anyhow::bail!(
-                    "claude.ai rejected the stored OAuth token (HTTP {}); run the Claude Code CLI once to refresh your sign-in",
-                    response.status
-                ),
-                status => anyhow::bail!(
-                    "claude.ai session list failed (HTTP {status}): {}",
-                    excerpt_one_line(&response.body)
-                ),
-            }
-            let payload: Value = serde_json::from_str(&response.body)
-                .context("claude.ai session list returned unparseable JSON")?;
-            let page = payload
-                .get("data")
-                .and_then(Value::as_array)
-                .context("claude.ai session list response has no data array")?;
-            for entry in page {
-                if let Some((candidate, session)) = map_claude_web_session(entry) {
-                    rows.insert(candidate.locator.clone(), session);
-                    candidates.push(candidate);
-                }
-            }
-            cursor = string_field(&payload, "next_cursor");
-            let done = cursor.is_none()
-                || page.is_empty()
-                || self.limit.is_some_and(|limit| candidates.len() >= limit);
-            if done {
-                break;
-            }
-        }
-        *self
-            .fetched
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
-        Ok(candidates)
-    }
-
-    fn read_shallow(
-        &self,
-        _scan: &ScanEnv<'_>,
-        _catalog: Option<&Connection>,
-        candidate: &Candidate,
-    ) -> Result<Option<ShallowSession>> {
-        Ok(take_fetched(&self.fetched, &candidate.locator))
-    }
-}
+mod provider;
+pub use provider::ClaudeWebProvider;
 
 pub(super) fn urlencode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -539,3 +321,172 @@ pub(super) fn excerpt_one_line(raw: &str) -> String {
     }
     out
 }
+
+fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::claude_chat::Chat>> {
+    let mut cached = BTreeMap::<String, super::claude_chat::CachedChat>::new();
+    for root in roots {
+        for chat in super::claude_chat::read(root, organization)? {
+            match cached.get(&chat.uuid) {
+                Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
+                }
+                _ => {
+                    cached.insert(chat.uuid.clone(), chat);
+                }
+            }
+        }
+    }
+    let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
+    for chat in cached.into_values().filter_map(|cached| cached.chat) {
+        if chats
+            .get(&chat.session_id)
+            .is_some_and(|old| old.uuid != chat.uuid)
+        {
+            anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings");
+        }
+        chats.insert(chat.session_id.clone(), chat);
+    }
+    Ok(chats.into_values().filter(|chat| !chat.excluded).collect())
+}
+fn validate_chat(
+    chat: &super::claude_chat::Chat,
+    base: &str,
+    transport: &dyn ClaudeSessionsTransport,
+    token: &str,
+    org: &str,
+) -> Result<Option<Value>> {
+    let response = transport.get_with_headers(
+        &format!("{base}/v1/code/sessions/{}", chat.session_id),
+        token,
+        &[("x-organization-uuid", org)],
+    )?;
+    if response.status == 404 {
+        return Ok(None);
+    }
+    ensure_claude_teleport_status(response.status)?;
+    let payload: Value = serde_json::from_str(&response.body)?;
+    let metadata = payload.get("response_shape").unwrap_or(&payload);
+    anyhow::ensure!(
+        metadata.get("id").and_then(Value::as_str) == Some(&chat.session_id),
+        "PERMISSION_DENIED: Claude metadata names another native session"
+    );
+    let binding = format!("bard-conversation:{}", chat.uuid);
+    anyhow::ensure!(
+        metadata
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| {
+                let bindings: Vec<_> = tags
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|tag| tag.starts_with("bard-conversation:"))
+                    .collect();
+                bindings == [binding.as_str()]
+            }),
+        "PERMISSION_DENIED: Claude chat cache does not match the provider's native session binding"
+    );
+    // Intentionally retain only the non-secret metadata used for discovery.
+    Ok(Some(
+        serde_json::json!({"last_event_at":metadata.get("last_event_at")}),
+    ))
+}
+
+#[cfg(test)]
+mod desktop_integration_smoke {
+    use super::*;
+    /// Explicit opt-in only. Credentials are supplied in a caller-owned private
+    /// temporary home; this test never reads an ambient provider login.
+    #[test]
+    #[ignore]
+    fn authorized_chat_provider_roundtrip() {
+        let home = PathBuf::from(
+            std::env::var_os("CLAUDE_CHAT_TEST_HOME").expect("explicit credential home"),
+        );
+        let app = PathBuf::from(
+            std::env::var_os("CLAUDE_CHAT_TEST_APP").expect("explicit app data root"),
+        );
+        let id = std::env::var("CLAUDE_CHAT_TEST_SESSION").expect("explicit session");
+        let provider = ClaudeWebProvider::new(
+            claude_credentials_path(&home),
+            claude_api_base_url(),
+            UreqClaudeTransport,
+            None,
+        )
+        .with_app_data(vec![app.clone()]);
+        let conn = Connection::open_in_memory().unwrap();
+        let env = DiscoveryEnv::with_roots(&conn, home.clone(), home.join("unused.db"));
+        let candidates = provider.enumerate(&env, None).unwrap();
+        let c = candidates
+            .iter()
+            .find(|c| c.locator == id)
+            .expect("chat must be discovered from Desktop and validated remotely");
+        let shallow = provider
+            .read_shallow(&env.scan(), None, c)
+            .unwrap()
+            .unwrap();
+        assert!(shallow
+            .raw_path
+            .as_ref()
+            .unwrap()
+            .starts_with("https://claude.ai/chat/"));
+        let evidence = acquire_claude_with_cache(
+            &home,
+            &id,
+            &claude_api_base_url(),
+            &UreqClaudeTransport,
+            std::slice::from_ref(&app),
+            true,
+        )
+        .unwrap();
+        // Desktop adopts container UUIDs for a native tail; the completed cache
+        // already carries the canonical cloud session ID.
+        let RemoteSessionEvidence::Normalized(normalized) = &evidence else {
+            panic!("Claude evidence expected")
+        };
+        println!(
+            "Discovered Chat URL: {}; source records: {}",
+            shallow.raw_path.as_ref().unwrap(),
+            normalized.records.len()
+        );
+        let normalized =
+            ai_hist::sources::normalize_source_evidence("claude", &id, evidence).unwrap();
+        let serialized = serde_json::to_string(&normalized).unwrap();
+        let expected = super::super::claude_chat::proof::visible(
+            &app,
+            &std::env::var("CLAUDE_CHAT_TEST_ORG").expect("explicit test organization"),
+            shallow
+                .raw_path
+                .as_ref()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let captured = tempfile::tempdir_in(&home).unwrap();
+        let read =
+            super::native::proof::intake_and_read(&normalized, captured.path(), &id).unwrap();
+        let observed = read
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter(|block| block.kind == ai_hist::BlockKind::Text)
+            .filter_map(|block| {
+                let role = match &block.role {
+                    ai_hist::Role::User => "user",
+                    ai_hist::Role::Assistant => "assistant",
+                    _ => return None,
+                };
+                Some((role.to_owned(), block.text.clone()?))
+            })
+            .collect();
+        let matched = super::super::claude_chat::proof::verify(&expected, observed).unwrap();
+        println!("Ordered visible/native public-read text turns matched: {matched}");
+        assert!(serialized.contains("RELAY_CHAT_INJECTION_TEST_20261224_A"));
+        assert!(serialized.contains("RELAY_CHAT_INJECTION_ACK_A"));
+        assert!(serialized.contains("Agent Relay"));
+        println!("Normalized history records: {}; normalized session events: {}; injection and acknowledgement preserved: true", normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::History).count(), normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::SessionEvent).count());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_tests;

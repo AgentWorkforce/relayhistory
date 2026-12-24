@@ -284,3 +284,32 @@ image-only turn. Unsupported or oversized references become explicit unavailable
 blocks. Copies increase database and upload size; replay therefore needs bounded
 pages that preserve whole supported images. This policy validates raster headers
 and size, not image semantics or visual redaction.
+
+
+### Claude Desktop cloud chat evidence
+
+The optional Rust host supplies explicitly shared Claude Desktop app-data roots.
+The cache supplies conversation/native-session discovery for the authenticated
+organization, never transcript content or a history cutoff. The provider API
+confirms the session ID and unique Chat binding. Only a first-page teleport 404
+permits native `/events` fallback. Native acquisition validates all pages,
+provider termination evidence, contiguous sequences from one, exact duplicates,
+and unambiguous container identity. Invalid ranges return `EVIDENCE_PARTIAL`.
+
+| Claude Desktop Chat evidence | Coverage | Evidence and limits |
+| --- | --- | --- |
+| Conversation/native mapping | ◐ | Active cached conversation rows in the authenticated organization, verified remotely; uncached, archived and deleted rows are unavailable. |
+| Native container history | ◐ | Authenticated native payloads preserve message IDs, timestamps, parent and tool links. Sequence continuity proves this returned container range, not whole Chat ancestry. |
+| Pre-container, legacy and other branches | — | No authorized complete Chat REST history source was verified. The current Code OAuth grant returns 403. No cookie fallback or cached/native content merge. |
+| Evidence kinds | ◐ | Existing normalized output includes complete parser-supported container kinds including empty sets, without relationship coverage, exposing partial capability to consumers. |
+| macOS acquisition | ◐ | Authenticated native snapshot contains74 events; normalized output preserves all10 visible text turns in order, five history prompts,36 session events and the marked injection/acknowledgement. Native sequence/block indices break equal-timestamp ties; public reads retain timestamp-primary ordering. Previous cache-merge passes are not completeness evidence. |
+| Windows acquisition | ◐ | Hellerud native API snapshot contains95 events; all6 visible text turns match in order, including original prompt and marked injection/ACK verified on screen. The production reader/range modules pass16 native Windows tests. Installed Desktop upload remains pending. |
+
+The cache reader follows active LevelDB manifests and tombstones without opening
+or locking the engine or changing provider files. Stored bytes, expanded blocks,
+reconstructed keys, record counts and V8 reference expansion have bounded budgets.
+Synthetic tests cover WAL/CRC, stale tables, tombstones, variable-width database
+IDs, V8 framing/reference limits, pagination, gaps, duplicates and identity.
+Manual profile tests require explicit credential and app-data roots; CI never
+reads ambient profiles. Full teleport acquisition retains its existing contract
+and does not depend on cache availability.
