@@ -22,6 +22,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Rust API
 
+- The object-store plugin's `ObjectKey` supports standard string parsing through `FromStr`, with the same validation as `TryFrom<&str>`.
 - Added `Source::Aside` for filtering and reading persisted Aside desktop task history.
 
 ## [0.66.2] - 2026-12-17

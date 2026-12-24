@@ -96,6 +96,14 @@ impl TryFrom<&str> for ObjectKey {
     }
 }
 
+impl std::str::FromStr for ObjectKey {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +113,10 @@ mod tests {
         let key =
             "acme/v1/ws=w1/m=m1/h=claude/d=2026/10/25/s=abc/raw/0000000001-0-deadbeef.jsonl.zst";
         assert_eq!(ObjectKey::new(key).unwrap().as_str(), key);
+        assert_eq!(
+            key.parse::<ObjectKey>().unwrap(),
+            ObjectKey::try_from(key).unwrap()
+        );
         assert_eq!(
             ObjectKey::new(key).unwrap().file_name(),
             "0000000001-0-deadbeef.jsonl.zst"
@@ -117,8 +129,12 @@ mod tests {
             "", "/a", "a/", "a//b", "a/./b", "a/../b", ".rh/x", "a b", "a\\b", "a%20b", "a\nb", "é",
         ] {
             assert!(ObjectKey::new(bad).is_err(), "{bad:?} should be rejected");
+            assert!(ObjectKey::try_from(bad).is_err());
+            assert!(bad.parse::<ObjectKey>().is_err());
         }
         assert!(ObjectKey::new("x".repeat(1025)).is_err());
+        assert!(ObjectKey::try_from("x".repeat(1025).as_str()).is_err());
+        assert!("x".repeat(1025).parse::<ObjectKey>().is_err());
     }
 
     #[test]
