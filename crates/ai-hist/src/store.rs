@@ -2,7 +2,7 @@ mod history_identity;
 use anyhow::{Context, Result};
 #[cfg(feature = "opencode-backup")]
 use rusqlite::MAIN_DB;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;

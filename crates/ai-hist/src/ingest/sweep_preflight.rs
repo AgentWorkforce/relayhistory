@@ -24,7 +24,7 @@ pub(super) fn preflight_free_space(db_path: &Path, state_path: &Path) -> Result<
 }
 
 pub(super) fn finish_sweep_wal_and_stats(
-    conn: &Connection,
+    conn: &mut Connection,
     db_path: &Path,
     total_inserted: usize,
 ) -> Result<()> {

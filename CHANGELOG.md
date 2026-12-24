@@ -22,6 +22,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Rust API
 
+- The engine and optional Rust provider plugin use rusqlite 0.41.1 consistently, including fallible unsigned conversions and mutable callback registration. Scoped continuity lookups remain indexed and temporary busy budgets restore the production retry handler. Consumers using the unstable SQLite access API must use the matching dependency version.
+
 - Added `Source::Aside` for filtering and reading persisted Aside desktop task history.
 
 ## [0.66.2] - 2026-12-17

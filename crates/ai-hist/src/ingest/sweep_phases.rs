@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn claude_history_is_checkpointed_before_metadata_can_be_cancelled() {
         use std::{cell::RefCell, rc::Rc};
-        let f = fixture();
+        let mut f = fixture();
         let scope = SweepScope::only(["claude"]);
         let progress = Rc::new(RefCell::new(Vec::new()));
         let observed = progress.clone();
@@ -404,7 +404,7 @@ mod tests {
             || {
                 with_capture_stop(
                     move || stop.borrow().last().is_some_and(|s| s == "claude"),
-                    || sync_basic(&f.conn, &f.db, &f.roots, true, &scope),
+                    || sync_basic(&mut f.conn, &f.db, &f.roots, true, &scope),
                 )
             },
         )
