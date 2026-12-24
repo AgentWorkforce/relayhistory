@@ -323,20 +323,27 @@ pub(super) fn excerpt_one_line(raw: &str) -> String {
 }
 
 fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::claude_chat::Chat>> {
-    let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
+    let mut cached = BTreeMap::<String, super::claude_chat::CachedChat>::new();
     for root in roots {
         for chat in super::claude_chat::read(root, organization)? {
-            match chats.get(&chat.session_id) {
-                Some(old) if old.uuid != chat.uuid => {
-                    anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
-                }
+            match cached.get(&chat.uuid) {
                 Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
                 }
                 _ => {
-                    chats.insert(chat.session_id.clone(), chat);
+                    cached.insert(chat.uuid.clone(), chat);
                 }
             }
         }
+    }
+    let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
+    for chat in cached.into_values().filter_map(|cached| cached.chat) {
+        if chats
+            .get(&chat.session_id)
+            .is_some_and(|old| old.uuid != chat.uuid)
+        {
+            anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings");
+        }
+        chats.insert(chat.session_id.clone(), chat);
     }
     Ok(chats.into_values().filter(|chat| !chat.excluded).collect())
 }
@@ -482,36 +489,4 @@ mod desktop_integration_smoke {
 }
 
 #[cfg(test)]
-mod exclusion_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn newer_exclusions_survive_union_before_discovery_filtering() {
-        let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_excluded","updated_at":"2026-12-23T08:00:00Z"});
-        for exclusion in ["is_archived", "is_temporary"] {
-            let mut excluded = active.clone();
-            excluded["updated_at"] = json!("2026-12-24T08:00:00Z");
-            excluded[exclusion] = json!(true);
-            let snapshot = |rows: Value| {
-                super::super::claude_chat::snapshot_tests::cache(
-                    json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org"}],"state":{"data":{"pages":[{"data":rows}]}}}]}}),
-                )
-            };
-            let old = snapshot(json!([active]));
-            let newer = snapshot(json!([excluded]));
-            for roots in [
-                vec![old.path().into(), newer.path().into()],
-                vec![newer.path().into(), old.path().into()],
-            ] {
-                assert!(cached_chats(&roots, "org").unwrap().is_empty());
-            }
-            for rows in [json!([active, excluded]), json!([excluded, active])] {
-                let joined = snapshot(rows);
-                assert!(cached_chats(&[joined.path().into()], "org")
-                    .unwrap()
-                    .is_empty());
-            }
-        }
-    }
-}
+mod exclusion_tests;

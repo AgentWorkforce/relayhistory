@@ -1,0 +1,83 @@
+use super::*;
+use serde_json::json;
+
+fn snapshot(rows: Value) -> tempfile::TempDir {
+    super::super::claude_chat::snapshot_tests::cache(
+        json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org"}],"state":{"data":{"pages":[{"data":rows}]}}}]}}),
+    )
+}
+
+#[test]
+fn newer_exclusions_survive_union_before_discovery_filtering() {
+    let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_excluded","updated_at":"2026-12-23T08:00:00Z"});
+    for exclusion in ["is_archived", "is_temporary"] {
+        let mut excluded = active.clone();
+        excluded["updated_at"] = json!("2026-12-24T08:00:00Z");
+        excluded[exclusion] = json!(true);
+        let old = snapshot(json!([active]));
+        let newer = snapshot(json!([excluded]));
+        for roots in [
+            vec![old.path().into(), newer.path().into()],
+            vec![newer.path().into(), old.path().into()],
+        ] {
+            assert!(cached_chats(&roots, "org").unwrap().is_empty());
+        }
+        for rows in [json!([active, excluded]), json!([excluded, active])] {
+            let joined = snapshot(rows);
+            assert!(cached_chats(&[joined.path().into()], "org")
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn exclusions_without_native_ids_shadow_older_active_mappings() {
+    let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_excluded","updated_at":"2026-12-23T08:00:00Z"});
+    for exclusion in ["is_archived", "is_temporary"] {
+        for native_id in [None, Some(Value::Null), Some(json!("invalid-id"))] {
+            for at in ["2026-12-23T08:00:00Z", "2026-12-24T08:00:00Z"] {
+                let mut excluded = active.clone();
+                excluded["updated_at"] = json!(at);
+                excluded[exclusion] = json!(true);
+                excluded
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("workspace_session_id");
+                if let Some(id) = &native_id {
+                    excluded["workspace_session_id"] = id.clone();
+                }
+                let old = snapshot(json!([active]));
+                let newer = snapshot(json!([excluded]));
+                for roots in [
+                    vec![old.path().into(), newer.path().into()],
+                    vec![newer.path().into(), old.path().into()],
+                ] {
+                    assert!(cached_chats(&roots, "org").unwrap().is_empty());
+                }
+                for rows in [json!([active, excluded]), json!([excluded, active])] {
+                    let joined = snapshot(rows);
+                    assert!(cached_chats(&[joined.path().into()], "org")
+                        .unwrap()
+                        .is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strictly_newer_active_mapping_can_restore_an_excluded_chat() {
+    let archived = json!({"uuid":"11111111-1111-4111-8111-111111111111","is_archived":true,"updated_at":"2026-12-23T08:00:00Z"});
+    let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_restored","updated_at":"2026-12-24T08:00:00Z"});
+    let old = snapshot(json!([archived]));
+    let newer = snapshot(json!([active]));
+    for roots in [
+        vec![old.path().into(), newer.path().into()],
+        vec![newer.path().into(), old.path().into()],
+    ] {
+        let found = cached_chats(&roots, "org").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_id, "cse_restored");
+    }
+}

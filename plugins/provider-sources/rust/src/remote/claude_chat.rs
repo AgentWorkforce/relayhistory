@@ -22,9 +22,18 @@ pub(super) struct Chat {
     pub excluded: bool,
 }
 
+/// An exclusion is meaningful even when Claude removes its native session ID.
+/// Retain UUID metadata until every cache root has been reconciled.
+pub(super) struct CachedChat {
+    pub uuid: String,
+    pub updated_ms: Option<i64>,
+    pub excluded: bool,
+    pub chat: Option<Chat>,
+}
+
 /// Platform locations are supplied by Desktop, separately from the private
 /// home holding a temporary Keychain credential. No ambient cookie reads.
-pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
+pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<CachedChat>> {
     let db = app.join("IndexedDB/https_claude.ai_0.indexeddb.leveldb");
     if !db.exists() {
         return Ok(Vec::new());
@@ -43,7 +52,7 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         roots.len() <= 8,
         "Claude cache database-count limit exceeded"
     );
-    let mut all = BTreeMap::<String, Chat>::new();
+    let mut all = BTreeMap::<String, CachedChat>::new();
     for key in roots {
         let root = data_record(app, &rows, key)?;
         let queries = root
@@ -52,14 +61,11 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
             .context("unsupported Claude Desktop query cache")?;
         let chats = chat_mappings(queries, organization);
         for chat in chats.into_values() {
-            match all.get(&chat.session_id) {
-                Some(old) if old.uuid != chat.uuid => {
-                    anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
-                }
+            match all.get(&chat.uuid) {
                 Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
                 }
                 _ => {
-                    all.insert(chat.session_id.clone(), chat);
+                    all.insert(chat.uuid.clone(), chat);
                 }
             }
         }
@@ -73,7 +79,7 @@ fn query_key<'a>(query: &'a Value, kind: &str, organization: &str) -> Option<&'a
         .then_some(key)
 }
 
-fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Chat> {
+fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, CachedChat> {
     let mut chats = BTreeMap::new();
     for query in queries {
         if query_key(query, "chat_conversation_list", organization).is_none() {
@@ -87,7 +93,7 @@ fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Chat
             .flatten()
         {
             if let Some(chat) = chat_mapping(row) {
-                if chats.get(&chat.uuid).is_none_or(|old: &Chat| {
+                if chats.get(&chat.uuid).is_none_or(|old: &CachedChat| {
                     (old.updated_ms, old.excluded) < (chat.updated_ms, chat.excluded)
                 }) {
                     chats.insert(chat.uuid.clone(), chat);
@@ -98,10 +104,9 @@ fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Chat
     chats
 }
 
-fn chat_mapping(row: &Value) -> Option<Chat> {
+fn chat_mapping(row: &Value) -> Option<CachedChat> {
     let uuid = row.get("uuid")?.as_str()?;
-    let session_id = row.get("workspace_session_id")?.as_str()?;
-    if !super::claude_web::is_claude_web_session_id(session_id) || !valid_uuid(uuid) {
+    if !valid_uuid(uuid) {
         return None;
     }
     let excluded = row.get("is_temporary").and_then(Value::as_bool) == Some(true)
@@ -111,13 +116,24 @@ fn chat_mapping(row: &Value) -> Option<Chat> {
             .and_then(Value::as_str)
             .and_then(crate::parse_iso_ms)
     };
-    Some(Chat {
+    let updated_ms = time("updated_at");
+    let chat = row
+        .get("workspace_session_id")
+        .and_then(Value::as_str)
+        .filter(|id| super::claude_web::is_claude_web_session_id(id))
+        .map(|session_id| Chat {
+            excluded,
+            uuid: uuid.into(),
+            session_id: session_id.into(),
+            title: row.get("name").and_then(Value::as_str).map(str::to_owned),
+            created_ms: time("created_at"),
+            updated_ms,
+        });
+    Some(CachedChat {
         excluded,
         uuid: uuid.into(),
-        session_id: session_id.into(),
-        title: row.get("name").and_then(Value::as_str).map(str::to_owned),
-        created_ms: time("created_at"),
-        updated_ms: time("updated_at"),
+        updated_ms,
+        chat,
     })
 }
 
@@ -461,6 +477,7 @@ pub(crate) mod snapshot_tests {
         let found: Vec<_> = read(dir.path(), "org-a")
             .unwrap()
             .into_iter()
+            .filter_map(|cached| cached.chat)
             .filter(|chat| !chat.excluded)
             .collect();
         assert_eq!(found.len(), 1);
