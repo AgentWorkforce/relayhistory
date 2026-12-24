@@ -121,6 +121,16 @@ pub(super) fn acquire_claude_remote_session_at(
     base_url: &str,
     transport: &dyn ClaudeSessionsTransport,
 ) -> Result<RemoteSessionEvidence> {
+    acquire_claude_with_cache(home, session_id, base_url, transport, &[])
+}
+
+fn acquire_claude_with_cache(
+    home: &Path,
+    session_id: &str,
+    base_url: &str,
+    transport: &dyn ClaudeSessionsTransport,
+    app_data: &[PathBuf],
+) -> Result<RemoteSessionEvidence> {
     let credentials_path = claude_credentials_path(home);
     if !credentials_path.is_file() {
         return Ok(RemoteSessionEvidence::CapabilityLimited {
@@ -160,22 +170,48 @@ pub(super) fn acquire_claude_remote_session_at(
         .filter(|value| !value.trim().is_empty())
         .context("CONNECTOR_FAILURE: Claude OAuth profile omitted organization.uuid")?;
 
+    let chat = cached_chats(app_data, org_uuid)?
+        .into_iter()
+        .find(|c| c.session_id == session_id);
+    if let Some(chat) = &chat {
+        validate_chat(chat, base_url, transport, &oauth.access_token, org_uuid)?;
+    }
     let mut records = Vec::new();
+    let mut native_sequences = Vec::new();
     let mut cursor: Option<String> = None;
     let mut source_bytes = profile.body.len();
+    // Unified Claude Chat/Cowork sessions expose the native event stream,
+    // but have no teleport transcript. Switch only on the first 404: an
+    // authentication failure or a later missing page must never look like
+    // a complete transcript from a different transport.
+    let mut native_events = false;
     for _ in 0..MAX_LIST_PAGES {
+        let endpoint = if native_events {
+            "events"
+        } else {
+            "teleport-events"
+        };
         let mut url = format!(
-            "{base_url}/v1/code/sessions/{session_id}/teleport-events?limit={CLAUDE_EVIDENCE_PAGE_LIMIT}"
+            "{base_url}/v1/code/sessions/{session_id}/{endpoint}?limit={CLAUDE_EVIDENCE_PAGE_LIMIT}"
         );
         if let Some(value) = cursor.as_deref() {
             url.push_str("&cursor=");
             url.push_str(&urlencode(value));
         }
-        let response = transport.get_with_headers(
+        let mut response = transport.get_with_headers(
             &url,
             &oauth.access_token,
             &[("x-organization-uuid", org_uuid)],
         )?;
+        if response.status == 404 && cursor.is_none() && !native_events {
+            native_events = true;
+            source_bytes = source_bytes.saturating_add(response.body.len());
+            response = transport.get_with_headers(
+                &format!("{base_url}/v1/code/sessions/{session_id}/events?limit={CLAUDE_EVIDENCE_PAGE_LIMIT}"),
+                &oauth.access_token,
+                &[("x-organization-uuid", org_uuid)],
+            )?;
+        }
         ensure_claude_teleport_status(response.status)?;
         source_bytes = source_bytes.saturating_add(response.body.len());
         anyhow::ensure!(
@@ -195,12 +231,72 @@ pub(super) fn acquire_claude_remote_session_at(
                 .context(
                     "CONNECTOR_FAILURE: Claude teleport evidence contains a malformed record",
                 )?;
-            records.push(record.clone());
+            let mut record = record.clone();
+            if native_events && record.get("timestamp").is_none() {
+                // Native user/tool messages can carry their only timestamp
+                // in the event envelope. Preserve that provider time rather
+                // than invent a capture-time timestamp for old messages.
+                if let Some(timestamp) = entry.get("created_at").filter(|v| v.is_string()) {
+                    record["timestamp"] = timestamp.clone();
+                }
+            }
+            if native_events {
+                native_sequences.push(
+                    entry
+                        .get("sequence_num")
+                        .and_then(|v| {
+                            v.as_u64().or_else(|| {
+                                v.as_str()
+                                    .filter(|s| {
+                                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                    .and_then(|s| s.parse().ok())
+                            })
+                        })
+                        .context("CONNECTOR_FAILURE: Claude native event omitted sequence_num")?,
+                );
+            }
+            records.push(record);
         }
         cursor = string_field(&payload, "next_cursor");
         if cursor.is_none() {
+            if native_events {
+                let mut ordered: Vec<_> = native_sequences.into_iter().zip(records).collect();
+                ordered.sort_by_key(|(sequence, _)| *sequence);
+                records = ordered.into_iter().map(|(_, record)| record).collect();
+            }
+            if let Some(chat) = &chat {
+                records = super::claude_chat::merge(chat, records)?;
+            }
+            if chat.is_some() {
+                for record in &mut records {
+                    let named = record
+                        .get("sessionId")
+                        .or_else(|| record.get("session_id"))
+                        .and_then(Value::as_str);
+                    anyhow::ensure!(named.is_none_or(|id|id==session_id || super::claude_chat::valid_uuid(id)), "CONNECTOR_FAILURE: native Claude chat record names another cloud session");
+                    if named.is_some() {
+                        let object = record
+                            .as_object_mut()
+                            .context("malformed native Claude record")?;
+                        object.remove("session_id");
+                        object.insert("sessionId".into(), Value::String(session_id.into()));
+                    }
+                }
+            }
             let encoded = serde_json::to_vec(&records)?;
-            let source_stamp = format!("teleport:{:x}", Sha256::digest(&encoded));
+            anyhow::ensure!(
+                encoded.len() <= MAX_REMOTE_EVIDENCE_BYTES,
+                "EVIDENCE_PARTIAL: combined Claude chat history exceeded the evidence-size limit"
+            );
+            let transport = if chat.is_some() {
+                "chat"
+            } else if native_events {
+                "events"
+            } else {
+                "teleport"
+            };
+            let source_stamp = format!("{transport}:{:x}", Sha256::digest(&encoded));
             return Ok(RemoteSessionEvidence::ClaudeFull {
                 records,
                 source_stamp,
@@ -307,7 +403,7 @@ fn load_claude_oauth(path: &Path) -> Result<ClaudeOauth> {
 }
 
 /// Is this a claude.ai code-session id (`session_…` / `cse_…`)?
-fn is_claude_web_session_id(id: &str) -> bool {
+pub(super) fn is_claude_web_session_id(id: &str) -> bool {
     let rest = id
         .strip_prefix("session_")
         .or_else(|| id.strip_prefix("cse_"));
@@ -383,6 +479,7 @@ pub struct ClaudeWebProvider {
     transport: Box<dyn ClaudeSessionsTransport>,
     limit: Option<usize>,
     fetched: FetchedRows,
+    app_data: Vec<PathBuf>,
 }
 
 impl ClaudeWebProvider {
@@ -398,7 +495,16 @@ impl ClaudeWebProvider {
             transport: Box::new(transport),
             limit,
             fetched: FetchedRows::default(),
+            app_data: Vec::new(),
         }
+    }
+
+    /// Include Claude Desktop chats from the explicitly shared app data roots.
+    /// These contain conversation content; cookies and app credentials are never read.
+    /// The native session mapping is checked with the authenticated provider API.
+    pub fn with_app_data(mut self, roots: Vec<PathBuf>) -> Self {
+        self.app_data = roots;
+        self
     }
 }
 
@@ -416,11 +522,12 @@ impl ShallowSessionProvider for ClaudeWebProvider {
         home: &Path,
         observation: &ai_hist::observations::SessionObservation,
     ) -> Result<RemoteSessionEvidence> {
-        acquire_claude_remote_session_at(
+        acquire_claude_with_cache(
             home,
             &observation.key.session_id,
             &self.base_url,
             self.transport.as_ref(),
+            &self.app_data,
         )
     }
 
@@ -501,6 +608,70 @@ impl ShallowSessionProvider for ClaudeWebProvider {
                 break;
             }
         }
+        if !self.app_data.is_empty() {
+            let response = self.transport.get_with_headers(
+                &format!("{}/api/oauth/profile", self.base_url),
+                &oauth.access_token,
+                &[],
+            )?;
+            ensure_claude_profile_status(response.status)?;
+            let profile: Value = serde_json::from_str(&response.body)?;
+            let org = profile
+                .pointer("/organization/uuid")
+                .and_then(Value::as_str)
+                .context("CONNECTOR_FAILURE: Claude profile omitted organization")?;
+            for chat in cached_chats(&self.app_data, org)? {
+                if rows.contains_key(&chat.session_id) {
+                    continue;
+                }
+                let metadata = validate_chat(
+                    &chat,
+                    &self.base_url,
+                    self.transport.as_ref(),
+                    &oauth.access_token,
+                    org,
+                )?;
+                let remote_updated = metadata
+                    .get("last_event_at")
+                    .and_then(Value::as_str)
+                    .and_then(crate::parse_iso_ms);
+                let at = chat.updated_ms.into_iter().chain(remote_updated).max();
+                let locator = chat.session_id.clone();
+                let title = chat.title.as_deref().map(excerpt);
+                let stamp = format!("chat:{}:{}", chat.uuid, at.unwrap_or_default());
+                rows.insert(
+                    locator.clone(),
+                    ShallowSession {
+                        source: "claude".into(),
+                        session_id: locator.clone(),
+                        title: title.clone(),
+                        first_prompt: title,
+                        first_activity_ms: chat.created_ms,
+                        last_activity_ms: at,
+                        raw_path: Some(format!("https://claude.ai/chat/{}", chat.uuid)),
+                        discovery_state: "shallow".into(),
+                        ..Default::default()
+                    },
+                );
+                candidates.push(Candidate {
+                    source: "claude",
+                    locator: locator.clone(),
+                    session_id: Some(locator),
+                    recency_hint_ms: at,
+                    stamp,
+                });
+            }
+        }
+        if !self.app_data.is_empty() {
+            candidates.sort_by(|a, b| {
+                b.recency_hint_ms
+                    .cmp(&a.recency_hint_ms)
+                    .then(a.locator.cmp(&b.locator))
+            });
+            if let Some(limit) = self.limit {
+                candidates.truncate(limit);
+            }
+        }
         *self
             .fetched
             .lock()
@@ -538,4 +709,111 @@ pub(super) fn excerpt_one_line(raw: &str) -> String {
         out.push('…');
     }
     out
+}
+
+fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::claude_chat::Chat>> {
+    let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
+    for root in roots {
+        for chat in super::claude_chat::read(root, organization)? {
+            match chats.get(&chat.session_id) {
+                Some(old) if old.updated_ms >= chat.updated_ms => {}
+                _ => {
+                    chats.insert(chat.session_id.clone(), chat);
+                }
+            }
+        }
+    }
+    Ok(chats.into_values().collect())
+}
+fn validate_chat(
+    chat: &super::claude_chat::Chat,
+    base: &str,
+    transport: &dyn ClaudeSessionsTransport,
+    token: &str,
+    org: &str,
+) -> Result<Value> {
+    let response = transport.get_with_headers(
+        &format!("{base}/v1/code/sessions/{}", chat.session_id),
+        token,
+        &[("x-organization-uuid", org)],
+    )?;
+    ensure_claude_teleport_status(response.status)?;
+    let payload: Value = serde_json::from_str(&response.body)?;
+    let metadata = payload.get("response_shape").unwrap_or(&payload);
+    let binding = format!("bard-conversation:{}", chat.uuid);
+    anyhow::ensure!(
+        metadata
+            .get("tags")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(&binding))),
+        "PERMISSION_DENIED: Claude chat cache does not match the provider's native session binding"
+    );
+    // Intentionally retain only the non-secret metadata used for discovery.
+    Ok(serde_json::json!({"last_event_at":metadata.get("last_event_at")}))
+}
+
+#[cfg(test)]
+mod desktop_integration_smoke {
+    use super::*;
+    /// Explicit opt-in only. Credentials are supplied in a caller-owned private
+    /// temporary home; this test never reads an ambient provider login.
+    #[test]
+    #[ignore]
+    fn authorized_chat_provider_roundtrip() {
+        let home = PathBuf::from(
+            std::env::var_os("CLAUDE_CHAT_TEST_HOME").expect("explicit credential home"),
+        );
+        let app = PathBuf::from(
+            std::env::var_os("CLAUDE_CHAT_TEST_APP").expect("explicit app data root"),
+        );
+        let id = std::env::var("CLAUDE_CHAT_TEST_SESSION").expect("explicit session");
+        let provider = ClaudeWebProvider::new(
+            claude_credentials_path(&home),
+            claude_api_base_url(),
+            UreqClaudeTransport,
+            None,
+        )
+        .with_app_data(vec![app.clone()]);
+        let conn = Connection::open_in_memory().unwrap();
+        let env = DiscoveryEnv::with_roots(&conn, home.clone(), home.join("unused.db"));
+        let candidates = provider.enumerate(&env, None).unwrap();
+        let c = candidates
+            .iter()
+            .find(|c| c.locator == id)
+            .expect("chat must be discovered from Desktop and validated remotely");
+        let shallow = provider
+            .read_shallow(&env.scan(), None, c)
+            .unwrap()
+            .unwrap();
+        assert!(shallow
+            .raw_path
+            .as_ref()
+            .unwrap()
+            .starts_with("https://claude.ai/chat/"));
+        let evidence = acquire_claude_with_cache(
+            &home,
+            &id,
+            &claude_api_base_url(),
+            &UreqClaudeTransport,
+            &[app],
+        )
+        .unwrap();
+        // Desktop adopts container UUIDs for a native tail; the completed cache
+        // already carries the canonical cloud session ID.
+        let RemoteSessionEvidence::ClaudeFull { records, .. } = &evidence else {
+            panic!("Claude evidence expected")
+        };
+        println!(
+            "Discovered Chat URL: {}; source records: {}",
+            shallow.raw_path.unwrap(),
+            records.len()
+        );
+        let normalized =
+            ai_hist::sources::normalize_source_evidence("claude", &id, evidence).unwrap();
+        let serialized = serde_json::to_string(&normalized).unwrap();
+        assert!(serialized.contains("RELAY_CHAT_INJECTION_TEST_20261224_A"));
+        assert!(serialized.contains("RELAY_CHAT_INJECTION_ACK_A"));
+        assert!(serialized.contains("Agent Relay"));
+        println!("Normalized history records: {}; normalized session events: {}; injection and acknowledgement preserved: true", normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::History).count(), normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::SessionEvent).count());
+    }
 }

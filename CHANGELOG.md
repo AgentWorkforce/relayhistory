@@ -13,9 +13,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. Full cached chat turns and subsequent native events hydrate together; partial cache windows report incomplete evidence.
+
 - Catalog sessions carry `lifecycle`: the durable state a harness keeps about a thread (archived and when, pinned, hidden, parent session, fork origin, shared, renamed, compaction count, reasoning effort), read from the harness's own store by `sync` for Codex, OpenCode, Claude Code sessions run by the Claude desktop app, Cursor, Grok, Antigravity, Kilo, Goose, Kimi, Droid, OMP, Qwen Code, Grok Bot and Mistral Vibe. A fact no store records is absent, never `false`. `docs/session-catalog.md` lists where each is read from. Sessions already catalogued gain their facts on the next `sync`.
 - `getSessionEvidence` reads a complete stored session snapshot with evidence-kind selection, optional transcript omission, provider identities and usage.
 - The CLI and SDK expose retention policy previews, explicitly applied bounded pruning with upload protection, and database compaction for reclaiming free space.
+
+### Rust API
+
+- `history-provider-sources::remote::provider_with_claude_app_data` and `ClaudeWebProvider::with_app_data` explicitly compose shared Desktop content roots separately from provider credentials. The `ai-hist` engine API is unchanged.
 
 ### Changed
 
@@ -24,6 +30,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Export schema version 3 carries stable prompt-event identity and source-order evidence; new readers continue accepting older snapshots.
 
 ### Fixed
+
+- `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving envelope timestamps and native sequence order.
 
 - Updated dependencies used for MCP requests, compressed session rollouts, and TLS verification in cloud provider sources.
 

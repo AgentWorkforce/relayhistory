@@ -22,6 +22,36 @@ by the provider CLIs. `RELAYHISTORY_CLAUDE_CREDENTIALS` and
 `ViewOrgSessions`; `send`'s `POST .../messages` additionally needs
 `ManageOrgSessions`, and a denied send answers `PERMISSION_DENIED`.
 
+Rust hosts may opt into Claude Desktop chat content with
+`remote::provider_with_claude_app_data(home, connector_id, instance, limit, roots)`
+(or `ClaudeWebProvider::with_app_data`). `home` still owns the Claude Code login;
+`roots` explicitly names the shared Desktop app data, so a temporary credential
+home never redirects content lookup. The source reads only the Claude-origin
+IndexedDB conversation cache, without opening LevelDB, taking its lock, reading
+cookies or recovering its journal. It follows CURRENT's active manifest and
+honors deletions. macOS and Windows hosts supply their own platform roots.
+
+Chat discovery requires a cached conversation-list row with a native `cse_…`
+ID in the API-authenticated organization. The provider confirms the
+`bard-conversation:<conversation UUID>` binding through the native session API;
+cache text cannot authorize a different account or session. The provider API's
+ordinary Code session list omits these chats. Open a chat in Claude Desktop to
+make its conversation mapping and full visible transcript available. The source
+never reconstructs missing conversations, uncached branches, attachment bodies,
+or an incomplete history window. Such a window reports `EVIDENCE_PARTIAL`.
+
+When teleport evidence is absent on the first page (404), Claude acquisition
+uses the native `/events` stream, sorting its numeric or decimal-string sequence
+numbers and keeping envelope timestamps when the payload has none. A full
+cached Chat transcript supplies completed turns up to the provider's
+`last_settled_at` watermark; subsequent native events supply the tail. The two
+transports use different message UUIDs, so the merge does not infer identity
+from equal text or timestamps. The native session must still be reachable with
+the current Claude Code sign-in. Bounds are 64 MiB per cache snapshot, 16 MiB
+per expanded cache value and combined evidence, and 100 native-event pages.
+The vendored V8 reader is from `blob-decoder` 0.2.2 (Apache-2.0, license beside
+its source), with padding support and a materialized-reference byte budget.
+
 `cursor-cloud` lists the API key owner's Cursor Cloud Agents through
 `GET /v1/agents` (archived agents included) and hydrates one through the v0
 `GET /v0/agents/{id}/conversation` endpoint — the only route that returns every

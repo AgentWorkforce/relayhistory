@@ -2,10 +2,10 @@
 name = "history-provider-sources"
 version = "0.63.1"
 edition = "2021"
-license = "MIT"
+license = "MIT AND Apache-2.0"
 repository = "https://github.com/AgentWorkforce/relayhistory"
 rust-version = "1.89"
-description = "Optional provider-native session sources for ai-hist: Claude web, Codex cloud, Devin cloud and Cursor Cloud Agents."
+description = "Optional provider-native session sources for ai-hist: Claude web/Desktop chats, Codex cloud, Devin cloud and Cursor Cloud Agents."
 readme = "README.md"
 keywords = ["ai", "history", "claude", "codex", "session"]
 categories = ["development-tools"]
@@ -24,6 +24,10 @@ rusqlite = { version = "=0.41.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+leveldb-core = "=0.1.2"
+thiserror = "2"
+crc32c = "0.6"
+snap = "1"
 ureq = { version = "2", features = ["json"] }
 
 [dev-dependencies]

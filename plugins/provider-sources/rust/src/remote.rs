@@ -35,6 +35,7 @@ pub use crate::sources::AcquiredEvidence as RemoteSessionEvidence;
 pub const MAX_REMOTE_MESSAGE_BYTES: usize = 64 * 1024;
 
 mod claude_web;
+mod claude_chat;
 mod codex_diff;
 mod cursor_cloud;
 mod cursor_hydrate;
@@ -61,7 +62,7 @@ use devin_auth::{devin_provider_at, devin_status};
 pub use devin_cloud::DevinCloudProvider;
 
 mod dispatch;
-pub use dispatch::provider;
+pub use dispatch::{provider, provider_with_claude_app_data};
 
 mod send;
 pub use send::{send_remote_message_at, send_remote_message_with, RemoteCredential};

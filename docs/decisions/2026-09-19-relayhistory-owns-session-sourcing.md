@@ -609,3 +609,16 @@ inputs retain their existing acquisition boundaries. This does not broaden
 selected-only consent or replace the full destination-repair audit. See
 [sourcing SDK scheduling](../sourcing-sdk.md#incremental-embedder-scheduling)
 for the per-input limitations and continuity recovery cadence.
+
+
+### Claude Desktop cloud chat evidence
+
+The optional `history-provider-sources` Rust host can explicitly supply shared
+Claude Desktop app-data roots. `claude-web` reads cached conversation mapping
+and visible full history for the API-authenticated organization, validates each
+conversation-to-native-session binding, and combines completed cached turns
+with the native event stream after the provider's settled watermark. This
+covers user/assistant text and recorded content/tool blocks. Uncached chats or
+branches, partial windows and attachment bodies are not reconstructed. Source
+errors remain explicit. The local cache reader follows the active LevelDB
+manifest and tombstones without taking its lock or changing provider files.
