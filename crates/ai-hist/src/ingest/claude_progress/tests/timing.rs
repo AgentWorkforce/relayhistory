@@ -9,7 +9,11 @@ thread_local! {
     static HOLDS: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
 }
 
-fn profile(sql: &str, _: Duration) {
+fn profile(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Profile(statement, _) = event else {
+        return;
+    };
+    let sql = statement.sql();
     match sql.trim_end_matches(';') {
         "BEGIN IMMEDIATE" => START.set(Some(Instant::now())),
         "COMMIT" | "END" => {
@@ -37,7 +41,11 @@ fn measure(records: usize, payload: usize) -> (Duration, Vec<Duration>) {
     }
     drop(writer);
     let mut conn = crate::store::open_db(&home.path().join("probe.db")).unwrap();
-    conn.profile(Some(profile));
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+        Some(profile),
+    )
+    .unwrap();
     let start = Instant::now();
     sync_claude_session_metadata(&conn, &mut Map::new(), home.path()).unwrap();
     let elapsed = start.elapsed();
