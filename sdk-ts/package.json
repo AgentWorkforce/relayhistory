@@ -102,8 +102,7 @@
     "test:architecture": "node --test dist/architecture.test.js",
     "benchmark": "npm run build && node ../scripts/benchmark-native.mjs",
     "benchmark:hydration": "npm run build && node ../scripts/benchmark-hydration.mjs",
-    "lint": "tsc -p tsconfig.json --noEmit",
-    "prepare": "npm run build"
+    "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "ai-hist-native": "file:../crates/ai-hist-napi"
