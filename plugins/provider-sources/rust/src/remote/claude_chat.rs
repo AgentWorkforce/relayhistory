@@ -129,6 +129,9 @@ fn chat_mapping(row: &Value) -> Option<CachedChat> {
             created_ms: time("created_at"),
             updated_ms,
         });
+    if chat.is_none() && !excluded {
+        return None;
+    }
     Some(CachedChat {
         excluded,
         uuid: uuid.into(),

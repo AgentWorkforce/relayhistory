@@ -81,3 +81,69 @@ fn strictly_newer_active_mapping_can_restore_an_excluded_chat() {
         assert_eq!(found[0].session_id, "cse_restored");
     }
 }
+
+#[test]
+fn unmapped_active_rows_cannot_hide_usable_mappings() {
+    let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_valid","updated_at":"2026-12-23T08:00:00Z"});
+    for native_id in [None, Some(Value::Null), Some(json!("invalid-id"))] {
+        for at in ["2026-12-23T08:00:00Z", "2026-12-24T08:00:00Z"] {
+            let mut unmapped = active.clone();
+            unmapped["updated_at"] = json!(at);
+            unmapped
+                .as_object_mut()
+                .unwrap()
+                .remove("workspace_session_id");
+            if let Some(id) = &native_id {
+                unmapped["workspace_session_id"] = id.clone();
+            }
+            let valid = snapshot(json!([active]));
+            let invalid = snapshot(json!([unmapped]));
+            for roots in [
+                vec![valid.path().into(), invalid.path().into()],
+                vec![invalid.path().into(), valid.path().into()],
+            ] {
+                let found = cached_chats(&roots, "org").unwrap();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].session_id, "cse_valid");
+            }
+            for rows in [json!([active, unmapped]), json!([unmapped, active])] {
+                let joined = snapshot(rows);
+                let found = cached_chats(&[joined.path().into()], "org").unwrap();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].session_id, "cse_valid");
+            }
+        }
+    }
+}
+
+#[test]
+fn unmapped_active_rows_cannot_resurrect_pre_exclusion_mappings() {
+    let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_old","updated_at":"2026-12-22T08:00:00Z"});
+    for exclusion in ["is_archived", "is_temporary"] {
+        let mut excluded = active.clone();
+        excluded["updated_at"] = json!("2026-12-23T08:00:00Z");
+        excluded[exclusion] = json!(true);
+        excluded
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_session_id");
+        let unmapped = json!({"uuid":active["uuid"],"updated_at":"2026-12-24T08:00:00Z"});
+        let rows = [active.clone(), excluded, unmapped];
+        let roots: Vec<_> = rows.iter().map(|row| snapshot(json!([row]))).collect();
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let paths = order.map(|i| roots[i].path().into());
+            assert!(cached_chats(&paths, "org").unwrap().is_empty());
+            let joined = snapshot(json!(order.map(|i| &rows[i])));
+            assert!(cached_chats(&[joined.path().into()], "org")
+                .unwrap()
+                .is_empty());
+        }
+    }
+}
