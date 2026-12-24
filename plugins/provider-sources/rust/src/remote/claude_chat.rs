@@ -47,56 +47,7 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
     let Some(key) = root_key else {
         return Ok(Vec::new());
     };
-    let raw = &rows[key].value;
-    let mut s = raw.as_slice();
-    varint(&mut s)?; // IndexedDB record version
-    let mut value = s.to_vec();
-    if value.starts_with(&[255, 17, 1]) {
-        let mut wrapper = &value[3..];
-        let size = usize::try_from(varint(&mut wrapper)?)?;
-        let index = varint(&mut wrapper)?;
-        ensure!(
-            index == 0 && wrapper.is_empty() && size <= MAX_VALUE,
-            "unsupported Claude cache blob wrapper"
-        );
-        let mut blob_key = key.clone();
-        blob_key[3] = 3;
-        let mut metadata = rows
-            .get(&blob_key)
-            .context("Claude cache blob metadata missing")?
-            .value
-            .as_slice();
-        ensure!(
-            take(&mut metadata, 1)? == [0],
-            "unsupported Claude cache blob type"
-        );
-        let number = varint(&mut metadata)?;
-        let mime_len = usize::try_from(varint(&mut metadata)?)?;
-        let mime_bytes = take(
-            &mut metadata,
-            mime_len
-                .checked_mul(2)
-                .context("cache MIME length overflow")?,
-        )?;
-        let mime = utf16(mime_bytes)?;
-        ensure!(
-            mime == "application/vnd.blink-idb-value-wrapper",
-            "unsupported Claude cache blob MIME"
-        );
-        let blob_size = usize::try_from(varint(&mut metadata)?)?;
-        ensure!(
-            metadata.is_empty() && blob_size == size,
-            "Claude cache blob size mismatch"
-        );
-        let blob = app
-            .join("IndexedDB/https_claude.ai_0.indexeddb.blob")
-            .join(key[1].to_string())
-            .join(format!("{:02x}", number >> 8))
-            .join(format!("{number:x}"));
-        value = leveldb::bounded(&blob, MAX_VALUE)?;
-        ensure!(value.len() == size, "incomplete Claude cache blob");
-    }
-    let root = decode(&value)?;
+    let root = data_record(app, &rows, key)?;
     let queries = root
         .pointer("/clientState/queries")
         .and_then(Value::as_array)
@@ -186,8 +137,94 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         };
         chat.transcript = q.pointer("/state/data").cloned();
     }
+    // Claude's durable conversation store outlives the recent-query cache.
+    // Its own account fields must agree before its tree can fill an evicted
+    // transcript. This is the same Claude-origin database, not a login store.
+    for chat in chats.values_mut() {
+        if chat
+            .transcript
+            .as_ref()
+            .and_then(|t| t.pointer("/historyWindow/mode"))
+            .and_then(Value::as_str)
+            == Some("full")
+        {
+            continue;
+        }
+        let mut key = vec![0, 1, 1, 1, 1, 36];
+        key.extend(chat.uuid.encode_utf16().flat_map(u16::to_be_bytes));
+        if !rows.contains_key(&key) {
+            continue;
+        }
+        let saved = data_record(app, &rows, &key)?;
+        if saved.get("orgUuid").and_then(Value::as_str) == Some(organization)
+            && saved.get("conversationUuid").and_then(Value::as_str) == Some(&chat.uuid)
+            && saved
+                .pointer("/tree/conversationUuid")
+                .and_then(Value::as_str)
+                == Some(&chat.uuid)
+        {
+            chat.transcript = saved.get("tree").cloned();
+        }
+    }
     Ok(chats.into_values().collect())
 }
+fn data_record(
+    app: &Path,
+    rows: &BTreeMap<Vec<u8>, leveldb_core::Record>,
+    key: &Vec<u8>,
+) -> Result<Value> {
+    let raw = &rows[key].value;
+    let mut s = raw.as_slice();
+    varint(&mut s)?; // IndexedDB record version
+    let mut value = s.to_vec();
+    if value.starts_with(&[255, 17, 1]) {
+        let mut wrapper = &value[3..];
+        let size = usize::try_from(varint(&mut wrapper)?)?;
+        let index = varint(&mut wrapper)?;
+        ensure!(
+            index == 0 && wrapper.is_empty() && size <= MAX_VALUE,
+            "unsupported Claude cache blob wrapper"
+        );
+        let mut blob_key = key.clone();
+        blob_key[3] = 3;
+        let mut metadata = rows
+            .get(&blob_key)
+            .context("Claude cache blob metadata missing")?
+            .value
+            .as_slice();
+        ensure!(
+            take(&mut metadata, 1)? == [0],
+            "unsupported Claude cache blob type"
+        );
+        let number = varint(&mut metadata)?;
+        let mime_len = usize::try_from(varint(&mut metadata)?)?;
+        let mime_bytes = take(
+            &mut metadata,
+            mime_len
+                .checked_mul(2)
+                .context("cache MIME length overflow")?,
+        )?;
+        let mime = utf16(mime_bytes)?;
+        ensure!(
+            mime == "application/vnd.blink-idb-value-wrapper",
+            "unsupported Claude cache blob MIME"
+        );
+        let blob_size = usize::try_from(varint(&mut metadata)?)?;
+        ensure!(
+            metadata.is_empty() && blob_size == size,
+            "Claude cache blob size mismatch"
+        );
+        let blob = app
+            .join("IndexedDB/https_claude.ai_0.indexeddb.blob")
+            .join(key[1].to_string())
+            .join(format!("{:02x}", number >> 8))
+            .join(format!("{number:x}"));
+        value = leveldb::bounded(&blob, MAX_VALUE)?;
+        ensure!(value.len() == size, "incomplete Claude cache blob");
+    }
+    decode(&value)
+}
+
 pub(super) fn valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
@@ -496,6 +533,43 @@ mod snapshot_tests {
         assert!(found[0].transcript.is_some());
         assert!(read(dir.path(), "org-absent").unwrap().is_empty());
     }
+    #[test]
+    fn durable_saved_tree_recovers_an_evicted_query_only_for_the_same_organization() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let dir = cache(
+            json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-a"}],"state":{"data":{"pages":[{"data":[{"uuid":id,"workspace_session_id":"cse_valid"}]}]}}}]}}),
+        );
+        let log = dir
+            .path()
+            .join("IndexedDB/https_claude.ai_0.indexeddb.leveldb/000002.log");
+        for (seq, org) in [(2u64, "org-b"), (3, "org-a")] {
+            let saved = json!({"orgUuid":org,"conversationUuid":id,"tree":{"conversationUuid":id,"historyWindow":{"mode":"full"},"messages":[{"sender":"human","uuid":"old-user","created_at":"2026-12-24T08:00:00Z","content":[{"type":"text","text":"cached older history"}]}]}});
+            let mut key = vec![0, 1, 1, 1, 1, 36];
+            key.extend(id.encode_utf16().flat_map(u16::to_be_bytes));
+            let mut value = vec![1, 255, 21, 255, 16];
+            encode(&saved, &mut value);
+            let mut batch = seq.to_le_bytes().to_vec();
+            batch.extend(1u32.to_le_bytes());
+            batch.push(1);
+            n(key.len(), &mut batch);
+            batch.extend(key);
+            n(value.len(), &mut batch);
+            batch.extend(value);
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(&frame(&batch))
+                .unwrap();
+            let chats = read(dir.path(), "org-a").unwrap();
+            assert_eq!(chats[0].transcript.is_some(), org == "org-a");
+            if org == "org-a" {
+                assert_eq!(records(&chats[0]).unwrap().len(), 1);
+            }
+        }
+    }
+
     #[test]
     fn native_tail_starts_after_the_settled_watermark_without_guessing_ids() {
         let chat = Chat {
