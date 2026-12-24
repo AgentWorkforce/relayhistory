@@ -1,5 +1,7 @@
 use super::*;
 mod order;
+#[cfg(test)]
+pub(crate) mod proof;
 mod range;
 use range::canonicalize;
 pub(super) use range::{event_record, ordered, terminal_cursor};
@@ -147,31 +149,50 @@ mod order_tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn native_order_survives_normalization_with_reversed_clocks_and_equal_time_blocks() {
-        let raw = vec![
-            json!({"type":"user","uuid":"first","timestamp":"2026-12-24T08:02:00Z","message":{"role":"user","content":[{"type":"text","text":"first block"},{"type":"text","text":"second block"}]}}),
-            json!({"type":"assistant","uuid":"reply","timestamp":"2026-12-24T08:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}),
-        ];
-        let RemoteSessionEvidence::Normalized(snapshot) = evidence(raw, "cse_order", 20).unwrap()
-        else {
-            panic!("normalized expected")
-        };
-        let mut events: Vec<_> = snapshot
-            .records
-            .iter()
-            .filter(|r| {
-                r.kind == ai_hist::EvidenceKind::SessionEvent
-                    && r.payload.get("kind").and_then(Value::as_str) == Some("text")
-            })
-            .collect();
-        events.sort_by_key(|r| r.payload["source_order"].as_i64());
-        assert_eq!(
-            events
+    fn native_order_breaks_equal_time_ties_after_public_intake_and_read() {
+        for reversed_clocks in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let user_time = if reversed_clocks {
+                "2026-12-24T08:02:00Z"
+            } else {
+                "2026-12-24T08:01:00Z"
+            };
+            let raw = vec![
+                json!({"type":"user","uuid":"first","timestamp":user_time,"message":{"role":"user","content":[{"type":"text","text":"first block"},{"type":"text","text":"second block"}]}}),
+                json!({"type":"assistant","uuid":"reply","timestamp":"2026-12-24T08:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}),
+            ];
+            let RemoteSessionEvidence::Normalized(snapshot) =
+                evidence(raw, "cse_order", 20).unwrap()
+            else {
+                panic!("normalized expected")
+            };
+            let read = proof::intake_and_read(&snapshot, home.path(), "cse_order").unwrap();
+            let blocks: Vec<_> = read
+                .messages
                 .iter()
-                .map(|r| r.payload["text"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["first block", "second block", "reply"]
-        );
+                .flat_map(|message| &message.blocks)
+                .filter(|block| block.kind == ai_hist::BlockKind::Text)
+                .collect();
+            let texts: Vec<_> = blocks
+                .iter()
+                .map(|block| block.text.as_deref().unwrap())
+                .collect();
+            let expected = if reversed_clocks {
+                vec!["reply", "first block", "second block"]
+            } else {
+                vec!["first block", "second block", "reply"]
+            };
+            assert_eq!(texts, expected);
+            assert!(blocks.windows(2).all(|pair| pair[0].ts_ms <= pair[1].ts_ms));
+            assert_eq!(
+                blocks
+                    .iter()
+                    .find(|block| block.text.as_deref() == Some("first block"))
+                    .unwrap()
+                    .ts_ms,
+                crate::parse_iso_ms(user_time).unwrap()
+            );
+        }
     }
 }
 

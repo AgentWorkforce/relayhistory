@@ -454,29 +454,25 @@ mod desktop_integration_smoke {
                 .unwrap(),
         )
         .unwrap();
-        let mut events: Vec<_> = normalized
-            .records
+        let captured = tempfile::tempdir_in(&home).unwrap();
+        let read =
+            super::native::proof::intake_and_read(&normalized, captured.path(), &id).unwrap();
+        let observed = read
+            .messages
             .iter()
-            .filter(|r| r.kind == ai_hist::EvidenceKind::SessionEvent)
-            .filter(|r| r.payload.get("kind").and_then(Value::as_str) == Some("text"))
-            .collect();
-        events.sort_by_key(|r| {
-            r.payload
-                .get("source_order")
-                .and_then(Value::as_i64)
-                .unwrap_or_default()
-        });
-        let observed = events
-            .iter()
-            .filter_map(|r| {
-                Some((
-                    r.payload.get("role")?.as_str()?.to_owned(),
-                    r.payload.get("text")?.as_str()?.to_owned(),
-                ))
+            .flat_map(|message| &message.blocks)
+            .filter(|block| block.kind == ai_hist::BlockKind::Text)
+            .filter_map(|block| {
+                let role = match &block.role {
+                    ai_hist::Role::User => "user",
+                    ai_hist::Role::Assistant => "assistant",
+                    _ => return None,
+                };
+                Some((role.to_owned(), block.text.clone()?))
             })
             .collect();
         let matched = super::super::claude_chat::proof::verify(&expected, observed).unwrap();
-        println!("Ordered visible/native normalized text turns matched: {matched}");
+        println!("Ordered visible/native public-read text turns matched: {matched}");
         assert!(serialized.contains("RELAY_CHAT_INJECTION_TEST_20261224_A"));
         assert!(serialized.contains("RELAY_CHAT_INJECTION_ACK_A"));
         assert!(serialized.contains("Agent Relay"));

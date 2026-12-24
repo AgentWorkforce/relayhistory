@@ -2687,7 +2687,7 @@ fn deleted_cached_chat_does_not_poison_a_healthy_chat() {
     let a = "11111111-1111-4111-8111-111111111111";
     let b = "22222222-2222-4222-8222-222222222222";
     let app = super::claude_chat::snapshot_tests::cache(
-        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a"},{"uuid":b,"workspace_session_id":"cse_b"}]}]}}}]}}),
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a","updated_at":"2026-12-24T08:00:00Z"},{"uuid":b,"workspace_session_id":"cse_b","updated_at":"2026-12-23T08:00:00Z"}]}]}}}]}}),
     );
     let transport = Arc::new(ScriptedTransport::new(vec![
         (200, r#"{"data":[],"next_cursor":null}"#.into()),
@@ -2702,7 +2702,7 @@ fn deleted_cached_chat_does_not_poison_a_healthy_chat() {
         credentials,
         "https://api.example.test".into(),
         transport,
-        None,
+        Some(1),
     )
     .with_app_data(vec![app.path().into()]);
     let conn = catalog();
@@ -2743,4 +2743,34 @@ fn a_full_observation_cannot_downgrade_from_teleport_to_a_native_container() {
     let error = provider.acquire(home.path(), &observation).unwrap_err();
     assert!(error.to_string().starts_with("EVIDENCE_PARTIAL:"));
     assert!(error.to_string().contains("previously full observation"));
+}
+
+#[test]
+fn existing_code_rows_do_not_spend_the_cached_chat_limit() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    let a = "11111111-1111-4111-8111-111111111111";
+    let b = "22222222-2222-4222-8222-222222222222";
+    let app = super::claude_chat::snapshot_tests::cache(
+        serde_json::json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],"state":{"data":{"pages":[{"data":[{"uuid":a,"workspace_session_id":"cse_a","updated_at":"2026-12-24T08:00:00Z"},{"uuid":b,"workspace_session_id":"cse_b","updated_at":"2026-12-23T08:00:00Z"}]}]}}}]}}),
+    );
+    let transport=Arc::new(ScriptedTransport::new(vec![
+        (200,serde_json::json!({"data":[{"id":"cse_a","last_event_at":"2026-12-10T08:00:00Z"}],"next_cursor":null}).to_string()),
+        (200,r#"{"organization":{"uuid":"org-test"}}"#.into()),
+        (200,serde_json::json!({"id":"cse_b","tags":[format!("bard-conversation:{b}")]}).to_string()),
+    ]));
+    let provider = ClaudeWebProvider::new(
+        credentials,
+        "https://api.example.test".into(),
+        transport.clone(),
+        Some(1),
+    )
+    .with_app_data(vec![app.path().into()]);
+    let conn = catalog();
+    let env = env_at(&conn, home.path());
+    let rows = provider.enumerate(&env, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].locator, "cse_b");
+    assert_eq!(transport.calls.lock().unwrap().len(), 3);
 }

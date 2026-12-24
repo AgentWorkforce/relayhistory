@@ -63,11 +63,7 @@ impl ClaudeWebProvider {
             }
         };
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
-        chats.truncate(
-            self.limit
-                .unwrap_or(CLAUDE_PAGE_LIMIT)
-                .min(CLAUDE_PAGE_LIMIT),
-        );
+        chats.truncate(CLAUDE_PAGE_LIMIT);
         for chat in chats {
             if rows.contains_key(&chat.session_id) {
                 continue;

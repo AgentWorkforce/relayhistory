@@ -57,8 +57,8 @@ report `EVIDENCE_PARTIAL`. An observation already marked full cannot fall back
 to narrower native evidence after a teleport 404; its existing history remains
 intact. Native records retain their payload message IDs,
 timestamps, parents and tool links. Native message identity and block indices
-carry provider sequence order into normalized `source_order`; clocks do not
-establish that order. SDK control/authentication, rate-limit and compaction-state
+populate normalized `source_order` for equal-time ties. Public reads keep
+provider timestamps primary, including when their clocks go backward. SDK control/authentication, rate-limit and compaction-state
 channels are excluded after validating the entire range, so private protocol
 payloads cannot become conversation text. The envelope timestamp fills an absent
 payload time. One unambiguous container UUID is normalized to the requested
