@@ -115,6 +115,7 @@ pub(super) fn acquire_remote_session_at(
     }
 }
 
+#[cfg(test)]
 pub(super) fn acquire_claude_remote_session_at(
     home: &Path,
     session_id: &str,

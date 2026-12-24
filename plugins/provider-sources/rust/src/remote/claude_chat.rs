@@ -236,7 +236,7 @@ pub(super) fn valid_uuid(s: &str) -> bool {
         })
 }
 fn utf16(s: &[u8]) -> Result<String> {
-    ensure!(s.len() % 2 == 0, "odd Claude cache UTF-16 string");
+    ensure!(s.len().is_multiple_of(2), "odd Claude cache UTF-16 string");
     Ok(String::from_utf16(
         &s.chunks_exact(2)
             .map(|p| u16::from_be_bytes([p[0], p[1]]))
@@ -244,6 +244,10 @@ fn utf16(s: &[u8]) -> Result<String> {
     )?)
 }
 fn decode(raw: &[u8]) -> Result<Value> {
+    ensure!(
+        raw.len() <= MAX_VALUE,
+        "Claude cache value-size limit exceeded"
+    );
     let expanded;
     let data = if raw.starts_with(&[255, 17, 2]) {
         let compressed = &raw[3..];
