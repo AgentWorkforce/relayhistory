@@ -6,7 +6,7 @@ Installing a package does not change local data sources.
 
 | Optional package | Connector IDs | Evidence |
 |---|---|---|
-| `@relayhistory/provider-sources` | `claude-web`, `codex-cloud`, `devin-cloud`, `cursor-cloud` | Claude teleport events; Codex supported task diff; Devin org session messages; Cursor Cloud Agent prompts and replies |
+| `@relayhistory/provider-sources` | `claude-web`, `codex-cloud`, `devin-cloud`, `cursor-cloud` | Claude teleport/native events and explicitly shared Desktop chat caches; Codex supported task diff; Devin org session messages; Cursor Cloud Agent prompts and replies |
 
 ```json
 {"plugins":[{"module":"@relayhistory/provider-sources","options":{"connectors":["claude-web"],"instanceId":"personal"}}]}
