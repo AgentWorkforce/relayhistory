@@ -1134,6 +1134,7 @@ jobs:
           npm --prefix crates/ai-hist-napi ci
           npm --prefix crates/ai-hist-napi run build:debug
           npm --prefix sdk-ts ci
+          npm --prefix sdk-ts run build
           for plugin in provider-sources; do
             npm --prefix "plugins/$plugin/sdk" ci --ignore-scripts
             npm --prefix "plugins/$plugin/sdk" run build

@@ -25,7 +25,6 @@ try {
   const pkg = JSON.parse(readFileSync(join(root, 'sdk-ts/package.json'), 'utf8'));
   assert.equal(pkg.bin['ai-hist'], './dist/cli.js');
   pkg.dependencies['ai-hist-native'] = pkg.version;
-  delete pkg.scripts.prepare;
   writeFileSync(join(stage, 'package.json'), JSON.stringify(pkg, null, 2));
   cpSync(join(root, 'sdk-ts/dist'), join(stage, 'dist'), { recursive: true });
   cpSync(join(root, 'sdk-ts/README.md'), join(stage, 'README.md'));

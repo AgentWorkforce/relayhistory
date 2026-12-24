@@ -32,6 +32,8 @@ npm --prefix sdk-ts run typecheck
 npm --prefix sdk-ts test
 ```
 
+Every directory with a `package-lock.json` sets `ignore-scripts=true` in its `.npmrc`. `npm ci` there does not build anything, and `prepare`, `prepublishOnly` and `pre*`/`post*` hooks never run. Call each build step explicitly, including `npm --prefix sdk-ts run build` before building `plugins/provider-sources/sdk`.
+
 Check provider output with `npm run providers:check`. Run `npm --prefix agent test` for the layered agent.
 
 ## Coordination
