@@ -20,6 +20,7 @@
   "files": [
     "dist/index.*",
     "dist/helper.*",
+    "!dist/*.test.*",
     "bin/",
     "README.md"
   ],
