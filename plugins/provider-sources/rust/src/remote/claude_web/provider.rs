@@ -43,6 +43,13 @@ impl ClaudeWebProvider {
         candidates: &mut Vec<Candidate>,
         rows: &mut BTreeMap<String, ShallowSession>,
     ) -> Result<()> {
+        let limit = self
+            .limit
+            .unwrap_or(CLAUDE_PAGE_LIMIT)
+            .min(CLAUDE_PAGE_LIMIT);
+        if limit == 0 {
+            return Ok(());
+        }
         let response = self.transport.get_with_headers(
             &format!("{}/api/oauth/profile", self.base_url),
             token,
@@ -64,6 +71,7 @@ impl ClaudeWebProvider {
         };
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
         chats.truncate(CLAUDE_PAGE_LIMIT);
+        let mut validated = 0;
         for chat in chats {
             if rows.contains_key(&chat.session_id) {
                 continue;
@@ -102,6 +110,10 @@ impl ClaudeWebProvider {
                 recency_hint_ms: at,
                 stamp,
             });
+            validated += 1;
+            if validated == limit {
+                break;
+            }
         }
         Ok(())
     }

@@ -45,7 +45,9 @@ available. The cache is discovery metadata only: cached transcripts and settled
 watermarks never supply or discard history records. Deleted remote rows are
 skipped; invalid authentication or conflicting bindings fail closed. At most
 100 recent cached rows are scanned per discovery pass; duplicates and deleted
-rows do not spend the host result limit. An unreadable cache reports unavailable Chat discovery while preserving
+rows do not spend the host result limit. Validation stops once that many healthy
+Chat candidates are available; known candidates are then merged and sorted using
+cache/provider recency. Unread rows have no asserted remote recency. An unreadable cache reports unavailable Chat discovery while preserving
 healthy authenticated Code rows.
 
 Only a first-page teleport 404 permits fallback to authenticated `/events`.
