@@ -20,7 +20,8 @@ impl<'a> Steps<'a> {
                 measured.fetch_add(1, Ordering::Relaxed);
                 false
             }),
-        ).unwrap();
+        )
+        .unwrap();
         Self { conn, count }
     }
 }
