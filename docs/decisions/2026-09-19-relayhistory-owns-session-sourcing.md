@@ -288,27 +288,28 @@ and size, not image semantics or visual redaction.
 
 ### Claude Desktop cloud chat evidence
 
-The optional `history-provider-sources` Rust host can explicitly supply shared
-Claude Desktop app-data roots. `claude-web` reads cached conversation mapping
-and visible full history for the API-authenticated organization, validates each
-conversation-to-native-session binding, and combines completed cached turns
-with the native event stream after the provider's settled watermark. This
-covers user/assistant text and recorded content/tool blocks. Uncached chats or
-branches, partial windows and attachment bodies are not reconstructed. Source
-errors remain explicit. The local cache reader follows the active LevelDB
-manifest and tombstones without taking its lock or changing provider files.
-
+The optional Rust host supplies explicitly shared Claude Desktop app-data roots.
+The cache supplies conversation/native-session discovery for the authenticated
+organization, never transcript content or a history cutoff. The provider API
+confirms the session ID and unique Chat binding. Only a first-page teleport 404
+permits native `/events` fallback. Native acquisition validates all pages,
+provider termination evidence, contiguous sequences from one, exact duplicates,
+and unambiguous container identity. Invalid ranges return `EVIDENCE_PARTIAL`.
 
 | Claude Desktop Chat evidence | Coverage | Evidence and limits |
 | --- | --- | --- |
-| Conversation/native session mapping | ◐ | Cached active conversation rows in the authenticated organization, confirmed by the provider API; uncached and archived conversations are not enumerated. |
-| Visible prompt/reply history | ◐ | Full cached window plus timestamped native tail; partial windows, malformed times and ambiguous settled-millisecond events report incomplete evidence. |
-| Recorded content/tool blocks | ◐ | Preserved from available native records and cached messages; missing branches and attachment bodies are not reconstructed. |
-| macOS acquisition | ◐ | Explicit authorized provider test preserved five prompt/reply pairs and the marked injected turn/acknowledgement after normalization. |
-| Windows acquisition | ◐ | Native reader recovered six full cached messages and merged 95 API events to 18 records, preserving original and marked injected turns. This is not installed Desktop upload proof. |
+| Conversation/native mapping | ◐ | Active cached conversation rows in the authenticated organization, verified remotely; uncached, archived and deleted rows are unavailable. |
+| Native container history | ◐ | Authenticated native payloads preserve message IDs, timestamps, parent and tool links. Sequence continuity proves this returned container range, not whole Chat ancestry. |
+| Pre-container, legacy and other branches | — | No authorized complete Chat REST history source was verified. The current Code OAuth grant returns 403. No cookie fallback or cached/native content merge. |
+| Evidence kinds | ◐ | Existing normalized output includes complete parser-supported container kinds including empty sets, without relationship coverage, exposing partial capability to consumers. |
+| macOS acquisition | ◐ | Authenticated native snapshot contains74 events; normalized output preserves all10 visible text turns in order, five history prompts,36 session events and the marked injection/acknowledgement. Native sequence and block indices provide normalized source order. Previous cache-merge passes are not completeness evidence. |
+| Windows acquisition | ◐ | Hellerud native API snapshot contains95 events; all6 visible text turns match in order, including original prompt and marked injection/ACK verified on screen. The production reader/range modules pass16 native Windows tests. Installed Desktop upload remains pending. |
 
-Synthetic fixtures are generated in the direct plugin tests: active-manifest
-selection, WAL commit/CRC boundaries, tombstones, V8 padding, organization and
-conversation mismatch, incomplete windows, malformed timestamps and the settled
-boundary. Manual profile tests are ignored unless explicitly invoked with a
-caller-owned credential home and content root; CI never reads ambient profiles.
+The cache reader follows active LevelDB manifests and tombstones without opening
+or locking the engine or changing provider files. Stored bytes, expanded blocks,
+reconstructed keys, record counts and V8 reference expansion have bounded budgets.
+Synthetic tests cover WAL/CRC, stale tables, tombstones, variable-width database
+IDs, V8 framing/reference limits, pagination, gaps, duplicates and identity.
+Manual profile tests require explicit credential and app-data roots; CI never
+reads ambient profiles. Full teleport acquisition retains its existing contract
+and does not depend on cache availability.

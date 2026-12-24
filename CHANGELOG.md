@@ -8,7 +8,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. Full cached chat turns and subsequent native events hydrate together; partial cache windows, malformed timestamps and ambiguous merge boundaries report incomplete evidence.
+- The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. The cache supplies discovery metadata only. Authenticated native event snapshots cover the verified container, with partial coverage for unproved relationships and pre-container Chat history.
 
 - Aside desktop task history is a new opt-in source, `aside`. It is off by default because these tasks record browsing on signed-in sites: set `AI_HIST_ASIDE=1` or configure an explicit provider root. Each local account's `~/.aside/u/<n>/bayside.sqlite` (or `$ASIDE_HOME/u/<n>/bayside.sqlite` when an absolute `ASIDE_HOME` is set; task IDs stay the same as for that database reached through an explicit root) is read from one coherent WAL snapshot: prompts, answers, thinking, tool calls and results, and per-message usage. Deleted tasks are skipped and retired. Settings, credentials, the vault and image bytes are never read.
 
@@ -18,7 +18,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving envelope timestamps and native sequence order.
+- `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving native message identities, envelope timestamps and validated sequence order. Missing prefixes, gaps, conflicting duplicates, invalid pagination and attempts to replace a previously full observation with a narrower container return `EVIDENCE_PARTIAL`.
 
 - `SessionStore::forget_evidence` no longer deletes the only local copy of older Grok Bot entries. A Grok Bot session is now skipped, and counted in `skipped_unrecoverable`, once the app has dropped any entry stored for it from its bounded local tail; `include_unrecoverable` still forgets it. Previously such a session was forgotten by default and hydrating it restored only the entries still in the tail.
 

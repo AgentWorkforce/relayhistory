@@ -122,10 +122,14 @@ pub(super) fn acquire_claude_remote_session_at(
     base_url: &str,
     transport: &dyn ClaudeSessionsTransport,
 ) -> Result<RemoteSessionEvidence> {
-    acquire_claude_with_cache(home, session_id, base_url, transport, &[])
+    acquire_claude_with_cache(home, session_id, base_url, transport, &[], true)
 }
 
 mod acquire;
+#[cfg(test)]
+pub(super) use acquire::acquire_claude_with_cache;
+mod native;
+#[cfg(not(test))]
 use acquire::acquire_claude_with_cache;
 
 /// The Claude OAuth profile response status, as the connector error it
@@ -323,6 +327,9 @@ fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::clau
     for root in roots {
         for chat in super::claude_chat::read(root, organization)? {
             match chats.get(&chat.session_id) {
+                Some(old) if old.uuid != chat.uuid => {
+                    anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
+                }
                 Some(old) if old.updated_ms >= chat.updated_ms => {}
                 _ => {
                     chats.insert(chat.session_id.clone(), chat);
@@ -338,25 +345,41 @@ fn validate_chat(
     transport: &dyn ClaudeSessionsTransport,
     token: &str,
     org: &str,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
     let response = transport.get_with_headers(
         &format!("{base}/v1/code/sessions/{}", chat.session_id),
         token,
         &[("x-organization-uuid", org)],
     )?;
+    if response.status == 404 {
+        return Ok(None);
+    }
     ensure_claude_teleport_status(response.status)?;
     let payload: Value = serde_json::from_str(&response.body)?;
     let metadata = payload.get("response_shape").unwrap_or(&payload);
+    anyhow::ensure!(
+        metadata.get("id").and_then(Value::as_str) == Some(&chat.session_id),
+        "PERMISSION_DENIED: Claude metadata names another native session"
+    );
     let binding = format!("bard-conversation:{}", chat.uuid);
     anyhow::ensure!(
         metadata
             .get("tags")
             .and_then(Value::as_array)
-            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(&binding))),
+            .is_some_and(|tags| {
+                let bindings: Vec<_> = tags
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|tag| tag.starts_with("bard-conversation:"))
+                    .collect();
+                bindings == [binding.as_str()]
+            }),
         "PERMISSION_DENIED: Claude chat cache does not match the provider's native session binding"
     );
     // Intentionally retain only the non-secret metadata used for discovery.
-    Ok(serde_json::json!({"last_event_at":metadata.get("last_event_at")}))
+    Ok(Some(
+        serde_json::json!({"last_event_at":metadata.get("last_event_at")}),
+    ))
 }
 
 #[cfg(test)]
@@ -402,22 +425,58 @@ mod desktop_integration_smoke {
             &id,
             &claude_api_base_url(),
             &UreqClaudeTransport,
-            &[app],
+            std::slice::from_ref(&app),
+            true,
         )
         .unwrap();
         // Desktop adopts container UUIDs for a native tail; the completed cache
         // already carries the canonical cloud session ID.
-        let RemoteSessionEvidence::ClaudeFull { records, .. } = &evidence else {
+        let RemoteSessionEvidence::Normalized(normalized) = &evidence else {
             panic!("Claude evidence expected")
         };
         println!(
             "Discovered Chat URL: {}; source records: {}",
-            shallow.raw_path.unwrap(),
-            records.len()
+            shallow.raw_path.as_ref().unwrap(),
+            normalized.records.len()
         );
         let normalized =
             ai_hist::sources::normalize_source_evidence("claude", &id, evidence).unwrap();
         let serialized = serde_json::to_string(&normalized).unwrap();
+        let expected = super::super::claude_chat::proof::visible(
+            &app,
+            &std::env::var("CLAUDE_CHAT_TEST_ORG").expect("explicit test organization"),
+            shallow
+                .raw_path
+                .as_ref()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut events: Vec<_> = normalized
+            .records
+            .iter()
+            .filter(|r| r.kind == ai_hist::EvidenceKind::SessionEvent)
+            .filter(|r| r.payload.get("kind").and_then(Value::as_str) == Some("text"))
+            .collect();
+        events.sort_by_key(|r| {
+            r.payload
+                .get("source_order")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+        });
+        let observed = events
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.payload.get("role")?.as_str()?.to_owned(),
+                    r.payload.get("text")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let matched = super::super::claude_chat::proof::verify(&expected, observed).unwrap();
+        println!("Ordered visible/native normalized text turns matched: {matched}");
         assert!(serialized.contains("RELAY_CHAT_INJECTION_TEST_20261224_A"));
         assert!(serialized.contains("RELAY_CHAT_INJECTION_ACK_A"));
         assert!(serialized.contains("Agent Relay"));

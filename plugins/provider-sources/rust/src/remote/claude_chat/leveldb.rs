@@ -8,7 +8,49 @@ use std::{
     io::Read,
     path::Path,
 };
+mod table;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+struct SnapshotBudget {
+    expanded: usize,
+    materialized: usize,
+    records: usize,
+}
+impl Default for SnapshotBudget {
+    fn default() -> Self {
+        Self {
+            expanded: MAX_BYTES,
+            materialized: MAX_BYTES,
+            records: 250_000,
+        }
+    }
+}
+impl SnapshotBudget {
+    fn expand(&mut self, bytes: usize) -> Result<()> {
+        self.expanded = self
+            .expanded
+            .checked_sub(bytes)
+            .context("Claude cache expanded snapshot limit exceeded")?;
+        Ok(())
+    }
+    fn metadata(&mut self, bytes: usize) -> Result<()> {
+        self.materialized = self
+            .materialized
+            .checked_sub(bytes)
+            .context("Claude cache materialized snapshot limit exceeded")?;
+        Ok(())
+    }
+    fn record(&mut self, key: usize, value: usize) -> Result<()> {
+        self.records = self
+            .records
+            .checked_sub(1)
+            .context("Claude cache record-count limit exceeded")?;
+        self.metadata(
+            key.saturating_mul(2)
+                .saturating_add(value)
+                .saturating_add(128),
+        )
+    }
+}
 
 pub(super) fn read(dir: &Path) -> Result<BTreeMap<Vec<u8>, Record>> {
     for _ in 0..3 {
@@ -76,6 +118,10 @@ impl Manifest {
                 varint(s)?;
                 bytes(s)?;
                 bytes(s)?;
+                ensure!(
+                    self.tables.len() < 250_000 || self.tables.contains(&n),
+                    "Claude cache manifest table-count limit exceeded"
+                );
                 self.tables.insert(n);
             }
             9 => self.previous = varint(s)?,
@@ -90,6 +136,8 @@ fn read_snapshot(
     mut budget: usize,
 ) -> Result<BTreeMap<Vec<u8>, Record>> {
     let mut rows = BTreeMap::new();
+    let mut decoded = SnapshotBudget::default();
+    decoded.metadata(live.tables.len().saturating_mul(64))?;
     for n in &live.tables {
         let mut path = dir.join(format!("{n:06}.ldb"));
         if !path.exists() {
@@ -97,17 +145,18 @@ fn read_snapshot(
         }
         let data = bounded(&path, budget)?;
         budget = budget.saturating_sub(data.len());
-        for row in leveldb_core::parse_table_bytes(&data, &path)? {
+        for row in table::read(&data, &path, &mut decoded)? {
             keep(&mut rows, row);
         }
     }
-    read_logs(dir, live, &mut budget, &mut rows)?;
+    read_logs(dir, live, &mut budget, &mut decoded, &mut rows)?;
     Ok(rows)
 }
 fn read_logs(
     dir: &Path,
     live: &Manifest,
     budget: &mut usize,
+    decoded: &mut SnapshotBudget,
     rows: &mut BTreeMap<Vec<u8>, Record>,
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -127,13 +176,19 @@ fn read_logs(
         }
         let data = bounded(&path, *budget)?;
         *budget = budget.saturating_sub(data.len());
+        decoded.expand(data.len())?;
         for batch in logical_records(&data)? {
-            read_batch(&path, &batch, rows)?;
+            read_batch(&path, &batch, decoded, rows)?;
         }
     }
     Ok(())
 }
-fn read_batch(path: &Path, batch: &[u8], rows: &mut BTreeMap<Vec<u8>, Record>) -> Result<()> {
+fn read_batch(
+    path: &Path,
+    batch: &[u8],
+    decoded: &mut SnapshotBudget,
+    rows: &mut BTreeMap<Vec<u8>, Record>,
+) -> Result<()> {
     ensure!(batch.len() >= 12, "truncated Claude cache write batch");
     let seq = u64::from_le_bytes(batch[..8].try_into()?);
     let count = u32::from_le_bytes(batch[8..12].try_into()?);
@@ -145,17 +200,15 @@ fn read_batch(path: &Path, batch: &[u8], rows: &mut BTreeMap<Vec<u8>, Record>) -
     for i in 0..count {
         let kind = take(&mut s, 1)?[0];
         ensure!(kind <= 1, "unsupported Claude cache write");
-        let key = bytes(&mut s)?.to_vec();
-        let value = if kind == 1 {
-            bytes(&mut s)?.to_vec()
-        } else {
-            Vec::new()
-        };
+        let key = bytes(&mut s)?;
+        let value = if kind == 1 { bytes(&mut s)? } else { &[] };
+        decoded.record(key.len(), value.len())?;
+        decoded.metadata(path.as_os_str().len().saturating_mul(2))?;
         keep(
             rows,
             Record {
-                key,
-                value,
+                key: key.to_vec(),
+                value: value.to_vec(),
                 seq: seq
                     .checked_add(i.into())
                     .context("cache sequence overflow")?,
@@ -231,6 +284,10 @@ fn logical_records(data: &[u8]) -> Result<Vec<Vec<u8>>> {
             match kind {
                 1 => {
                     ensure!(fragment.is_none(), "interrupted Claude cache log record");
+                    ensure!(
+                        out.len() < 250_000,
+                        "Claude cache logical-record limit exceeded"
+                    );
                     out.push(payload.to_vec());
                 }
                 2 => {
@@ -243,6 +300,10 @@ fn logical_records(data: &[u8]) -> Result<Vec<Vec<u8>>> {
                         .context("orphan Claude cache log fragment")?;
                     f.extend_from_slice(payload);
                     if kind == 4 {
+                        ensure!(
+                            out.len() < 250_000,
+                            "Claude cache logical-record limit exceeded"
+                        );
                         out.push(
                             fragment
                                 .take()

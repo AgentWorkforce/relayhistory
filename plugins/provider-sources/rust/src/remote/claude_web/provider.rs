@@ -54,12 +54,29 @@ impl ClaudeWebProvider {
             .pointer("/organization/uuid")
             .and_then(Value::as_str)
             .context("CONNECTOR_FAILURE: Claude profile omitted organization")?;
-        for chat in cached_chats(&self.app_data, org)? {
+        let mut chats = match cached_chats(&self.app_data, org) {
+            Ok(chats) => chats,
+            Err(error) if rows.is_empty() => return Err(error),
+            Err(_) => {
+                eprintln!("Claude Desktop Chat discovery unavailable: conversation cache is unreadable; authenticated Code sessions remain available");
+                return Ok(());
+            }
+        };
+        chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
+        chats.truncate(
+            self.limit
+                .unwrap_or(CLAUDE_PAGE_LIMIT)
+                .min(CLAUDE_PAGE_LIMIT),
+        );
+        for chat in chats {
             if rows.contains_key(&chat.session_id) {
                 continue;
             }
-            let metadata =
-                validate_chat(&chat, &self.base_url, self.transport.as_ref(), token, org)?;
+            let Some(metadata) =
+                validate_chat(&chat, &self.base_url, self.transport.as_ref(), token, org)?
+            else {
+                continue;
+            };
             let remote_updated = metadata
                 .get("last_event_at")
                 .and_then(Value::as_str)
@@ -114,6 +131,7 @@ impl ShallowSessionProvider for ClaudeWebProvider {
             &self.base_url,
             self.transport.as_ref(),
             &self.app_data,
+            observation.discovery_state != "full",
         )
     }
 

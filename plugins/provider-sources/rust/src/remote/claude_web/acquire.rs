@@ -1,11 +1,12 @@
 use super::*;
 
-pub(super) fn acquire_claude_with_cache(
+pub(crate) fn acquire_claude_with_cache(
     home: &Path,
     session_id: &str,
     base_url: &str,
     transport: &dyn ClaudeSessionsTransport,
     app_data: &[PathBuf],
+    native_scope_allowed: bool,
 ) -> Result<RemoteSessionEvidence> {
     let credentials_path = claude_credentials_path(home);
     if !credentials_path.is_file() {
@@ -46,12 +47,6 @@ pub(super) fn acquire_claude_with_cache(
         .filter(|value| !value.trim().is_empty())
         .context("CONNECTOR_FAILURE: Claude OAuth profile omitted organization.uuid")?;
 
-    let chat = cached_chats(app_data, org_uuid)?
-        .into_iter()
-        .find(|c| c.session_id == session_id);
-    if let Some(chat) = &chat {
-        validate_chat(chat, base_url, transport, &oauth.access_token, org_uuid)?;
-    }
     let (records, native_events, source_bytes) = fetch_records(
         base_url,
         session_id,
@@ -60,13 +55,27 @@ pub(super) fn acquire_claude_with_cache(
         org_uuid,
         profile.body.len(),
     )?;
-    complete_evidence(
+    if native_events {
+        anyhow::ensure!(native_scope_allowed, "EVIDENCE_PARTIAL: native container evidence cannot replace a previously full observation");
+        // Read Desktop only after the complete teleport interface is unavailable.
+        // Cache supplies discovery/binding, never history records or cutoffs.
+        let chat = cached_chats(app_data, org_uuid)?
+            .into_iter()
+            .find(|c| c.session_id == session_id);
+        if let Some(chat) = chat {
+            anyhow::ensure!(
+                validate_chat(&chat, base_url, transport, &oauth.access_token, org_uuid)?.is_some(),
+                "SESSION_NOT_FOUND: remote Claude Chat no longer exists"
+            );
+        }
+        return native::evidence(records, session_id, source_bytes);
+    }
+    let encoded = serde_json::to_vec(&records)?;
+    Ok(RemoteSessionEvidence::ClaudeFull {
         records,
-        chat.as_ref(),
-        session_id,
-        native_events,
-        source_bytes,
-    )
+        source_stamp: format!("teleport:{:x}", Sha256::digest(&encoded)),
+        source_bytes: source_bytes as i64,
+    })
 }
 
 fn fetch_records(
@@ -85,7 +94,8 @@ fn fetch_records(
         org,
     };
     let mut records = Vec::new();
-    let mut sequences = Vec::new();
+    let mut native_records = Vec::new();
+    let mut seen_cursors = std::collections::BTreeSet::new();
     let mut cursor: Option<String> = None;
     let mut native = false;
     for _ in 0..MAX_LIST_PAGES {
@@ -97,18 +107,27 @@ fn fetch_records(
             .and_then(Value::as_array)
             .context("CONNECTOR_FAILURE: Claude evidence response has no data array")?;
         for entry in page {
-            let (record, sequence) = event_record(entry, native)?;
-            records.push(record);
+            let (record, sequence) = native::event_record(entry, native)?;
             if let Some(sequence) = sequence {
-                sequences.push(sequence);
+                native_records.push((sequence, entry.clone(), record));
+            } else {
+                records.push(record);
             }
         }
-        cursor = string_field(&payload, "next_cursor");
+        cursor = if native {
+            native::terminal_cursor(&payload, page.len())?
+        } else {
+            string_field(&payload, "next_cursor")
+        };
+        if let Some(cursor) = &cursor {
+            anyhow::ensure!(
+                seen_cursors.insert(cursor.clone()),
+                "EVIDENCE_PARTIAL: repeated Claude pagination cursor"
+            );
+        }
         if cursor.is_none() {
             if native {
-                let mut ordered: Vec<_> = sequences.into_iter().zip(records).collect();
-                ordered.sort_by_key(|(sequence, _)| *sequence);
-                records = ordered.into_iter().map(|(_, record)| record).collect();
+                records = native::ordered(native_records)?;
             }
             return Ok((records, native, source_bytes));
         }
@@ -167,85 +186,4 @@ impl SessionApi<'_> {
         );
         Ok(response)
     }
-}
-
-fn event_record(entry: &Value, native: bool) -> Result<(Value, Option<u64>)> {
-    let mut record = entry
-        .get("payload")
-        .filter(|value| value.is_object())
-        .context("CONNECTOR_FAILURE: Claude evidence contains a malformed record")?
-        .clone();
-    if !native {
-        return Ok((record, None));
-    }
-    if record.get("timestamp").is_none() {
-        // Keep the provider's envelope time, never capture time.
-        if let Some(timestamp) = entry.get("created_at").filter(|v| v.is_string()) {
-            record["timestamp"] = timestamp.clone();
-        }
-    }
-    let sequence = entry
-        .get("sequence_num")
-        .and_then(sequence_number)
-        .context("CONNECTOR_FAILURE: Claude native event omitted sequence_num")?;
-    Ok((record, Some(sequence)))
-}
-fn sequence_number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        value
-            .as_str()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|s| s.parse().ok())
-    })
-}
-
-fn complete_evidence(
-    mut records: Vec<Value>,
-    chat: Option<&super::super::claude_chat::Chat>,
-    session_id: &str,
-    native_events: bool,
-    source_bytes: usize,
-) -> Result<RemoteSessionEvidence> {
-    if let Some(chat) = chat {
-        records = super::super::claude_chat::merge(chat, records)?;
-        canonicalize_chat_records(&mut records, session_id)?;
-    }
-    let encoded = serde_json::to_vec(&records)?;
-    anyhow::ensure!(
-        encoded.len() <= MAX_REMOTE_EVIDENCE_BYTES,
-        "EVIDENCE_PARTIAL: combined Claude chat history exceeded the evidence-size limit"
-    );
-    let transport = if chat.is_some() {
-        "chat"
-    } else if native_events {
-        "events"
-    } else {
-        "teleport"
-    };
-    let source_stamp = format!("{transport}:{:x}", Sha256::digest(&encoded));
-    Ok(RemoteSessionEvidence::ClaudeFull {
-        records,
-        source_stamp,
-        source_bytes: source_bytes as i64,
-    })
-}
-fn canonicalize_chat_records(records: &mut [Value], session_id: &str) -> Result<()> {
-    for record in records {
-        let named = record
-            .get("sessionId")
-            .or_else(|| record.get("session_id"))
-            .and_then(Value::as_str);
-        anyhow::ensure!(
-            named.is_none_or(|id| id == session_id || super::super::claude_chat::valid_uuid(id)),
-            "CONNECTOR_FAILURE: native Claude chat record names another cloud session"
-        );
-        if named.is_some() {
-            let object = record
-                .as_object_mut()
-                .context("malformed native Claude record")?;
-            object.remove("session_id");
-            object.insert("sessionId".into(), Value::String(session_id.into()));
-        }
-    }
-    Ok(())
 }

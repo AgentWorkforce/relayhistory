@@ -1,596 +1,325 @@
-// Adapted from blob-decoder 0.2.2, Albert Hui, Apache-2.0.
-// See V8-LICENSE. Local changes: V8 padding and a byte budget for materialized references.
-//! V8 / Blink structured-clone **value deserializer**.
-//!
-//! When Chromium persists a JavaScript value — an IndexedDB record, a
-//! `postMessage` payload, a Service Worker cache entry — it serializes it with
-//! V8's `ValueSerializer` (the *structured clone* wire format), optionally
-//! wrapped in Blink's `SerializedScriptValue` envelope. This module decodes those
-//! bytes back into a structured [`V8Value`], so an opaque IndexedDB blob unwraps
-//! the way `blob-decoder` already unwraps bplist / gzip / protobuf.
-//!
-//! # Wire format
-//!
-//! A V8 stream opens with a version header (`0xFF` + an LEB128 version) and is
-//! then a sequence of one-byte **serialization tags**, each introducing a typed
-//! value; lengths are unsigned LEB128 varints and `kInt32` is zig-zag encoded.
-//! Blink prepends its own `0xFF <blink-version>` and an optional `0xFE` trailer
-//! (an 8-byte BE offset + 4-byte BE size) before the nested V8 payload.
-//!
-//! Authoritative references (decode logic below is a clean-room Rust
-//! reimplementation, **not** a port of the C++):
-//! - V8 `src/objects/value-serializer.cc` — the `SerializationTag` enum, varint
-//!   framing, the `0xFF` version header.
-//! - Blink `.../serialization/serialization_tag.h` — the `0xFF`/`0xFE` envelope.
-//!
-//! The canonical tag→name tables live in the fleet knowledge crate
-//! `forensicnomicon-core::v8_serialization` (module present in the source tree,
-//! not yet on crates.io as of forensicnomicon-core 1.4.0). The individual tag
-//! *byte* constants a decoder must match on are mirrored here from that source;
-//! migrate to the published constants once that module ships to the registry.
-//!
-//! # Safety
-//!
-//! All input is attacker-controllable. The invariant is: **never panic, never
-//! read out of bounds, never trust a length field, never OOM.** Every read is
-//! bounds-checked (returns [`V8Error`], never indexes blindly), recursion is
-//! depth-capped, and total materialized nodes are budget-capped so a crafted blob
-//! (deep nesting, huge sparse-array length, reference amplification) fails loud
-//! instead of exhausting memory or the stack.
-
+// Adapted from blob-decoder 0.2.2, Albert Hui, Apache-2.0. See V8-LICENSE.
+//! Bounded V8/Blink decoding for JSON-shaped conversation caches. Unsupported
+//! JavaScript objects fail before conversion or allocation. The ID table shares
+//! immutable nodes; expanded node, byte and depth budgets also apply to references.
 mod types;
 mod value;
+use std::sync::Arc;
+use types::SharedValue;
 pub use types::{V8Error, V8Limits, V8Value};
-use value::{count_nodes, heap_size, le_bytes_to_decimal};
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STRING: usize = 16 * 1024 * 1024;
 
-// ---------------------------------------------------------------------------
-// Serialization tag bytes.
-//
-// Mirrored from forensicnomicon-core::v8_serialization (the canonical tag table);
-// only the value-introducing tags this decoder implements are named here.
-// ---------------------------------------------------------------------------
-
-const TAG_VERSION: u8 = 0xFF;
-const TAG_THE_HOLE: u8 = b'-';
-const TAG_UNDEFINED: u8 = b'_';
-const TAG_NULL: u8 = b'0';
-const TAG_TRUE: u8 = b'T';
-const TAG_FALSE: u8 = b'F';
-const TAG_INT32: u8 = b'I';
-const TAG_UINT32: u8 = b'U';
-const TAG_DOUBLE: u8 = b'N';
-const TAG_BIGINT: u8 = b'Z';
-const TAG_UTF8_STRING: u8 = b'S';
-const TAG_ONE_BYTE_STRING: u8 = b'"';
-const TAG_TWO_BYTE_STRING: u8 = b'c';
-const TAG_OBJECT_REFERENCE: u8 = b'^';
-const TAG_BEGIN_OBJECT: u8 = b'o';
-const TAG_END_OBJECT: u8 = b'{';
-const TAG_BEGIN_SPARSE_ARRAY: u8 = b'a';
-const TAG_END_SPARSE_ARRAY: u8 = b'@';
-const TAG_BEGIN_DENSE_ARRAY: u8 = b'A';
-const TAG_END_DENSE_ARRAY: u8 = b'$';
-const TAG_DATE: u8 = b'D';
-const TAG_TRUE_OBJECT: u8 = b'y';
-const TAG_FALSE_OBJECT: u8 = b'x';
-const TAG_NUMBER_OBJECT: u8 = b'n';
-const TAG_BIGINT_OBJECT: u8 = b'z';
-const TAG_STRING_OBJECT: u8 = b's';
-const TAG_REGEXP: u8 = b'R';
-const TAG_BEGIN_MAP: u8 = b';';
-const TAG_END_MAP: u8 = b':';
-const TAG_BEGIN_SET: u8 = b'\'';
-const TAG_END_SET: u8 = b',';
-const TAG_ARRAY_BUFFER: u8 = b'B';
-const TAG_HOST_OBJECT: u8 = b'\\';
-
-/// Blink `kTrailerOffsetTag` — introduces an 8-byte BE offset + 4-byte BE size.
-const BLINK_TRAILER_OFFSET: u8 = 0xFE;
-
-// ---------------------------------------------------------------------------
-// Public entry points
-// ---------------------------------------------------------------------------
-
-/// Deserialize a Blink `SerializedScriptValue` with explicit [`V8Limits`].
-///
-/// # Errors
-/// See [`deserialize`].
-pub fn deserialize_blink_with_limits(bytes: &[u8], limits: V8Limits) -> Result<V8Value, V8Error> {
-    let mut r = Reader::new(bytes, limits);
-    // Blink envelope: 0xFF <blink-version>. If absent, treat the whole buffer as a
-    // raw V8 stream (some extraction paths hand back the inner payload directly).
-    if r.peek() == Some(TAG_VERSION) {
-        r.pos += 1;
-        let _blink_version = r.read_varint()?;
-        // Consume envelope framing tags (currently only the trailer offset) until
-        // the nested V8 version header (`0xFF`) begins.
-        while r.peek() == Some(BLINK_TRAILER_OFFSET) {
-            r.pos += 1;
-            // 8-byte BE offset + 4-byte BE size.
-            r.take(12)?;
-        }
+pub fn deserialize_blink_with_limits(data: &[u8], limits: V8Limits) -> Result<V8Value, V8Error> {
+    let mut reader = Reader {
+        data,
+        pos: 0,
+        limits,
+        ids: Vec::new(),
+        nodes: limits.max_nodes,
+        bytes: MAX_BYTES,
+    };
+    let outer = reader.header()?;
+    // After a Blink header, framing precedes another V8 header. Otherwise
+    // the header already consumed was a raw V8 header; do not consume it twice.
+    let envelope = matches!(reader.peek(), Some(0xff | 0xfe));
+    if envelope && !(16..=21).contains(&outer) {
+        return Err(reader.invalid("unsupported Blink version"));
     }
-    r.read_version_header()?;
-    r.read_value(0)
+    while reader.peek() == Some(0xfe) {
+        reader.pos += 1;
+        reader.take(12)?;
+    }
+    let version = if envelope { reader.header()? } else { outer };
+    if !(13..=16).contains(&version) {
+        return Err(reader.invalid("unsupported V8 version"));
+    }
+    let value = reader.value(0)?;
+    reader.validate(value::metrics(&value), 0)?;
+    Ok(value)
 }
-
-// ---------------------------------------------------------------------------
-// Reader — bounds-checked, panic-free cursor
-// ---------------------------------------------------------------------------
-
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     limits: V8Limits,
-    /// Objects assigned an id, in V8 assignment order. `None` = reserved but not
-    /// yet filled (an in-progress object; a reference to it before completion is a
-    /// cyclic structure we decline rather than loop on).
-    id_map: Vec<Option<V8Value>>,
-    /// Remaining node budget (fresh reads + reference clones).
-    budget: usize,
-    heap_budget: usize,
+    ids: Vec<Option<Arc<SharedValue>>>,
+    nodes: usize,
+    bytes: usize,
 }
-
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8], limits: V8Limits) -> Self {
-        let budget = limits.max_nodes;
-        Self {
-            data,
-            pos: 0,
-            limits,
-            id_map: Vec::new(),
-            budget,
-            heap_budget: 64 * 1024 * 1024,
+    fn invalid(&self, reason: &'static str) -> V8Error {
+        V8Error::Invalid {
+            offset: self.pos,
+            reason,
         }
     }
-
     fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }
-
-    fn skip_padding(&mut self) {
+    fn padding(&mut self) {
         while self.peek() == Some(0) {
             self.pos += 1;
         }
     }
-
-    fn read_u8(&mut self) -> Result<u8, V8Error> {
-        let b = self.data.get(self.pos).copied().ok_or(V8Error::Truncated {
-            offset: self.pos,
-            needed: 1,
-            available: 0,
-        })?;
+    fn byte(&mut self) -> Result<u8, V8Error> {
+        let value = self.peek().ok_or(V8Error::Truncated { offset: self.pos })?;
         self.pos += 1;
-        Ok(b)
+        Ok(value)
     }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], V8Error> {
-        let end = self.pos.checked_add(n).ok_or(V8Error::Truncated {
-            offset: self.pos,
-            needed: n,
-            available: self.data.len().saturating_sub(self.pos),
-        })?;
-        let slice = self.data.get(self.pos..end).ok_or(V8Error::Truncated {
-            offset: self.pos,
-            needed: n,
-            available: self.data.len().saturating_sub(self.pos),
-        })?;
+    fn take(&mut self, len: usize) -> Result<&'a [u8], V8Error> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| self.invalid("length overflow"))?;
+        let value = self
+            .data
+            .get(self.pos..end)
+            .ok_or(V8Error::Truncated { offset: self.pos })?;
         self.pos = end;
-        Ok(slice)
+        Ok(value)
     }
-
-    /// Unsigned LEB128 varint, capped at 10 bytes (64 bits).
-    fn read_varint(&mut self) -> Result<u64, V8Error> {
-        let start = self.pos;
-        let mut result: u64 = 0;
-        let mut shift: u32 = 0;
-        loop {
-            if shift >= 64 {
-                return Err(V8Error::BadVarint { offset: start });
+    fn integer(&mut self) -> Result<u64, V8Error> {
+        let mut value = 0;
+        for shift in (0..70).step_by(7) {
+            let byte = self.byte()?;
+            if shift == 63 && byte > 1 {
+                return Err(self.invalid("integer overflow"));
             }
-            let byte = self.read_u8()?;
-            result |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Ok(result);
+            value |= u64::from(byte & 127) << shift;
+            if byte < 128 {
+                return Ok(value);
             }
-            shift += 7;
         }
+        Err(self.invalid("unterminated integer"))
     }
-
-    /// Zig-zag decoded signed varint (`kInt32`).
-    fn read_zigzag(&mut self) -> Result<i64, V8Error> {
-        let u = self.read_varint()?;
-        // (u >> 1) ^ -(u & 1)
-        Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
-    }
-
-    fn read_f64_le(&mut self) -> Result<f64, V8Error> {
-        let b = self.take(8)?;
-        let mut arr = [0u8; 8];
-        arr.copy_from_slice(b);
-        Ok(f64::from_le_bytes(arr))
-    }
-
-    fn read_version_header(&mut self) -> Result<(), V8Error> {
-        let offset = self.pos;
-        let tag = self.read_u8()?;
-        if tag != TAG_VERSION {
-            return Err(V8Error::BadVersion { offset, found: tag });
+    fn header(&mut self) -> Result<u64, V8Error> {
+        if self.byte()? != 0xff {
+            return Err(self.invalid("version header missing"));
         }
-        // Format version follows as a varint; we accept any (forward-compatible).
-        let _version = self.read_varint()?;
+        self.integer()
+    }
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), V8Error> {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or(V8Error::ByteCap { cap: MAX_BYTES })?;
         Ok(())
     }
-
-    /// Charge one node against the budget (call once per materialized value).
-    fn charge(&mut self, n: usize) -> Result<(), V8Error> {
-        if n > self.budget {
+    fn charge_nodes(&mut self, nodes: usize) -> Result<(), V8Error> {
+        self.nodes = self.nodes.checked_sub(nodes).ok_or(V8Error::NodeCap {
+            cap: self.limits.max_nodes,
+        })?;
+        Ok(())
+    }
+    fn length(&mut self, cap: usize) -> Result<usize, V8Error> {
+        let len = usize::try_from(self.integer()?).map_err(|_| self.invalid("length overflow"))?;
+        if len > cap {
+            return Err(self.invalid("declared length exceeds limit"));
+        }
+        Ok(len)
+    }
+    fn reserve(&mut self) -> Result<usize, V8Error> {
+        self.charge_bytes(2 * std::mem::size_of::<Option<Arc<SharedValue>>>())?;
+        let id = self.ids.len();
+        self.ids.push(None);
+        Ok(id)
+    }
+    fn validate(&self, metrics: types::Metrics, depth: usize) -> Result<(), V8Error> {
+        if metrics.nodes > self.limits.max_nodes {
             return Err(V8Error::NodeCap {
                 cap: self.limits.max_nodes,
             });
         }
-        self.budget -= n;
-        Ok(())
-    }
-
-    /// Reserve the next object id (before reading contents, matching V8, so
-    /// forward references in acyclic data resolve).
-    fn reserve_id(&mut self) -> usize {
-        let id = self.id_map.len();
-        self.id_map.push(None);
-        id
-    }
-
-    fn charge_heap(&mut self, size: usize) -> Result<(), V8Error> {
-        if size > self.heap_budget {
-            return Err(V8Error::ByteCap {
-                cap: 64 * 1024 * 1024,
+        if metrics.bytes > MAX_BYTES {
+            return Err(V8Error::ByteCap { cap: MAX_BYTES });
+        }
+        if depth.saturating_add(metrics.depth) > self.limits.max_depth {
+            return Err(V8Error::DepthCap {
+                offset: self.pos,
+                cap: self.limits.max_depth,
             });
         }
-        self.heap_budget -= size;
         Ok(())
     }
-    fn fill_id(&mut self, id: usize, value: &V8Value) -> Result<(), V8Error> {
-        self.charge_heap(heap_size(value))?;
-        if let Some(slot) = self.id_map.get_mut(id) {
-            *slot = Some(value.clone());
-        }
-        Ok(())
+    fn fill(&mut self, id: usize, value: V8Value, depth: usize) -> Result<V8Value, V8Error> {
+        let metrics = value::metrics(&value);
+        self.validate(metrics, depth)?;
+        self.charge_bytes(std::mem::size_of::<SharedValue>())?;
+        let shared = Arc::new(SharedValue { value, metrics });
+        let slot = self.ids.get_mut(id).ok_or(V8Error::BadReference {
+            offset: self.pos,
+            id: id as u64,
+        })?;
+        *slot = Some(shared.clone());
+        Ok(V8Value::Shared(shared))
     }
-
-    fn read_value(&mut self, depth: usize) -> Result<V8Value, V8Error> {
+    fn reference(&mut self, depth: usize) -> Result<V8Value, V8Error> {
+        let id = self.integer()?;
+        let index = usize::try_from(id).map_err(|_| V8Error::BadReference {
+            offset: self.pos,
+            id,
+        })?;
+        let shared = self
+            .ids
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(V8Error::BadReference {
+                offset: self.pos,
+                id,
+            })?;
+        self.validate(shared.metrics, depth)?;
+        Ok(V8Value::Shared(shared.clone()))
+    }
+    fn value(&mut self, depth: usize) -> Result<V8Value, V8Error> {
         if depth > self.limits.max_depth {
             return Err(V8Error::DepthCap {
                 offset: self.pos,
                 cap: self.limits.max_depth,
             });
         }
-        self.charge(1)?;
-        self.skip_padding();
-        let offset = self.pos;
-        let tag = self.read_u8()?;
-        if let Some(value) = self.read_scalar(tag)? {
-            return Ok(value);
-        }
-        if let Some(value) = self.read_boxed(tag, depth, offset)? {
-            return Ok(value);
-        }
-        self.read_compound(tag, depth, offset)
-    }
-
-    fn read_scalar(&mut self, tag: u8) -> Result<Option<V8Value>, V8Error> {
-        let value = match tag {
-            TAG_UNDEFINED => V8Value::Undefined,
-            TAG_NULL => V8Value::Null,
-            TAG_THE_HOLE => V8Value::Hole,
-            TAG_TRUE => V8Value::Bool(true),
-            TAG_FALSE => V8Value::Bool(false),
-            TAG_INT32 => V8Value::Int(self.read_zigzag()?),
-            TAG_UINT32 => V8Value::Int(self.read_varint()? as i64),
-            TAG_DOUBLE => V8Value::Double(self.read_f64_le()?),
-            TAG_BIGINT => V8Value::BigInt(self.read_bigint()?),
-            TAG_UTF8_STRING => V8Value::String(self.read_utf8_string()?),
-            TAG_ONE_BYTE_STRING => V8Value::String(self.read_one_byte_string()?),
-            TAG_TWO_BYTE_STRING => V8Value::String(self.read_two_byte_string()?),
-            _ => return Ok(None),
-        };
-        Ok(Some(value))
-    }
-
-    fn read_boxed(
-        &mut self,
-        tag: u8,
-        depth: usize,
-        offset: usize,
-    ) -> Result<Option<V8Value>, V8Error> {
-        if ![
-            TAG_DATE,
-            TAG_NUMBER_OBJECT,
-            TAG_TRUE_OBJECT,
-            TAG_FALSE_OBJECT,
-            TAG_STRING_OBJECT,
-            TAG_BIGINT_OBJECT,
-        ]
-        .contains(&tag)
-        {
-            return Ok(None);
-        }
-        let id = self.reserve_id();
-        let value = match tag {
-            TAG_DATE => V8Value::Date(self.read_f64_le()?),
-            TAG_NUMBER_OBJECT => V8Value::NumberObject(self.read_f64_le()?),
-            TAG_TRUE_OBJECT => V8Value::BooleanObject(true),
-            TAG_FALSE_OBJECT => V8Value::BooleanObject(false),
-            TAG_STRING_OBJECT => {
-                let V8Value::String(s) = self.read_value(depth + 1)? else {
-                    return Err(V8Error::UnsupportedTag { offset, tag });
-                };
-                V8Value::StringObject(s)
-            }
-            TAG_BIGINT_OBJECT => V8Value::BigIntObject(self.read_bigint()?),
-            _ => return Err(V8Error::UnsupportedTag { offset, tag }),
-        };
-        self.fill_id(id, &value)?;
-        Ok(Some(value))
-    }
-
-    fn read_compound(&mut self, tag: u8, depth: usize, offset: usize) -> Result<V8Value, V8Error> {
+        self.charge_nodes(1)?;
+        self.padding();
+        let tag = self.byte()?;
         match tag {
-            TAG_BEGIN_OBJECT => self.read_js_object(depth),
-            TAG_BEGIN_DENSE_ARRAY => self.read_dense_array(depth),
-            TAG_BEGIN_SPARSE_ARRAY => self.read_sparse_array(depth),
-            TAG_BEGIN_MAP => self.read_map(depth),
-            TAG_BEGIN_SET => self.read_set(depth),
-            TAG_ARRAY_BUFFER => self.read_array_buffer(),
-            TAG_REGEXP => self.read_regexp(depth),
-            TAG_OBJECT_REFERENCE => self.read_reference(),
-            TAG_HOST_OBJECT => Err(V8Error::HostObject {
-                offset,
-                blink_tag: self.read_u8()?,
+            b'_' => Ok(V8Value::Undefined),
+            b'0' => Ok(V8Value::Null),
+            b'-' => Ok(V8Value::Hole),
+            b'T' => Ok(V8Value::Bool(true)),
+            b'F' => Ok(V8Value::Bool(false)),
+            b'I' | b'U' | b'N' => self.number(tag),
+            b'S' | b'"' | b'c' => self.string(tag).map(V8Value::String),
+            b'o' => self.object(depth),
+            b'A' => self.dense(depth),
+            b'a' => self.sparse(depth),
+            b'^' => self.reference(depth),
+            // BigInt conversion, host objects and other non-JSON values are
+            // rejected here, before their declared work or size is allocated.
+            _ => Err(V8Error::UnsupportedTag {
+                offset: self.pos - 1,
+                tag,
             }),
-            _ => Err(V8Error::UnsupportedTag { offset, tag }),
         }
     }
-
-    fn read_utf8_string(&mut self) -> Result<String, V8Error> {
-        let raw = self.read_varint()?;
-        let len = self.checked_len(raw)?;
-        let bytes = self.take(len)?;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    }
-
-    fn read_one_byte_string(&mut self) -> Result<String, V8Error> {
-        let raw = self.read_varint()?;
-        let len = self.checked_len(raw)?;
-        let bytes = self.take(len)?;
-        // One-byte strings are Latin-1 (ISO-8859-1): each byte is a code point.
-        Ok(bytes.iter().map(|&b| b as char).collect())
-    }
-
-    fn read_two_byte_string(&mut self) -> Result<String, V8Error> {
-        let offset = self.pos;
-        let raw = self.read_varint()?;
-        let len = self.checked_len(raw)?;
-        if len % 2 != 0 {
-            return Err(V8Error::OddUtf16 { offset, len });
+    fn number(&mut self, tag: u8) -> Result<V8Value, V8Error> {
+        if tag == b'N' {
+            let bytes: [u8; 8] = self
+                .take(8)?
+                .try_into()
+                .map_err(|_| self.invalid("double width"))?;
+            let value = f64::from_le_bytes(bytes);
+            if !value.is_finite() {
+                return Err(self.invalid("non-finite JSON number"));
+            }
+            return Ok(V8Value::Double(value));
         }
-        let bytes = self.take(len)?;
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&units))
-    }
-
-    fn read_bigint(&mut self) -> Result<String, V8Error> {
-        let offset = self.pos;
-        let bitfield = self.read_varint()?;
-        let negative = bitfield & 1 == 1;
-        let byte_len = self.checked_len(bitfield >> 1)?;
-        let digits = self.take(byte_len)?;
-        let magnitude = le_bytes_to_decimal(digits);
-        if magnitude == "0" {
-            // A zero bigint is never negative.
-            return Ok(magnitude);
-        }
-        if negative {
-            Ok(format!("-{magnitude}"))
+        let raw = self.integer()?;
+        let raw = u32::try_from(raw).map_err(|_| self.invalid("32-bit integer overflow"))?;
+        Ok(V8Value::Int(if tag == b'I' {
+            i64::from((raw >> 1) as i32 ^ -((raw & 1) as i32))
         } else {
-            let _ = offset;
-            Ok(magnitude)
-        }
+            i64::from(raw)
+        }))
     }
-
-    fn read_array_buffer(&mut self) -> Result<V8Value, V8Error> {
-        let id = self.reserve_id();
-        let raw = self.read_varint()?;
-        let len = self.checked_len(raw)?;
-        let bytes = self.take(len)?.to_vec();
-        let v = V8Value::ArrayBuffer(bytes);
-        self.fill_id(id, &v)?;
-        Ok(v)
-    }
-
-    fn read_regexp(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let offset = self.pos;
-        let id = self.reserve_id();
-        let V8Value::String(source) = self.read_value(depth + 1)? else {
-            return Err(V8Error::BadKey { offset });
-        };
-        let flags = u32::try_from(self.read_varint()?).unwrap_or(u32::MAX);
-        let v = V8Value::RegExp { source, flags };
-        self.fill_id(id, &v)?;
-        Ok(v)
-    }
-
-    fn read_js_object(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let id = self.reserve_id();
-        let mut props = Vec::new();
-        loop {
-            self.skip_padding();
-            if self.peek() == Some(TAG_END_OBJECT) {
-                self.pos += 1;
-                break;
-            }
-            let key = self.read_property_key(depth + 1)?;
-            let value = self.read_value(depth + 1)?;
-            props.push((key, value));
-        }
-        // Trailing property count (validated by V8; we consume it).
-        let _count = self.read_varint()?;
-        let v = V8Value::Object(props);
-        self.fill_id(id, &v)?;
-        Ok(v)
-    }
-
-    fn read_dense_array(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let raw = self.read_varint()?;
-        let length = self.checked_len(raw)?;
-        let id = self.reserve_id();
-        let mut elems = Vec::new();
-        for _ in 0..length {
-            elems.push(self.read_value(depth + 1)?);
-        }
-        // kEndDenseJSArray, then property count, then a repeat of the length.
-        self.skip_padding();
-        let offset = self.pos;
-        let end = self.read_u8()?;
-        if end != TAG_END_DENSE_ARRAY {
-            return Err(V8Error::UnsupportedTag { offset, tag: end });
-        }
-        let num_props = self.read_varint()?;
-        for _ in 0..num_props {
-            // Any trailing named properties on the array — consume to stay in sync.
-            let _k = self.read_property_key(depth + 1)?;
-            let _v = self.read_value(depth + 1)?;
-        }
-        let _length_again = self.read_varint()?;
-        let v = V8Value::Array(elems);
-        self.fill_id(id, &v)?;
-        Ok(v)
-    }
-
-    fn read_sparse_array(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let raw = self.read_varint()?;
-        let length = self.checked_len(raw)?;
-        let id = self.reserve_id();
-        // Charge the materialized (hole-filled) length up front so a huge declared
-        // length that has no backing bytes still fails loud.
-        self.charge(length)?;
-        let mut elems = vec![V8Value::Hole; length];
-        loop {
-            self.skip_padding();
-            if self.peek() == Some(TAG_END_SPARSE_ARRAY) {
-                self.pos += 1;
-                break;
-            }
-            let key = self.read_value(depth + 1)?;
-            let value = self.read_value(depth + 1)?;
-            // Integer keys are array indices; named keys are extra properties we do
-            // not attach to the positional array (kept as holes).
-            if let V8Value::Int(i) = key {
-                if let Ok(idx) = usize::try_from(i) {
-                    if idx < elems.len() {
-                        elems[idx] = value;
-                    }
+    fn string(&mut self, tag: u8) -> Result<String, V8Error> {
+        let len = self.length(MAX_STRING)?;
+        self.charge_bytes(len.saturating_mul(3))?;
+        let bytes = self.take(len)?;
+        match tag {
+            b'S' => String::from_utf8(bytes.to_vec()).map_err(|_| self.invalid("invalid UTF-8")),
+            b'"' => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
+            b'c' => {
+                if !len.is_multiple_of(2) {
+                    return Err(self.invalid("odd UTF-16 length"));
                 }
+                let units: Vec<_> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                String::from_utf16(&units).map_err(|_| self.invalid("invalid UTF-16"))
             }
+            _ => Err(self.invalid("string encoding")),
         }
-        let _num_props = self.read_varint()?;
-        let _length_again = self.read_varint()?;
-        let v = V8Value::Array(elems);
-        self.fill_id(id, &v)?;
-        Ok(v)
     }
-
-    fn read_map(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let id = self.reserve_id();
-        let mut entries = Vec::new();
+    fn key(&mut self, depth: usize) -> Result<String, V8Error> {
+        match self.value(depth)? {
+            V8Value::String(key) => Ok(key),
+            V8Value::Int(key) => Ok(key.to_string()),
+            _ => Err(self.invalid("unsupported property key")),
+        }
+    }
+    fn properties(&mut self, depth: usize, end: u8) -> Result<Vec<(String, V8Value)>, V8Error> {
+        let mut values = Vec::new();
         loop {
-            self.skip_padding();
-            if self.peek() == Some(TAG_END_MAP) {
+            self.padding();
+            if self.peek() == Some(end) {
                 self.pos += 1;
                 break;
             }
-            let key = self.read_value(depth + 1)?;
-            let value = self.read_value(depth + 1)?;
-            entries.push((key, value));
+            let key = self.key(depth + 1)?;
+            let value = self.value(depth + 1)?;
+            self.charge_bytes(2 * std::mem::size_of::<(String, V8Value)>())?;
+            values.push((key, value));
         }
-        // Trailing count (= 2 × entries).
-        let _count = self.read_varint()?;
-        let v = V8Value::Map(entries);
-        self.fill_id(id, &v)?;
-        Ok(v)
+        if self.integer()? != values.len() as u64 {
+            return Err(self.invalid("property count mismatch"));
+        }
+        Ok(values)
     }
-
-    fn read_set(&mut self, depth: usize) -> Result<V8Value, V8Error> {
-        let id = self.reserve_id();
-        let mut members = Vec::new();
-        loop {
-            self.skip_padding();
-            if self.peek() == Some(TAG_END_SET) {
-                self.pos += 1;
-                break;
+    fn object(&mut self, depth: usize) -> Result<V8Value, V8Error> {
+        let id = self.reserve()?;
+        let properties = self.properties(depth, b'{')?;
+        self.fill(id, V8Value::Object(properties), depth)
+    }
+    fn array_storage(&mut self, len: usize) -> Result<Vec<V8Value>, V8Error> {
+        self.charge_bytes(len.saturating_mul(2 * std::mem::size_of::<V8Value>()))?;
+        Ok(Vec::with_capacity(len))
+    }
+    fn dense(&mut self, depth: usize) -> Result<V8Value, V8Error> {
+        let id = self.reserve()?;
+        let len = self.length(self.limits.max_nodes)?;
+        let mut values = self.array_storage(len)?;
+        for _ in 0..len {
+            values.push(self.value(depth + 1)?);
+        }
+        // Named properties precede the end tag in V8's dense array format.
+        let properties = self.properties(depth, b'$')?;
+        if self.integer()? != len as u64 {
+            return Err(self.invalid("array length mismatch"));
+        }
+        self.fill(id, V8Value::Array { values, properties }, depth)
+    }
+    fn sparse(&mut self, depth: usize) -> Result<V8Value, V8Error> {
+        let id = self.reserve()?;
+        let len = self.length(self.limits.max_nodes)?;
+        let properties = self.properties(depth, b'@')?;
+        if self.integer()? != len as u64 {
+            return Err(self.invalid("array length mismatch"));
+        }
+        self.charge_nodes(len)?;
+        let mut values = self.array_storage(len)?;
+        values.resize(len, V8Value::Hole);
+        let mut named = Vec::new();
+        for (key, value) in properties {
+            match key.parse::<usize>() {
+                Ok(index) if index < len => {
+                    let slot = values
+                        .get_mut(index)
+                        .ok_or_else(|| self.invalid("array index out of range"))?;
+                    if !matches!(slot, V8Value::Hole) {
+                        return Err(self.invalid("duplicate array index"));
+                    }
+                    *slot = value;
+                }
+                _ => named.push((key, value)),
             }
-            members.push(self.read_value(depth + 1)?);
         }
-        let _count = self.read_varint()?;
-        let v = V8Value::Set(members);
-        self.fill_id(id, &v)?;
-        Ok(v)
-    }
-
-    /// A property key is a serialized value; V8 emits strings and integer indices.
-    fn read_property_key(&mut self, depth: usize) -> Result<String, V8Error> {
-        let offset = self.pos;
-        match self.read_value(depth)? {
-            V8Value::String(s) => Ok(s),
-            V8Value::Int(i) => Ok(i.to_string()),
-            V8Value::Double(d) => Ok(format!("{d}")),
-            _ => Err(V8Error::BadKey { offset }),
-        }
-    }
-
-    fn read_reference(&mut self) -> Result<V8Value, V8Error> {
-        let offset = self.pos;
-        let id = self.read_varint()?;
-        // cov:unreachable: usize::try_from(u64) is infallible on 64-bit targets (the
-        // CI/coverage platform); the map_err arm guards a 32-bit `id` overflow only.
-        let idx = usize::try_from(id).map_err(|_| V8Error::BadReference { offset, id })?;
-        let value = self
-            .id_map
-            .get(idx)
-            .and_then(Option::as_ref)
-            .ok_or(V8Error::BadReference { offset, id })?;
-        let nodes = count_nodes(value);
-        let bytes = heap_size(value);
-        self.charge(nodes)?;
-        self.charge_heap(bytes)?;
-        self.id_map
-            .get(idx)
-            .and_then(Option::as_ref)
-            .cloned()
-            .ok_or(V8Error::BadReference { offset, id })
-    }
-
-    /// Reject a declared length that exceeds the node cap before allocating.
-    fn checked_len(&self, len: u64) -> Result<usize, V8Error> {
-        let cap = self.limits.max_nodes as u64;
-        if len > cap {
-            return Err(V8Error::LengthCap {
-                offset: self.pos,
-                len,
-                cap: self.limits.max_nodes,
-            });
-        }
-        // The guard above already rejected len > cap (max_nodes, 4_000_000), so
-        // len <= cap == max_nodes as u64. max_nodes is a usize, so any value <= it
-        // fits usize on every supported target and this map_err closure is a
-        // defense-in-depth backstop no input can reach.
-        usize::try_from(len).map_err(|_| V8Error::LengthCap {
-            offset: self.pos,           // cov:unreachable: len <= cap makes try_from infallible
-            len,                        // cov:unreachable: len <= cap makes try_from infallible
-            cap: self.limits.max_nodes, // cov:unreachable: len <= cap makes try_from infallible
-        })
+        self.fill(
+            id,
+            V8Value::Array {
+                values,
+                properties: named,
+            },
+            depth,
+        )
     }
 }

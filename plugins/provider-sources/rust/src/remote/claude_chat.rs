@@ -1,9 +1,12 @@
-//! The opt-in Claude Desktop conversation cache. This is content evidence,
-//! never a credential source. Only chats belonging to the API-authenticated
+//! The opt-in Claude Desktop conversation cache supplies discovery metadata,
+//! never transcript evidence or credentials. Only chats belonging to the API-authenticated
 //! organization and bound to a verified native session can be published.
 mod leveldb;
+mod prefix;
+#[cfg(test)]
+pub(crate) mod proof;
 mod v8;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use leveldb::{take, varint};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -16,8 +19,6 @@ pub(super) struct Chat {
     pub title: Option<String>,
     pub created_ms: Option<i64>,
     pub updated_ms: Option<i64>,
-    pub transcript: Option<Value>,
-    pub settled_ms: Option<i64>,
 }
 
 /// Platform locations are supplied by Desktop, separately from the private
@@ -33,29 +34,35 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         .encode_utf16()
         .flat_map(u16::to_be_bytes)
         .collect();
-    let root_key = rows
+    let roots: Vec<_> = rows
         .keys()
-        .filter(|key| {
-            key.len() >= 6
-                && key[0] == 0
-                && key[3] == 1
-                && key[4] == 1
-                && key[5] == 17
-                && key[6..] == suffix
-        })
-        .max_by_key(|key| rows[*key].seq);
-    let Some(key) = root_key else {
-        return Ok(Vec::new());
-    };
-    let root = data_record(app, &rows, key)?;
-    let queries = root
-        .pointer("/clientState/queries")
-        .and_then(Value::as_array)
-        .context("unsupported Claude Desktop query cache")?;
-    let mut chats = chat_mappings(queries, organization);
-    attach_transcripts(&mut chats, queries, organization);
-    read_saved_trees(app, &rows, &mut chats, organization)?;
-    Ok(chats.into_values().collect())
+        .filter(|key| prefix::Prefix::read(key).is_some_and(|p| p.named(key, &suffix)))
+        .collect();
+    ensure!(
+        roots.len() <= 8,
+        "Claude cache database-count limit exceeded"
+    );
+    let mut all = BTreeMap::<String, Chat>::new();
+    for key in roots {
+        let root = data_record(app, &rows, key)?;
+        let queries = root
+            .pointer("/clientState/queries")
+            .and_then(Value::as_array)
+            .context("unsupported Claude Desktop query cache")?;
+        let chats = chat_mappings(queries, organization);
+        for chat in chats.into_values() {
+            match all.get(&chat.session_id) {
+                Some(old) if old.uuid != chat.uuid => {
+                    anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
+                }
+                Some(old) if old.updated_ms >= chat.updated_ms => {}
+                _ => {
+                    all.insert(chat.session_id.clone(), chat);
+                }
+            }
+        }
+    }
+    Ok(all.into_values().collect())
 }
 
 fn query_key<'a>(query: &'a Value, kind: &str, organization: &str) -> Option<&'a [Value]> {
@@ -107,63 +114,9 @@ fn chat_mapping(row: &Value) -> Option<Chat> {
         title: row.get("name").and_then(Value::as_str).map(str::to_owned),
         created_ms: time("created_at"),
         updated_ms: time("updated_at"),
-        settled_ms: time("last_settled_at"),
-        transcript: None,
     })
 }
 
-fn attach_transcripts(chats: &mut BTreeMap<String, Chat>, queries: &[Value], organization: &str) {
-    for query in queries {
-        let Some(key) = query_key(query, "hub_transcript", organization) else {
-            continue;
-        };
-        let Some(chat) = key
-            .get(2)
-            .and_then(|v| v.get("uuid"))
-            .and_then(Value::as_str)
-            .and_then(|id| chats.get_mut(id))
-        else {
-            continue;
-        };
-        chat.transcript = query.pointer("/state/data").cloned();
-    }
-}
-
-fn read_saved_trees(
-    app: &Path,
-    rows: &BTreeMap<Vec<u8>, leveldb_core::Record>,
-    chats: &mut BTreeMap<String, Chat>,
-    organization: &str,
-) -> Result<()> {
-    // Durable trees can fill an evicted recent transcript, only for the same account and conversation.
-    for chat in chats.values_mut() {
-        if chat
-            .transcript
-            .as_ref()
-            .and_then(|t| t.pointer("/historyWindow/mode"))
-            .and_then(Value::as_str)
-            == Some("full")
-        {
-            continue;
-        }
-        let mut key = vec![0, 1, 1, 1, 1, 36];
-        key.extend(chat.uuid.encode_utf16().flat_map(u16::to_be_bytes));
-        if !rows.contains_key(&key) {
-            continue;
-        }
-        let saved = data_record(app, rows, &key)?;
-        if saved.get("orgUuid").and_then(Value::as_str) == Some(organization)
-            && saved.get("conversationUuid").and_then(Value::as_str) == Some(&chat.uuid)
-            && saved
-                .pointer("/tree/conversationUuid")
-                .and_then(Value::as_str)
-                == Some(&chat.uuid)
-        {
-            chat.transcript = saved.get("tree").cloned();
-        }
-    }
-    Ok(())
-}
 fn data_record(
     app: &Path,
     rows: &BTreeMap<Vec<u8>, leveldb_core::Record>,
@@ -181,8 +134,8 @@ fn data_record(
             index == 0 && wrapper.is_empty() && size <= MAX_VALUE,
             "unsupported Claude cache blob wrapper"
         );
-        let mut blob_key = key.clone();
-        blob_key[3] = 3;
+        let prefix = prefix::Prefix::read(key).context("invalid Claude cache database prefix")?;
+        let blob_key = prefix.blob_key(key);
         let mut metadata = rows
             .get(&blob_key)
             .context("Claude cache blob metadata missing")?
@@ -212,8 +165,8 @@ fn data_record(
         );
         let blob = app
             .join("IndexedDB/https_claude.ai_0.indexeddb.blob")
-            .join(key[1].to_string())
-            .join(format!("{:02x}", number >> 8))
+            .join(format!("{:x}", prefix.database))
+            .join(format!("{:02x}", (number & 0xff00) >> 8))
             .join(format!("{number:x}"));
         value = leveldb::bounded(&blob, MAX_VALUE)?;
         ensure!(value.len() == size, "incomplete Claude cache blob");
@@ -263,87 +216,124 @@ fn decode(raw: &[u8]) -> Result<Value> {
             max_nodes: 250_000,
         },
     )?;
-    json_value(parsed)
+    json_value(&parsed)
 }
-fn json_value(value: V8Value) -> Result<Value> {
+fn json_value(value: &V8Value) -> Result<Value> {
     Ok(match value {
         V8Value::Undefined | V8Value::Null | V8Value::Hole => Value::Null,
         V8Value::Bool(b) => json!(b),
         V8Value::Int(n) => json!(n),
         V8Value::Double(n) => json!(n),
         V8Value::String(s) => json!(s),
-        V8Value::Array(v) => Value::Array(v.into_iter().map(json_value).collect::<Result<_>>()?),
-        V8Value::Object(v) => Value::Object(
-            v.into_iter()
-                .map(|(k, v)| Ok((k, json_value(v)?)))
-                .collect::<Result<_>>()?,
-        ),
-        _ => bail!("unsupported Claude cache JavaScript value"),
+        V8Value::Shared(shared) => return json_value(&shared.value),
+        V8Value::Array { values, properties } => {
+            ensure!(
+                properties.is_empty(),
+                "unsupported named properties on a Claude cache array"
+            );
+            Value::Array(values.iter().map(json_value).collect::<Result<_>>()?)
+        }
+        V8Value::Object(values) => {
+            let mut object = serde_json::Map::new();
+            for (key, value) in values {
+                ensure!(
+                    !object.contains_key(key),
+                    "duplicate Claude cache object property"
+                );
+                object.insert(key.clone(), json_value(value)?);
+            }
+            Value::Object(object)
+        }
     })
-}
-
-pub(super) fn records(chat: &Chat) -> Result<Vec<Value>> {
-    let t = chat.transcript.as_ref().context(
-        "EVIDENCE_PARTIAL: open this Claude chat in Claude Desktop to cache its full history",
-    )?;
-    ensure!(
-        t.pointer("/historyWindow/mode").and_then(Value::as_str) == Some("full"),
-        "EVIDENCE_PARTIAL: Claude Desktop cached only a window of this chat"
-    );
-    let messages = t
-        .get("messages")
-        .and_then(Value::as_array)
-        .context("EVIDENCE_PARTIAL: Claude Desktop transcript has no messages")?;
-    messages.iter().map(|m| {
-        let sender = m.get("sender").and_then(Value::as_str).context("unsupported Claude chat sender")?;
-        let role = match sender { "human" => "user", "assistant" => "assistant", _ => bail!("unsupported Claude chat sender") };
-        let id = m.get("uuid").and_then(Value::as_str).context("Claude chat message ID missing")?;
-        let timestamp = m.get("created_at").and_then(Value::as_str).context("EVIDENCE_PARTIAL: Claude chat message time missing")?;
-        let content = m.get("content").filter(|v|v.is_array()).context("Claude chat message content missing")?;
-        Ok(json!({"type":role,"uuid":id,"parentUuid":m.get("parent_message_uuid"),"sessionId":chat.session_id,"timestamp":timestamp,"message":{"id":id,"role":role,"content":content}}))
-    }).collect()
-}
-
-/// Completed Chat turns use conversation UUIDs, whereas native events use
-/// different UUIDs and split assistant/tool blocks. The provider's settled
-/// watermark separates them without guessing identities from equal text.
-pub(super) fn merge(chat: &Chat, native: Vec<Value>) -> Result<Vec<Value>> {
-    let settled = chat
-        .settled_ms
-        .context("EVIDENCE_PARTIAL: Claude chat has not cached a settled history watermark")?;
-    let mut out = Vec::new();
-    for record in records(chat)? {
-        if record_time(&record)? <= settled {
-            out.push(record);
-        }
-    }
-    for record in native {
-        let timestamp = record_time(&record)?;
-        // The two streams use unrelated message IDs. A boundary event cannot
-        // be proven to belong to either side at millisecond precision.
-        ensure!(
-            timestamp != settled,
-            "EVIDENCE_PARTIAL: native Claude event is exactly at the settled history boundary"
-        );
-        if timestamp > settled {
-            out.push(record);
-        }
-    }
-    Ok(out)
-}
-
-fn record_time(record: &Value) -> Result<i64> {
-    record
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(crate::parse_iso_ms)
-        .context("EVIDENCE_PARTIAL: Claude history record has a missing or malformed timestamp")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    fn v8_integer(mut value: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (value & 127) as u8;
+            value >>= 7;
+            out.push(byte | if value > 0 { 128 } else { 0 });
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+    #[test]
+    fn raw_v8_and_long_strings_keep_their_content() {
+        assert_eq!(
+            decode(&[255, 15, b'o', b'"', 1, b'x', b'"', 1, b'y', b'{', 1]).unwrap(),
+            json!({"x":"y"})
+        );
+        let mut bytes = vec![255, 15, b'S'];
+        bytes.extend(v8_integer(300_000));
+        bytes.extend(vec![b'x'; 300_000]);
+        assert_eq!(decode(&bytes).unwrap().as_str().unwrap().len(), 300_000);
+    }
+    #[test]
+    fn nested_objects_do_not_retain_deep_copies_of_strings() {
+        let mut bytes = vec![255, 15];
+        for _ in 0..16 {
+            bytes.extend([b'o', b'"', 1, b'x']);
+        }
+        bytes.push(b'S');
+        bytes.extend(v8_integer(5_000_000));
+        bytes.extend(vec![b'x'; 5_000_000]);
+        for _ in 0..16 {
+            bytes.extend([b'{', 1]);
+        }
+        assert!(decode(&bytes).is_ok());
+    }
+    #[test]
+    fn non_json_bigints_are_refused_before_conversion_work() {
+        let error = decode(&[255, 15, b'Z', 255, 255, 255, 255])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported V8 tag"));
+    }
+    #[test]
+    fn dense_array_named_properties_are_read_but_never_silently_discarded() {
+        let error = decode(&[255, 15, b'A', 1, b'T', b'"', 1, b'x', b'I', 2, b'$', 1, 1])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("named properties"));
+    }
+    #[test]
+    fn back_references_obey_materialized_depth_and_node_limits() {
+        let mut bytes = vec![255, 15, b'A', 16, b'o', b'{', 0];
+        for id in 1..16 {
+            bytes.extend([b'o', b'"', 1, b'x', b'^', id, b'{', 1]);
+        }
+        bytes.extend([b'$', 0, 16]);
+        let error = v8::deserialize_blink_with_limits(
+            &bytes,
+            v8::V8Limits {
+                max_depth: 8,
+                max_nodes: 1000,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, v8::V8Error::DepthCap { .. }));
+        let mut bytes = vec![255, 15, b'A', 16, b'o', b'{', 0];
+        for id in 1..16 {
+            bytes.extend([
+                b'o', b'"', 1, b'x', b'^', id, b'"', 1, b'y', b'^', id, b'{', 2,
+            ]);
+        }
+        bytes.extend([b'$', 0, 16]);
+        let error = v8::deserialize_blink_with_limits(
+            &bytes,
+            v8::V8Limits {
+                max_depth: 128,
+                max_nodes: 1000,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, v8::V8Error::NodeCap { .. }));
+    }
+
     #[test]
     fn v8_padding_is_only_consumed_between_values() {
         // Object with padded two-byte string containing a literal NUL.
@@ -352,103 +342,10 @@ mod tests {
         ];
         assert_eq!(decode(&raw).unwrap(), json!({"x":"A\u{0}"}));
     }
-    #[test]
-    fn partial_cache_is_never_reported_as_full_history() {
-        let mut c = Chat {
-            uuid: "".into(),
-            session_id: "cse_abc".into(),
-            title: None,
-            created_ms: None,
-            updated_ms: None,
-            settled_ms: None,
-            transcript: Some(json!({"historyWindow":{"mode":"window"},"messages":[]})),
-        };
-        assert!(records(&c)
-            .unwrap_err()
-            .to_string()
-            .starts_with("EVIDENCE_PARTIAL:"));
-        c.transcript = Some(
-            json!({"historyWindow":{"mode":"full"},"messages":[{"sender":"human","uuid":"message-a","created_at":"2026-12-24T09:00:00Z","content":[{"type":"text","text":"hello"}]}]}),
-        );
-        let r = records(&c).unwrap();
-        assert_eq!(r[0]["uuid"], "message-a");
-        assert_eq!(r[0]["message"]["content"][0]["text"], "hello");
-    }
-    /// Explicit manual read-only smoke test. Never reads a real profile in CI.
-    #[test]
-    #[ignore]
-    fn authorized_desktop_cache_smoke() {
-        let app = PathBuf::from(
-            std::env::var_os("CLAUDE_CHAT_TEST_APP").expect("explicit test app directory"),
-        );
-        let org = std::env::var("CLAUDE_CHAT_TEST_ORG").expect("explicit test organization");
-        let target = std::env::var("CLAUDE_CHAT_TEST_ID").expect("explicit test chat ID");
-        let db = app.join("IndexedDB/https_claude.ai_0.indexeddb.leveldb");
-        let suffix: Vec<u8> = target.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for (key, row) in leveldb::read(&db).unwrap() {
-            if key.starts_with(&[0, 1, 1, 1]) && key.ends_with(&suffix) {
-                let mut raw = row.value.as_slice();
-                varint(&mut raw).unwrap();
-                let value = decode(raw).unwrap();
-                println!(
-                    "Direct conversation keys: {:?}",
-                    value.as_object().unwrap().keys().collect::<Vec<_>>()
-                );
-                for (key, v) in value.as_object().unwrap() {
-                    println!(
-                        "Direct field {}: {}",
-                        key,
-                        match v {
-                            Value::Array(a) => format!("array {}", a.len()),
-                            Value::Object(o) =>
-                                format!("object keys {:?}", o.keys().collect::<Vec<_>>()),
-                            Value::Number(n) => n.to_string(),
-                            _ => "scalar".into(),
-                        }
-                    );
-                }
-            }
-        }
-        let chats = read(&app, &org).unwrap();
-        println!("Discovered native chats: {}", chats.len());
-        let c = chats
-            .iter()
-            .find(|c| c.uuid == target)
-            .expect("test chat discovered");
-        let r = records(c).unwrap();
-        println!(
-            "Native session: {}; complete cached messages: {}",
-            c.session_id,
-            r.len()
-        );
-        println!(
-            "Message IDs: {:?}",
-            r.iter().map(|v| v["uuid"].as_str()).collect::<Vec<_>>()
-        );
-        println!("Settled at {:?}", c.settled_ms);
-        println!(
-            "Message times: {:?}",
-            c.transcript.as_ref().unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| (&m["sender"], &m["created_at"], &m["updated_at"]))
-                .collect::<Vec<_>>()
-        );
-        println!(
-            "Branch scope: {:?}",
-            c.transcript.as_ref().unwrap().pointer("/facts/branchScope")
-        );
-        println!(
-            "Withheld evidence: {:?}",
-            c.transcript.as_ref().unwrap().pointer("/facts/withheld")
-        );
-        assert!(!r.is_empty());
-    }
 }
 
 #[cfg(test)]
-mod snapshot_tests {
+pub(crate) mod snapshot_tests {
     use super::*;
     fn n(mut n: usize, out: &mut Vec<u8>) {
         while n >= 128 {
@@ -500,7 +397,7 @@ mod snapshot_tests {
         ]
         .concat()
     }
-    fn cache(root: Value) -> tempfile::TempDir {
+    pub(crate) fn cache(root: Value) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let db = dir
             .path()
@@ -543,113 +440,6 @@ mod snapshot_tests {
         let found = read(dir.path(), "org-a").unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id, "cse_valid");
-        assert!(found[0].transcript.is_some());
         assert!(read(dir.path(), "org-absent").unwrap().is_empty());
-    }
-    #[test]
-    fn durable_saved_tree_recovers_an_evicted_query_only_for_the_same_organization() {
-        let id = "11111111-1111-4111-8111-111111111111";
-        let dir = cache(
-            json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org-a"}],"state":{"data":{"pages":[{"data":[{"uuid":id,"workspace_session_id":"cse_valid"}]}]}}}]}}),
-        );
-        let log = dir
-            .path()
-            .join("IndexedDB/https_claude.ai_0.indexeddb.leveldb/000002.log");
-        for (seq, org) in [(2u64, "org-b"), (3, "org-a")] {
-            let saved = json!({"orgUuid":org,"conversationUuid":id,"tree":{"conversationUuid":id,"historyWindow":{"mode":"full"},"messages":[{"sender":"human","uuid":"old-user","created_at":"2026-12-24T08:00:00Z","content":[{"type":"text","text":"cached older history"}]}]}});
-            let mut key = vec![0, 1, 1, 1, 1, 36];
-            key.extend(id.encode_utf16().flat_map(u16::to_be_bytes));
-            let mut value = vec![1, 255, 21, 255, 16];
-            encode(&saved, &mut value);
-            let mut batch = seq.to_le_bytes().to_vec();
-            batch.extend(1u32.to_le_bytes());
-            batch.push(1);
-            n(key.len(), &mut batch);
-            batch.extend(key);
-            n(value.len(), &mut batch);
-            batch.extend(value);
-            use std::io::Write;
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&log)
-                .unwrap()
-                .write_all(&frame(&batch))
-                .unwrap();
-            let chats = read(dir.path(), "org-a").unwrap();
-            assert_eq!(chats[0].transcript.is_some(), org == "org-a");
-            if org == "org-a" {
-                assert_eq!(records(&chats[0]).unwrap().len(), 1);
-            }
-        }
-    }
-
-    fn settled_chat() -> Chat {
-        Chat {
-            uuid: "test".into(),
-            session_id: "cse_test".into(),
-            title: None,
-            created_ms: None,
-            updated_ms: None,
-            settled_ms: Some(1798102800000),
-            transcript: Some(json!({"historyWindow":{"mode":"full"},"messages":[
-                {"sender":"human","uuid":"cached","created_at":"2026-12-24T08:59:00Z","content":[]}
-            ]})),
-        }
-    }
-
-    #[test]
-    fn malformed_or_missing_timestamps_never_silently_drop_evidence() {
-        for timestamp in [Value::Null, json!("not-a-timestamp"), json!(27)] {
-            let mut chat = settled_chat();
-            chat.transcript.as_mut().unwrap()["messages"][0]["created_at"] = timestamp.clone();
-            assert!(merge(&chat, vec![])
-                .unwrap_err()
-                .to_string()
-                .starts_with("EVIDENCE_PARTIAL:"));
-            let native = json!({"uuid":"native-only","timestamp":timestamp});
-            assert!(merge(&settled_chat(), vec![native])
-                .unwrap_err()
-                .to_string()
-                .starts_with("EVIDENCE_PARTIAL:"));
-        }
-        assert!(merge(&settled_chat(), vec![json!({"uuid":"missing-time"})])
-            .unwrap_err()
-            .to_string()
-            .starts_with("EVIDENCE_PARTIAL:"));
-    }
-
-    #[test]
-    fn native_only_event_at_settled_millisecond_is_explicitly_partial() {
-        let native = json!({"uuid":"native-only","timestamp":"2026-12-24T09:00:00.000Z"});
-        let error = merge(&settled_chat(), vec![native])
-            .unwrap_err()
-            .to_string();
-        assert!(error.starts_with("EVIDENCE_PARTIAL:"));
-        assert!(error.contains("settled history boundary"));
-    }
-
-    #[test]
-    fn native_tail_starts_after_the_settled_watermark_without_guessing_ids() {
-        let chat = Chat {
-            uuid: "test".into(),
-            session_id: "cse_test".into(),
-            title: None,
-            created_ms: None,
-            updated_ms: None,
-            settled_ms: Some(1798102800000),
-            transcript: Some(json!({"historyWindow":{"mode":"full"},"messages":[
-                {"sender":"human","uuid":"conversation-user","created_at":"2026-12-24T08:59:00Z","content":[{"type":"text","text":"repeated"}]},
-                {"sender":"assistant","uuid":"conversation-reply","created_at":"2026-12-24T08:59:01Z","content":[{"type":"text","text":"reply"}]},
-                {"sender":"human","uuid":"not-settled","created_at":"2026-12-24T09:01:00Z","content":[{"type":"text","text":"repeated"}]}
-            ]})),
-        };
-        let native = vec![
-            json!({"uuid":"different-runtime-id","timestamp":"2026-12-24T08:59:02Z"}),
-            json!({"uuid":"next-runtime-id","timestamp":"2026-12-24T09:01:00Z","message":{"content":"repeated"}}),
-        ];
-        let out = merge(&chat, native).unwrap();
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0]["uuid"], "conversation-user");
-        assert_eq!(out[2]["uuid"], "next-runtime-id");
     }
 }
