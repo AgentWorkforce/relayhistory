@@ -52,81 +52,71 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         .pointer("/clientState/queries")
         .and_then(Value::as_array)
         .context("unsupported Claude Desktop query cache")?;
-    let mut chats = BTreeMap::<String, Chat>::new();
-    for q in queries {
-        let Some(key) = q.get("queryKey").and_then(Value::as_array) else {
-            continue;
-        };
-        if key.first().and_then(Value::as_str) != Some("chat_conversation_list")
-            || key
-                .get(1)
-                .and_then(|v| v.get("orgUuid"))
-                .and_then(Value::as_str)
-                != Some(organization)
-        {
+    let mut chats = chat_mappings(queries, organization);
+    attach_transcripts(&mut chats, queries, organization);
+    read_saved_trees(app, &rows, &mut chats, organization)?;
+    Ok(chats.into_values().collect())
+}
+
+fn query_key<'a>(query: &'a Value, kind: &str, organization: &str) -> Option<&'a [Value]> {
+    let key = query.get("queryKey")?.as_array()?.as_slice();
+    (key.first()?.as_str()? == kind && key.get(1)?.get("orgUuid")?.as_str()? == organization)
+        .then_some(key)
+}
+
+fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Chat> {
+    let mut chats = BTreeMap::new();
+    for query in queries {
+        if query_key(query, "chat_conversation_list", organization).is_none() {
             continue;
         }
-        let Some(pages) = q.pointer("/state/data/pages").and_then(Value::as_array) else {
-            continue;
-        };
-        for page in pages {
-            for row in page
-                .get("data")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let (Some(uuid), Some(session_id)) = (
-                    row.get("uuid").and_then(Value::as_str),
-                    row.get("workspace_session_id").and_then(Value::as_str),
-                ) else {
-                    continue;
-                };
-                if !super::claude_web::is_claude_web_session_id(session_id) || !valid_uuid(uuid) {
-                    continue;
-                }
-                if row.get("is_temporary").and_then(Value::as_bool) == Some(true)
-                    || row.get("is_archived").and_then(Value::as_bool) == Some(true)
-                {
-                    continue;
-                }
-                chats.insert(
-                    uuid.into(),
-                    Chat {
-                        uuid: uuid.into(),
-                        session_id: session_id.into(),
-                        title: row.get("name").and_then(Value::as_str).map(str::to_owned),
-                        created_ms: row
-                            .get("created_at")
-                            .and_then(Value::as_str)
-                            .and_then(crate::parse_iso_ms),
-                        updated_ms: row
-                            .get("updated_at")
-                            .and_then(Value::as_str)
-                            .and_then(crate::parse_iso_ms),
-                        transcript: None,
-                        settled_ms: row
-                            .get("last_settled_at")
-                            .and_then(Value::as_str)
-                            .and_then(crate::parse_iso_ms),
-                    },
-                );
+        let pages = query.pointer("/state/data/pages").and_then(Value::as_array);
+        for row in pages
+            .into_iter()
+            .flatten()
+            .filter_map(|page| page.get("data").and_then(Value::as_array))
+            .flatten()
+        {
+            if let Some(chat) = chat_mapping(row) {
+                chats.insert(chat.uuid.clone(), chat);
             }
         }
     }
-    for q in queries {
-        let Some(key) = q.get("queryKey").and_then(Value::as_array) else {
+    chats
+}
+
+fn chat_mapping(row: &Value) -> Option<Chat> {
+    let uuid = row.get("uuid")?.as_str()?;
+    let session_id = row.get("workspace_session_id")?.as_str()?;
+    if !super::claude_web::is_claude_web_session_id(session_id) || !valid_uuid(uuid) {
+        return None;
+    }
+    if row.get("is_temporary").and_then(Value::as_bool) == Some(true)
+        || row.get("is_archived").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let time = |key| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .and_then(crate::parse_iso_ms)
+    };
+    Some(Chat {
+        uuid: uuid.into(),
+        session_id: session_id.into(),
+        title: row.get("name").and_then(Value::as_str).map(str::to_owned),
+        created_ms: time("created_at"),
+        updated_ms: time("updated_at"),
+        settled_ms: time("last_settled_at"),
+        transcript: None,
+    })
+}
+
+fn attach_transcripts(chats: &mut BTreeMap<String, Chat>, queries: &[Value], organization: &str) {
+    for query in queries {
+        let Some(key) = query_key(query, "hub_transcript", organization) else {
             continue;
         };
-        if key.first().and_then(Value::as_str) != Some("hub_transcript")
-            || key
-                .get(1)
-                .and_then(|v| v.get("orgUuid"))
-                .and_then(Value::as_str)
-                != Some(organization)
-        {
-            continue;
-        }
         let Some(chat) = key
             .get(2)
             .and_then(|v| v.get("uuid"))
@@ -135,11 +125,17 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         else {
             continue;
         };
-        chat.transcript = q.pointer("/state/data").cloned();
+        chat.transcript = query.pointer("/state/data").cloned();
     }
-    // Claude's durable conversation store outlives the recent-query cache.
-    // Its own account fields must agree before its tree can fill an evicted
-    // transcript. This is the same Claude-origin database, not a login store.
+}
+
+fn read_saved_trees(
+    app: &Path,
+    rows: &BTreeMap<Vec<u8>, leveldb_core::Record>,
+    chats: &mut BTreeMap<String, Chat>,
+    organization: &str,
+) -> Result<()> {
+    // Durable trees can fill an evicted recent transcript, only for the same account and conversation.
     for chat in chats.values_mut() {
         if chat
             .transcript
@@ -155,7 +151,7 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
         if !rows.contains_key(&key) {
             continue;
         }
-        let saved = data_record(app, &rows, &key)?;
+        let saved = data_record(app, rows, &key)?;
         if saved.get("orgUuid").and_then(Value::as_str) == Some(organization)
             && saved.get("conversationUuid").and_then(Value::as_str) == Some(&chat.uuid)
             && saved
@@ -166,7 +162,7 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
             chat.transcript = saved.get("tree").cloned();
         }
     }
-    Ok(chats.into_values().collect())
+    Ok(())
 }
 fn data_record(
     app: &Path,
@@ -302,7 +298,7 @@ pub(super) fn records(chat: &Chat) -> Result<Vec<Value>> {
         let sender = m.get("sender").and_then(Value::as_str).context("unsupported Claude chat sender")?;
         let role = match sender { "human" => "user", "assistant" => "assistant", _ => bail!("unsupported Claude chat sender") };
         let id = m.get("uuid").and_then(Value::as_str).context("Claude chat message ID missing")?;
-        let timestamp = m.get("created_at").and_then(Value::as_str).context("Claude chat message time missing")?;
+        let timestamp = m.get("created_at").and_then(Value::as_str).context("EVIDENCE_PARTIAL: Claude chat message time missing")?;
         let content = m.get("content").filter(|v|v.is_array()).context("Claude chat message content missing")?;
         Ok(json!({"type":role,"uuid":id,"parentUuid":m.get("parent_message_uuid"),"sessionId":chat.session_id,"timestamp":timestamp,"message":{"id":id,"role":role,"content":content}}))
     }).collect()
@@ -315,20 +311,33 @@ pub(super) fn merge(chat: &Chat, native: Vec<Value>) -> Result<Vec<Value>> {
     let settled = chat
         .settled_ms
         .context("EVIDENCE_PARTIAL: Claude chat has not cached a settled history watermark")?;
-    let mut out = records(chat)?;
-    out.retain(|r| {
-        r.get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(crate::parse_iso_ms)
-            .is_some_and(|t| t <= settled)
-    });
-    out.extend(native.into_iter().filter(|r| {
-        r.get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(crate::parse_iso_ms)
-            .is_some_and(|t| t > settled)
-    }));
+    let mut out = Vec::new();
+    for record in records(chat)? {
+        if record_time(&record)? <= settled {
+            out.push(record);
+        }
+    }
+    for record in native {
+        let timestamp = record_time(&record)?;
+        // The two streams use unrelated message IDs. A boundary event cannot
+        // be proven to belong to either side at millisecond precision.
+        ensure!(
+            timestamp != settled,
+            "EVIDENCE_PARTIAL: native Claude event is exactly at the settled history boundary"
+        );
+        if timestamp > settled {
+            out.push(record);
+        }
+    }
     Ok(out)
+}
+
+fn record_time(record: &Value) -> Result<i64> {
+    record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(crate::parse_iso_ms)
+        .context("EVIDENCE_PARTIAL: Claude history record has a missing or malformed timestamp")
 }
 
 #[cfg(test)]
@@ -572,6 +581,51 @@ mod snapshot_tests {
                 assert_eq!(records(&chats[0]).unwrap().len(), 1);
             }
         }
+    }
+
+    fn settled_chat() -> Chat {
+        Chat {
+            uuid: "test".into(),
+            session_id: "cse_test".into(),
+            title: None,
+            created_ms: None,
+            updated_ms: None,
+            settled_ms: Some(1798102800000),
+            transcript: Some(json!({"historyWindow":{"mode":"full"},"messages":[
+                {"sender":"human","uuid":"cached","created_at":"2026-12-24T08:59:00Z","content":[]}
+            ]})),
+        }
+    }
+
+    #[test]
+    fn malformed_or_missing_timestamps_never_silently_drop_evidence() {
+        for timestamp in [Value::Null, json!("not-a-timestamp"), json!(27)] {
+            let mut chat = settled_chat();
+            chat.transcript.as_mut().unwrap()["messages"][0]["created_at"] = timestamp.clone();
+            assert!(merge(&chat, vec![])
+                .unwrap_err()
+                .to_string()
+                .starts_with("EVIDENCE_PARTIAL:"));
+            let native = json!({"uuid":"native-only","timestamp":timestamp});
+            assert!(merge(&settled_chat(), vec![native])
+                .unwrap_err()
+                .to_string()
+                .starts_with("EVIDENCE_PARTIAL:"));
+        }
+        assert!(merge(&settled_chat(), vec![json!({"uuid":"missing-time"})])
+            .unwrap_err()
+            .to_string()
+            .starts_with("EVIDENCE_PARTIAL:"));
+    }
+
+    #[test]
+    fn native_only_event_at_settled_millisecond_is_explicitly_partial() {
+        let native = json!({"uuid":"native-only","timestamp":"2026-12-24T09:00:00.000Z"});
+        let error = merge(&settled_chat(), vec![native])
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("EVIDENCE_PARTIAL:"));
+        assert!(error.contains("settled history boundary"));
     }
 
     #[test]

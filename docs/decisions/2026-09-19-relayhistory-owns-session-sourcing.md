@@ -297,3 +297,18 @@ covers user/assistant text and recorded content/tool blocks. Uncached chats or
 branches, partial windows and attachment bodies are not reconstructed. Source
 errors remain explicit. The local cache reader follows the active LevelDB
 manifest and tombstones without taking its lock or changing provider files.
+
+
+| Claude Desktop Chat evidence | Coverage | Evidence and limits |
+| --- | --- | --- |
+| Conversation/native session mapping | ◐ | Cached active conversation rows in the authenticated organization, confirmed by the provider API; uncached and archived conversations are not enumerated. |
+| Visible prompt/reply history | ◐ | Full cached window plus timestamped native tail; partial windows, malformed times and ambiguous settled-millisecond events report incomplete evidence. |
+| Recorded content/tool blocks | ◐ | Preserved from available native records and cached messages; missing branches and attachment bodies are not reconstructed. |
+| macOS acquisition | ◐ | Explicit authorized provider test preserved five prompt/reply pairs and the marked injected turn/acknowledgement after normalization. |
+| Windows acquisition | ◐ | Native reader recovered six full cached messages and merged 95 API events to 18 records, preserving original and marked injected turns. This is not installed Desktop upload proof. |
+
+Synthetic fixtures are generated in the direct plugin tests: active-manifest
+selection, WAL commit/CRC boundaries, tombstones, V8 padding, organization and
+conversation mismatch, incomplete windows, malformed timestamps and the settled
+boundary. Manual profile tests are ignored unless explicitly invoked with a
+caller-owned credential home and content root; CI never reads ambient profiles.

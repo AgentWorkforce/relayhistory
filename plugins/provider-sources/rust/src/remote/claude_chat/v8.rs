@@ -1,6 +1,5 @@
 // Adapted from blob-decoder 0.2.2, Albert Hui, Apache-2.0.
 // See V8-LICENSE. Local changes: V8 padding and a byte budget for materialized references.
-#![allow(dead_code)]
 //! V8 / Blink structured-clone **value deserializer**.
 //!
 //! When Chromium persists a JavaScript value — an IndexedDB record, a
@@ -39,129 +38,10 @@
 //! (deep nesting, huge sparse-array length, reference amplification) fails loud
 //! instead of exhausting memory or the stack.
 
-/// A decoded V8 / Blink structured-clone value.
-///
-/// Numeric JS values split by their wire encoding: [`V8Value::Int`] for the
-/// zig-zag `kInt32` / `kUint32` tags, [`V8Value::Double`] for `kDouble` (which V8
-/// also uses for any integer outside `i32` range). `BigInt` is rendered to a
-/// decimal string. Boxed primitives (`new Number(7)`, `new String('x')`,
-/// `new Boolean(true)`) keep their wrapper identity so the reading is faithful.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum V8Value {
-    /// `kUndefined` (`_`).
-    Undefined,
-    /// `kNull` (`0`).
-    Null,
-    /// `kTheHole` (`-`) — an absent element in a sparse/holey array.
-    Hole,
-    /// `kTrue` / `kFalse`.
-    Bool(bool),
-    /// `kInt32` (zig-zag) or `kUint32`.
-    Int(i64),
-    /// `kDouble` — an IEEE-754 double (also used for integers outside `i32`).
-    Double(f64),
-    /// `kBigInt`, rendered to its decimal string (e.g. `"-42"`).
-    BigInt(String),
-    /// `kUtf8String` / `kOneByteString` (Latin-1) / `kTwoByteString` (UTF-16LE).
-    String(String),
-    /// `kDate` — milliseconds since the Unix epoch.
-    Date(f64),
-    /// `kRegExp` — the source pattern plus V8's raw flag bitset.
-    RegExp {
-        /// The regexp source (without delimiters).
-        source: String,
-        /// V8's raw flag bits (`global=1, ignoreCase=2, multiline=4, …`).
-        flags: u32,
-    },
-    /// `kBeginDenseJSArray` / `kBeginSparseJSArray` — holes are [`V8Value::Hole`].
-    Array(Vec<V8Value>),
-    /// `kBeginJSObject` — properties in serialized (insertion) order.
-    Object(Vec<(String, V8Value)>),
-    /// `kBeginJSMap` — key/value pairs in insertion order.
-    Map(Vec<(V8Value, V8Value)>),
-    /// `kBeginJSSet` — members in insertion order.
-    Set(Vec<V8Value>),
-    /// `kArrayBuffer` — the raw bytes.
-    ArrayBuffer(Vec<u8>),
-    /// `kNumberObject` — `new Number(x)`.
-    NumberObject(f64),
-    /// `kStringObject` — `new String(x)`.
-    StringObject(String),
-    /// `kTrueObject` / `kFalseObject` — `new Boolean(x)`.
-    BooleanObject(bool),
-    /// `kBigIntObject` — `Object(x)` of a BigInt, decimal string.
-    BigIntObject(String),
-}
-
-/// A decode failure. Every arm names *what* failed and *where* (byte offset), and
-/// surfaces the offending value (tag byte / id) so an analyst can identify it —
-/// an "unknown" is never reported without the bytes that were actually there.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum V8Error {
-    /// Fewer bytes remained than the value required.
-    #[error("truncated at offset {offset}: needed {needed} more byte(s), {available} available")]
-    Truncated {
-        offset: usize,
-        needed: usize,
-        available: usize,
-    },
-    /// The stream did not open with the `0xFF` version tag.
-    #[error("missing V8 version header at offset {offset}: expected 0xFF, found 0x{found:02x}")]
-    BadVersion { offset: usize, found: u8 },
-    /// A tag byte is not a value-introducing V8 serialization tag we decode.
-    #[error("unsupported V8 serialization tag 0x{tag:02x} ({tag:?} as char) at offset {offset}")]
-    UnsupportedTag { offset: usize, tag: u8 },
-    /// A `kHostObject` (`\\`) embedder value (Blink DOM type or a node typed-array
-    /// delegate). Surfaced with the following Blink tag byte, not fabricated.
-    #[error(
-        "unsupported host/embedder object at offset {offset} (kHostObject, Blink tag 0x{blink_tag:02x})"
-    )]
-    HostObject { offset: usize, blink_tag: u8 },
-    /// A `kObjectReference` pointed at an id that was never assigned.
-    #[error("dangling object reference to id {id} at offset {offset}")]
-    BadReference { offset: usize, id: u64 },
-    /// A varint ran past 10 bytes / would overflow `u64`.
-    #[error("malformed varint at offset {offset}")]
-    BadVarint { offset: usize },
-    /// A `kTwoByteString` had an odd byte length (not whole UTF-16 units).
-    #[error("odd-length UTF-16 string ({len} bytes) at offset {offset}")]
-    OddUtf16 { offset: usize, len: usize },
-    /// An object/map key was neither a string nor an integer.
-    #[error("unsupported property key type at offset {offset}")]
-    BadKey { offset: usize },
-    /// Recursion depth exceeded [`V8Limits::max_depth`] (DoS guard).
-    #[error("recursion depth cap ({cap}) exceeded at offset {offset}")]
-    DepthCap { offset: usize, cap: usize },
-    /// Total materialized nodes exceeded [`V8Limits::max_nodes`] (DoS guard).
-    #[error("value/node cap ({cap}) exceeded")]
-    NodeCap { cap: usize },
-    #[error("materialized cache byte cap ({cap}) exceeded")]
-    ByteCap { cap: usize },
-    /// A declared length exceeded the node cap (e.g. a huge sparse-array length or
-    /// bigint digit count) — rejected before allocating.
-    #[error("declared length {len} exceeds cap {cap} at offset {offset}")]
-    LengthCap { offset: usize, len: u64, cap: usize },
-}
-
-/// Resource bounds for the deserializer — the guard against stack overflow,
-/// unbounded allocation, and reference-amplification on untrusted input.
-#[derive(Debug, Clone, Copy)]
-pub struct V8Limits {
-    /// Maximum nesting depth of arrays/objects/maps/sets.
-    pub max_depth: usize,
-    /// Maximum total materialized values (fresh reads **and** reference clones).
-    pub max_nodes: usize,
-}
-
-impl Default for V8Limits {
-    fn default() -> Self {
-        Self {
-            max_depth: 256,
-            max_nodes: 4_000_000,
-        }
-    }
-}
+mod types;
+mod value;
+pub use types::{V8Error, V8Limits, V8Value};
+use value::{count_nodes, heap_size, le_bytes_to_decimal};
 
 // ---------------------------------------------------------------------------
 // Serialization tag bytes.
@@ -211,36 +91,6 @@ const BLINK_TRAILER_OFFSET: u8 = 0xFE;
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Deserialize a raw V8 `ValueSerializer` stream (`0xFF <version> <value>`) with
-/// default [`V8Limits`].
-///
-/// # Errors
-/// Returns [`V8Error`] on a truncated, malformed, or unsupported (host-object)
-/// stream — never panics.
-pub fn deserialize(bytes: &[u8]) -> Result<V8Value, V8Error> {
-    deserialize_with_limits(bytes, V8Limits::default())
-}
-
-/// Deserialize a raw V8 stream with explicit [`V8Limits`].
-///
-/// # Errors
-/// See [`deserialize`].
-pub fn deserialize_with_limits(bytes: &[u8], limits: V8Limits) -> Result<V8Value, V8Error> {
-    let mut r = Reader::new(bytes, limits);
-    r.read_version_header()?;
-    r.read_value(0)
-}
-
-/// Deserialize a Blink `SerializedScriptValue` (the on-disk IndexedDB form): the
-/// Blink `0xFF <version>` envelope, an optional `0xFE` trailer, then the nested
-/// V8 payload. Falls back to a raw V8 read when no Blink envelope is present.
-///
-/// # Errors
-/// See [`deserialize`].
-pub fn deserialize_blink(bytes: &[u8]) -> Result<V8Value, V8Error> {
-    deserialize_blink_with_limits(bytes, V8Limits::default())
-}
-
 /// Deserialize a Blink `SerializedScriptValue` with explicit [`V8Limits`].
 ///
 /// # Errors
@@ -262,95 +112,6 @@ pub fn deserialize_blink_with_limits(bytes: &[u8], limits: V8Limits) -> Result<V
     }
     r.read_version_header()?;
     r.read_value(0)
-}
-
-/// True when `tag` opens a value we recognise — used by the identifier to decide
-/// whether a `0xFF`-led blob is plausibly V8 before reporting a failed decode.
-#[must_use]
-pub fn is_value_tag(tag: u8) -> bool {
-    matches!(
-        tag,
-        TAG_THE_HOLE
-            | TAG_UNDEFINED
-            | TAG_NULL
-            | TAG_TRUE
-            | TAG_FALSE
-            | TAG_INT32
-            | TAG_UINT32
-            | TAG_DOUBLE
-            | TAG_BIGINT
-            | TAG_UTF8_STRING
-            | TAG_ONE_BYTE_STRING
-            | TAG_TWO_BYTE_STRING
-            | TAG_OBJECT_REFERENCE
-            | TAG_BEGIN_OBJECT
-            | TAG_BEGIN_SPARSE_ARRAY
-            | TAG_BEGIN_DENSE_ARRAY
-            | TAG_DATE
-            | TAG_TRUE_OBJECT
-            | TAG_FALSE_OBJECT
-            | TAG_NUMBER_OBJECT
-            | TAG_BIGINT_OBJECT
-            | TAG_STRING_OBJECT
-            | TAG_REGEXP
-            | TAG_BEGIN_MAP
-            | TAG_BEGIN_SET
-            | TAG_ARRAY_BUFFER
-            | TAG_HOST_OBJECT
-    )
-}
-
-impl V8Value {
-    /// A short, bounded, human summary of this value's shape — for the
-    /// identifier's candidate summary line.
-    #[must_use]
-    pub fn summary(&self) -> String {
-        match self {
-            Self::Undefined => "undefined".to_owned(),
-            Self::Null => "null".to_owned(),
-            Self::Hole => "hole".to_owned(),
-            Self::Bool(b) => format!("boolean {b}"),
-            Self::Int(i) => format!("integer {i}"),
-            Self::Double(d) => format!("number {d}"),
-            Self::BigInt(s) => format!("bigint {s}n"),
-            Self::String(s) => format!("string {:?}", ellipsize(s)),
-            Self::Date(ms) => format!("date ({ms} ms)"),
-            Self::RegExp { source, flags } => {
-                format!("regexp /{}/ (flags {flags})", ellipsize(source))
-            }
-            Self::Array(v) => format!("array ({} element{})", v.len(), plural(v.len())),
-            Self::Object(kv) => format!("object ({} key{})", kv.len(), plural(kv.len())),
-            Self::Map(kv) => format!(
-                "map ({} entr{})",
-                kv.len(),
-                if kv.len() == 1 { "y" } else { "ies" }
-            ),
-            Self::Set(v) => format!("set ({} member{})", v.len(), plural(v.len())),
-            Self::ArrayBuffer(b) => format!("arraybuffer ({} byte{})", b.len(), plural(b.len())),
-            Self::NumberObject(d) => format!("Number({d})"),
-            Self::StringObject(s) => format!("String({:?})", ellipsize(s)),
-            Self::BooleanObject(b) => format!("Boolean({b})"),
-            Self::BigIntObject(s) => format!("BigInt({s})"),
-        }
-    }
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 {
-        ""
-    } else {
-        "s"
-    }
-}
-
-fn ellipsize(s: &str) -> String {
-    const MAX: usize = 32;
-    if s.chars().count() <= MAX {
-        s.to_owned()
-    } else {
-        let head: String = s.chars().take(MAX).collect();
-        format!("{head}…")
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -508,25 +269,73 @@ impl<'a> Reader<'a> {
         self.skip_padding();
         let offset = self.pos;
         let tag = self.read_u8()?;
-        match tag {
-            TAG_UNDEFINED => Ok(V8Value::Undefined),
-            TAG_NULL => Ok(V8Value::Null),
-            TAG_THE_HOLE => Ok(V8Value::Hole),
-            TAG_TRUE => Ok(V8Value::Bool(true)),
-            TAG_FALSE => Ok(V8Value::Bool(false)),
-            TAG_INT32 => Ok(V8Value::Int(self.read_zigzag()?)),
-            TAG_UINT32 => Ok(V8Value::Int(self.read_varint()? as i64)),
-            TAG_DOUBLE => Ok(V8Value::Double(self.read_f64_le()?)),
-            TAG_BIGINT => Ok(V8Value::BigInt(self.read_bigint()?)),
-            TAG_UTF8_STRING => Ok(V8Value::String(self.read_utf8_string()?)),
-            TAG_ONE_BYTE_STRING => Ok(V8Value::String(self.read_one_byte_string()?)),
-            TAG_TWO_BYTE_STRING => Ok(V8Value::String(self.read_two_byte_string()?)),
-            TAG_DATE => {
-                let id = self.reserve_id();
-                let v = V8Value::Date(self.read_f64_le()?);
-                self.fill_id(id, &v)?;
-                Ok(v)
+        if let Some(value) = self.read_scalar(tag)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.read_boxed(tag, depth, offset)? {
+            return Ok(value);
+        }
+        self.read_compound(tag, depth, offset)
+    }
+
+    fn read_scalar(&mut self, tag: u8) -> Result<Option<V8Value>, V8Error> {
+        let value = match tag {
+            TAG_UNDEFINED => V8Value::Undefined,
+            TAG_NULL => V8Value::Null,
+            TAG_THE_HOLE => V8Value::Hole,
+            TAG_TRUE => V8Value::Bool(true),
+            TAG_FALSE => V8Value::Bool(false),
+            TAG_INT32 => V8Value::Int(self.read_zigzag()?),
+            TAG_UINT32 => V8Value::Int(self.read_varint()? as i64),
+            TAG_DOUBLE => V8Value::Double(self.read_f64_le()?),
+            TAG_BIGINT => V8Value::BigInt(self.read_bigint()?),
+            TAG_UTF8_STRING => V8Value::String(self.read_utf8_string()?),
+            TAG_ONE_BYTE_STRING => V8Value::String(self.read_one_byte_string()?),
+            TAG_TWO_BYTE_STRING => V8Value::String(self.read_two_byte_string()?),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    fn read_boxed(
+        &mut self,
+        tag: u8,
+        depth: usize,
+        offset: usize,
+    ) -> Result<Option<V8Value>, V8Error> {
+        if ![
+            TAG_DATE,
+            TAG_NUMBER_OBJECT,
+            TAG_TRUE_OBJECT,
+            TAG_FALSE_OBJECT,
+            TAG_STRING_OBJECT,
+            TAG_BIGINT_OBJECT,
+        ]
+        .contains(&tag)
+        {
+            return Ok(None);
+        }
+        let id = self.reserve_id();
+        let value = match tag {
+            TAG_DATE => V8Value::Date(self.read_f64_le()?),
+            TAG_NUMBER_OBJECT => V8Value::NumberObject(self.read_f64_le()?),
+            TAG_TRUE_OBJECT => V8Value::BooleanObject(true),
+            TAG_FALSE_OBJECT => V8Value::BooleanObject(false),
+            TAG_STRING_OBJECT => {
+                let V8Value::String(s) = self.read_value(depth + 1)? else {
+                    return Err(V8Error::UnsupportedTag { offset, tag });
+                };
+                V8Value::StringObject(s)
             }
+            TAG_BIGINT_OBJECT => V8Value::BigIntObject(self.read_bigint()?),
+            _ => return Err(V8Error::UnsupportedTag { offset, tag }),
+        };
+        self.fill_id(id, &value)?;
+        Ok(Some(value))
+    }
+
+    fn read_compound(&mut self, tag: u8, depth: usize, offset: usize) -> Result<V8Value, V8Error> {
+        match tag {
             TAG_BEGIN_OBJECT => self.read_js_object(depth),
             TAG_BEGIN_DENSE_ARRAY => self.read_dense_array(depth),
             TAG_BEGIN_SPARSE_ARRAY => self.read_sparse_array(depth),
@@ -534,45 +343,11 @@ impl<'a> Reader<'a> {
             TAG_BEGIN_SET => self.read_set(depth),
             TAG_ARRAY_BUFFER => self.read_array_buffer(),
             TAG_REGEXP => self.read_regexp(depth),
-            TAG_NUMBER_OBJECT => {
-                let id = self.reserve_id();
-                let v = V8Value::NumberObject(self.read_f64_le()?);
-                self.fill_id(id, &v)?;
-                Ok(v)
-            }
-            TAG_TRUE_OBJECT => {
-                let id = self.reserve_id();
-                let v = V8Value::BooleanObject(true);
-                self.fill_id(id, &v)?;
-                Ok(v)
-            }
-            TAG_FALSE_OBJECT => {
-                let id = self.reserve_id();
-                let v = V8Value::BooleanObject(false);
-                self.fill_id(id, &v)?;
-                Ok(v)
-            }
-            TAG_STRING_OBJECT => {
-                let id = self.reserve_id();
-                let inner = self.read_value(depth + 1)?;
-                let V8Value::String(s) = inner else {
-                    return Err(V8Error::UnsupportedTag { offset, tag });
-                };
-                let v = V8Value::StringObject(s);
-                self.fill_id(id, &v)?;
-                Ok(v)
-            }
-            TAG_BIGINT_OBJECT => {
-                let id = self.reserve_id();
-                let v = V8Value::BigIntObject(self.read_bigint()?);
-                self.fill_id(id, &v)?;
-                Ok(v)
-            }
             TAG_OBJECT_REFERENCE => self.read_reference(),
-            TAG_HOST_OBJECT => {
-                let blink_tag = self.read_u8().unwrap_or(0);
-                Err(V8Error::HostObject { offset, blink_tag })
-            }
+            TAG_HOST_OBJECT => Err(V8Error::HostObject {
+                offset,
+                blink_tag: self.read_u8()?,
+            }),
             _ => Err(V8Error::UnsupportedTag { offset, tag }),
         }
     }
@@ -791,7 +566,11 @@ impl<'a> Reader<'a> {
         let bytes = heap_size(value);
         self.charge(nodes)?;
         self.charge_heap(bytes)?;
-        Ok(self.id_map[idx].as_ref().unwrap().clone())
+        self.id_map
+            .get(idx)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or(V8Error::BadReference { offset, id })
     }
 
     /// Reject a declared length that exceeds the node cap before allocating.
@@ -814,76 +593,4 @@ impl<'a> Reader<'a> {
             cap: self.limits.max_nodes, // cov:unreachable: len <= cap makes try_from infallible
         })
     }
-}
-
-fn heap_size(v: &V8Value) -> usize {
-    std::mem::size_of::<V8Value>().saturating_add(match v {
-        V8Value::String(s)
-        | V8Value::BigInt(s)
-        | V8Value::StringObject(s)
-        | V8Value::BigIntObject(s) => s.len(),
-        V8Value::Array(v) | V8Value::Set(v) => {
-            v.iter().fold(0usize, |n, v| n.saturating_add(heap_size(v)))
-        }
-        V8Value::Object(v) => v.iter().fold(0usize, |n, (k, v)| {
-            n.saturating_add(k.len()).saturating_add(heap_size(v))
-        }),
-        V8Value::Map(v) => v.iter().fold(0usize, |n, (k, v)| {
-            n.saturating_add(heap_size(k)).saturating_add(heap_size(v))
-        }),
-        V8Value::ArrayBuffer(v) => v.len(),
-        V8Value::RegExp { source, .. } => source.len(),
-        _ => 0,
-    })
-}
-
-/// Count materialized nodes in a value (for reference-clone budget charging).
-fn count_nodes(v: &V8Value) -> usize {
-    match v {
-        V8Value::Array(items) | V8Value::Set(items) => {
-            1 + items.iter().map(count_nodes).sum::<usize>()
-        }
-        V8Value::Object(kv) => 1 + kv.iter().map(|(_, val)| count_nodes(val)).sum::<usize>(),
-        V8Value::Map(kv) => {
-            1 + kv
-                .iter()
-                .map(|(k, val)| count_nodes(k) + count_nodes(val))
-                .sum::<usize>()
-        }
-        _ => 1,
-    }
-}
-
-/// Render a little-endian byte magnitude to a decimal string (schoolbook
-/// base-256 → base-10). Returns `"0"` for an empty / all-zero magnitude.
-fn le_bytes_to_decimal(bytes: &[u8]) -> String {
-    let mut decimal: Vec<u8> = vec![0]; // little-endian decimal digits
-    for &byte in bytes.iter().rev() {
-        let mut carry = u32::from(byte);
-        for d in &mut decimal {
-            let v = u32::from(*d) * 256 + carry;
-            *d = (v % 10) as u8;
-            carry = v / 10;
-        }
-        while carry > 0 {
-            decimal.push((carry % 10) as u8);
-            carry /= 10;
-        }
-    }
-    // Strip leading zeros (most-significant end), then render most-significant first.
-    //
-    // The schoolbook loop above never leaves a zero in the most-significant slot.
-    // Induction: `decimal` starts `[0]` (len 1). A digit is appended only by
-    // `while carry > 0`, whose final push is `carry` itself with 0 < carry < 10, so
-    // a pushed top digit is non-zero. Otherwise the top digit becomes
-    // `v = d_top * 256 + carry_in` with v < 10, which is 0 only when d_top == 0 and
-    // carry_in == 0 — and d_top == 0 implies len == 1 by the same induction, which
-    // this loop's own `len > 1` guard excludes. Verified by exhaustive replay of all
-    // magnitudes up to 3 bytes (16,843,009 cases) plus 200k random magnitudes up to
-    // 12 bytes: the loop never fires. Kept as a defensive normalizer so a future
-    // change to the carry loop cannot emit a leading-zero decimal.
-    while decimal.len() > 1 && *decimal.last().unwrap_or(&0) == 0 {
-        decimal.pop(); // cov:unreachable: the carry loop never leaves a zero on top
-    }
-    decimal.iter().rev().map(|d| (b'0' + d) as char).collect()
 }

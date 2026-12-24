@@ -21,107 +21,8 @@ pub(super) fn read(dir: &Path) -> Result<BTreeMap<Vec<u8>, Record>> {
             "invalid Claude cache manifest name"
         );
         let manifest = bounded(&dir.join(name), MAX_BYTES)?;
-        let mut tables = BTreeSet::new();
-        let (mut log, mut previous) = (0, 0);
-        for edit in logical_records(&manifest)? {
-            let mut s = edit.as_slice();
-            while !s.is_empty() {
-                match varint(&mut s)? {
-                    1 => {
-                        bytes(&mut s)?;
-                    }
-                    2 => log = varint(&mut s)?,
-                    3 | 4 => {
-                        varint(&mut s)?;
-                    }
-                    5 => {
-                        varint(&mut s)?;
-                        bytes(&mut s)?;
-                    }
-                    6 => {
-                        varint(&mut s)?;
-                        tables.remove(&varint(&mut s)?);
-                    }
-                    7 => {
-                        varint(&mut s)?;
-                        let n = varint(&mut s)?;
-                        varint(&mut s)?;
-                        bytes(&mut s)?;
-                        bytes(&mut s)?;
-                        tables.insert(n);
-                    }
-                    9 => previous = varint(&mut s)?,
-                    _ => bail!("unsupported Claude cache manifest edit"),
-                }
-            }
-        }
-        let mut budget = MAX_BYTES.saturating_sub(manifest.len());
-        let mut rows = BTreeMap::new();
-        let attempt = (|| -> Result<()> {
-            for n in tables {
-                let mut path = dir.join(format!("{n:06}.ldb"));
-                if !path.exists() {
-                    path = dir.join(format!("{n:06}.sst"));
-                }
-                let data = bounded(&path, budget)?;
-                budget = budget.saturating_sub(data.len());
-                for row in leveldb_core::parse_table_bytes(&data, &path)? {
-                    keep(&mut rows, row);
-                }
-            }
-            for entry in std::fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("log") {
-                    continue;
-                }
-                let Some(n) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                if n < log && n != previous {
-                    continue;
-                }
-                let data = bounded(&path, budget)?;
-                budget = budget.saturating_sub(data.len());
-                for batch in logical_records(&data)? {
-                    ensure!(batch.len() >= 12, "truncated Claude cache write batch");
-                    let seq = u64::from_le_bytes(batch[..8].try_into()?);
-                    let count = u32::from_le_bytes(batch[8..12].try_into()?);
-                    ensure!(
-                        count as usize <= batch.len(),
-                        "invalid Claude cache write count"
-                    );
-                    let mut s = &batch[12..];
-                    for i in 0..count {
-                        let kind = take(&mut s, 1)?[0];
-                        ensure!(kind <= 1, "unsupported Claude cache write");
-                        let key = bytes(&mut s)?.to_vec();
-                        let value = if kind == 1 {
-                            bytes(&mut s)?.to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        keep(
-                            &mut rows,
-                            Record {
-                                key,
-                                value,
-                                seq: seq
-                                    .checked_add(i.into())
-                                    .context("cache sequence overflow")?,
-                                deleted: kind == 0,
-                                origin_file: path.clone(),
-                            },
-                        );
-                    }
-                    ensure!(s.is_empty(), "trailing Claude cache write bytes");
-                }
-            }
-            Ok(())
-        })();
+        let live = Manifest::parse(&manifest)?;
+        let attempt = read_snapshot(dir, &live, MAX_BYTES.saturating_sub(manifest.len()));
         // Compaction can retire a table during the read. Retry the complete
         // snapshot rather than mixing generations or falling back to old files.
         if bounded(&dir.join("CURRENT"), 256)? != current
@@ -129,11 +30,142 @@ pub(super) fn read(dir: &Path) -> Result<BTreeMap<Vec<u8>, Record>> {
         {
             continue;
         }
-        attempt?;
+        let mut rows = attempt?;
         rows.retain(|_, row| !row.deleted);
         return Ok(rows);
     }
     bail!("Claude cache changed during capture; retry on the next pass")
+}
+#[derive(Default)]
+struct Manifest {
+    tables: BTreeSet<u64>,
+    log: u64,
+    previous: u64,
+}
+impl Manifest {
+    fn parse(data: &[u8]) -> Result<Self> {
+        let mut live = Self::default();
+        for edit in logical_records(data)? {
+            let mut s = edit.as_slice();
+            while !s.is_empty() {
+                live.apply(&mut s)?;
+            }
+        }
+        Ok(live)
+    }
+    fn apply(&mut self, s: &mut &[u8]) -> Result<()> {
+        match varint(s)? {
+            1 => {
+                bytes(s)?;
+            }
+            2 => self.log = varint(s)?,
+            3 | 4 => {
+                varint(s)?;
+            }
+            5 => {
+                varint(s)?;
+                bytes(s)?;
+            }
+            6 => {
+                varint(s)?;
+                self.tables.remove(&varint(s)?);
+            }
+            7 => {
+                varint(s)?;
+                let n = varint(s)?;
+                varint(s)?;
+                bytes(s)?;
+                bytes(s)?;
+                self.tables.insert(n);
+            }
+            9 => self.previous = varint(s)?,
+            _ => bail!("unsupported Claude cache manifest edit"),
+        }
+        Ok(())
+    }
+}
+fn read_snapshot(
+    dir: &Path,
+    live: &Manifest,
+    mut budget: usize,
+) -> Result<BTreeMap<Vec<u8>, Record>> {
+    let mut rows = BTreeMap::new();
+    for n in &live.tables {
+        let mut path = dir.join(format!("{n:06}.ldb"));
+        if !path.exists() {
+            path = dir.join(format!("{n:06}.sst"));
+        }
+        let data = bounded(&path, budget)?;
+        budget = budget.saturating_sub(data.len());
+        for row in leveldb_core::parse_table_bytes(&data, &path)? {
+            keep(&mut rows, row);
+        }
+    }
+    read_logs(dir, live, &mut budget, &mut rows)?;
+    Ok(rows)
+}
+fn read_logs(
+    dir: &Path,
+    live: &Manifest,
+    budget: &mut usize,
+    rows: &mut BTreeMap<Vec<u8>, Record>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+            continue;
+        }
+        let Some(n) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if n < live.log && n != live.previous {
+            continue;
+        }
+        let data = bounded(&path, *budget)?;
+        *budget = budget.saturating_sub(data.len());
+        for batch in logical_records(&data)? {
+            read_batch(&path, &batch, rows)?;
+        }
+    }
+    Ok(())
+}
+fn read_batch(path: &Path, batch: &[u8], rows: &mut BTreeMap<Vec<u8>, Record>) -> Result<()> {
+    ensure!(batch.len() >= 12, "truncated Claude cache write batch");
+    let seq = u64::from_le_bytes(batch[..8].try_into()?);
+    let count = u32::from_le_bytes(batch[8..12].try_into()?);
+    ensure!(
+        count as usize <= batch.len(),
+        "invalid Claude cache write count"
+    );
+    let mut s = &batch[12..];
+    for i in 0..count {
+        let kind = take(&mut s, 1)?[0];
+        ensure!(kind <= 1, "unsupported Claude cache write");
+        let key = bytes(&mut s)?.to_vec();
+        let value = if kind == 1 {
+            bytes(&mut s)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        keep(
+            rows,
+            Record {
+                key,
+                value,
+                seq: seq
+                    .checked_add(i.into())
+                    .context("cache sequence overflow")?,
+                deleted: kind == 0,
+                origin_file: path.into(),
+            },
+        );
+    }
+    ensure!(s.is_empty(), "trailing Claude cache write bytes");
+    Ok(())
 }
 fn keep(rows: &mut BTreeMap<Vec<u8>, Record>, row: Record) {
     if rows.get(&row.key).is_none_or(|old| old.seq < row.seq) {
@@ -211,7 +243,11 @@ fn logical_records(data: &[u8]) -> Result<Vec<Vec<u8>>> {
                         .context("orphan Claude cache log fragment")?;
                     f.extend_from_slice(payload);
                     if kind == 4 {
-                        out.push(fragment.take().unwrap());
+                        out.push(
+                            fragment
+                                .take()
+                                .context("orphan Claude cache final fragment")?,
+                        );
                     }
                 }
                 _ => bail!("unsupported Claude cache log frame"),

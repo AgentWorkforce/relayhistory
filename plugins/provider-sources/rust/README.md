@@ -52,7 +52,9 @@ numbers and keeping envelope timestamps when the payload has none. A full
 cached Chat transcript supplies completed turns up to the provider's
 `last_settled_at` watermark; subsequent native events supply the tail. The two
 transports use different message UUIDs, so the merge does not infer identity
-from equal text or timestamps. The native session must still be reachable with
+from equal text or timestamps. Missing or malformed record timestamps and native
+events exactly at the settled millisecond report `EVIDENCE_PARTIAL`; the source
+cannot safely assign that boundary to either stream. The native session must still be reachable with
 the current Claude Code sign-in. Bounds are 64 MiB per cache snapshot, 16 MiB
 per expanded cache value and combined evidence, and 100 native-event pages.
 The vendored V8 reader is from `blob-decoder` 0.2.2 (Apache-2.0, license beside
