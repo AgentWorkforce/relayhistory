@@ -14,6 +14,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Grok Bot sessions record a `lost_tail` marker when the app's bounded local window moved past entries the store never captured, with the reason, the time captured through and the cut boundary, so readers can show where history is missing.
 
+### Changed
+
+- `ai-hist-native` no longer ships all eight platform binaries in its root package; each install gets only the binary from its own `ai-hist-native-<platform>` package, saving about 45 MB of download and 110 MB on disk.
+
 ### Fixed
 
 - `SessionStore::forget_evidence` no longer deletes the only local copy of older Grok Bot entries. A Grok Bot session is now skipped, and counted in `skipped_unrecoverable`, once the app has dropped any entry stored for it from its bounded local tail; `include_unrecoverable` still forgets it. Previously such a session was forgotten by default and hydrating it restored only the entries still in the tail.
