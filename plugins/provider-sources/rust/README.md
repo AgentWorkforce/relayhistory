@@ -44,16 +44,17 @@ session list omits these chats. Open a chat in Claude Desktop to make its mappin
 available. The cache is discovery metadata only: cached transcripts and settled
 watermarks never supply or discard history records. Deleted remote rows are
 skipped; invalid authentication or conflicting bindings fail closed. At most
-100 recent cached rows are validated per discovery pass (or the smaller host
-limit). An unreadable cache reports unavailable Chat discovery while preserving
+100 recent cached rows are scanned per discovery pass; duplicates and deleted
+rows do not spend the host result limit. An unreadable cache reports unavailable Chat discovery while preserving
 healthy authenticated Code rows.
 
 Only a first-page teleport 404 permits fallback to authenticated `/events`.
 Native pages require a nonempty provider resume cursor; an absent/null
 `next_cursor` terminates only a short page. Every page is read before checking
 contiguous sequences `1..N`, exact duplicates and conflicting duplicates.
-Repeated cursors, a missing prefix, gaps, invalid termination or a bound exceeded
-report `EVIDENCE_PARTIAL`. An observation already marked full cannot fall back
+Repeated cursors, a missing prefix, gaps, invalid termination or the 100-page
+bound report `EVIDENCE_PARTIAL`. Responses exceeding 16 MiB report
+`CONNECTOR_FAILURE`. An observation already marked full cannot fall back
 to narrower native evidence after a teleport 404; its existing history remains
 intact. Native records retain their payload message IDs,
 timestamps, parents and tool links. Native message identity and block indices

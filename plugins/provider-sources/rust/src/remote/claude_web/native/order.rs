@@ -38,22 +38,16 @@ pub(super) fn apply(
         let position = positions
             .get(id)
             .context("EVIDENCE_PARTIAL: normalized event does not bind to a native record")?;
-        let number = |key| {
-            record
-                .payload
-                .get(key)
-                .and_then(Value::as_i64)
-                .unwrap_or_default()
-        };
-        ordered.push((
-            *position,
-            number("event_index"),
-            number("call_index"),
-            index,
-        ));
+        let block_order = record
+            .payload
+            .get("source_order")
+            .and_then(Value::as_i64)
+            .filter(|order| *order >= 0)
+            .context("EVIDENCE_PARTIAL: normalized native event has no parser block order")?;
+        ordered.push((*position, block_order, index));
     }
     ordered.sort_unstable();
-    for (ordinal, (_, _, _, index)) in ordered.into_iter().enumerate() {
+    for (ordinal, (_, _, index)) in ordered.into_iter().enumerate() {
         snapshot.records[index]
             .payload
             .insert("source_order".into(), serde_json::json!(ordinal));

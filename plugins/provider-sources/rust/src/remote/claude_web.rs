@@ -330,14 +330,15 @@ fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::clau
                 Some(old) if old.uuid != chat.uuid => {
                     anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
                 }
-                Some(old) if old.updated_ms >= chat.updated_ms => {}
+                Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
+                }
                 _ => {
                     chats.insert(chat.session_id.clone(), chat);
                 }
             }
         }
     }
-    Ok(chats.into_values().collect())
+    Ok(chats.into_values().filter(|chat| !chat.excluded).collect())
 }
 fn validate_chat(
     chat: &super::claude_chat::Chat,
@@ -477,5 +478,40 @@ mod desktop_integration_smoke {
         assert!(serialized.contains("RELAY_CHAT_INJECTION_ACK_A"));
         assert!(serialized.contains("Agent Relay"));
         println!("Normalized history records: {}; normalized session events: {}; injection and acknowledgement preserved: true", normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::History).count(), normalized.records.iter().filter(|r|r.kind==ai_hist::EvidenceKind::SessionEvent).count());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn newer_exclusions_survive_union_before_discovery_filtering() {
+        let active = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_excluded","updated_at":"2026-12-23T08:00:00Z"});
+        for exclusion in ["is_archived", "is_temporary"] {
+            let mut excluded = active.clone();
+            excluded["updated_at"] = json!("2026-12-24T08:00:00Z");
+            excluded[exclusion] = json!(true);
+            let snapshot = |rows: Value| {
+                super::super::claude_chat::snapshot_tests::cache(
+                    json!({"clientState":{"queries":[{"queryKey":["chat_conversation_list",{"orgUuid":"org"}],"state":{"data":{"pages":[{"data":rows}]}}}]}}),
+                )
+            };
+            let old = snapshot(json!([active]));
+            let newer = snapshot(json!([excluded]));
+            for roots in [
+                vec![old.path().into(), newer.path().into()],
+                vec![newer.path().into(), old.path().into()],
+            ] {
+                assert!(cached_chats(&roots, "org").unwrap().is_empty());
+            }
+            for rows in [json!([active, excluded]), json!([excluded, active])] {
+                let joined = snapshot(rows);
+                assert!(cached_chats(&[joined.path().into()], "org")
+                    .unwrap()
+                    .is_empty());
+            }
+        }
     }
 }

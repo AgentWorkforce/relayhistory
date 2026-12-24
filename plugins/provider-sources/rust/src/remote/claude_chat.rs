@@ -19,6 +19,7 @@ pub(super) struct Chat {
     pub title: Option<String>,
     pub created_ms: Option<i64>,
     pub updated_ms: Option<i64>,
+    pub excluded: bool,
 }
 
 /// Platform locations are supplied by Desktop, separately from the private
@@ -55,7 +56,8 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<Chat>> {
                 Some(old) if old.uuid != chat.uuid => {
                     anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings")
                 }
-                Some(old) if old.updated_ms >= chat.updated_ms => {}
+                Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
+                }
                 _ => {
                     all.insert(chat.session_id.clone(), chat);
                 }
@@ -85,7 +87,11 @@ fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Chat
             .flatten()
         {
             if let Some(chat) = chat_mapping(row) {
-                chats.insert(chat.uuid.clone(), chat);
+                if chats.get(&chat.uuid).is_none_or(|old: &Chat| {
+                    (old.updated_ms, old.excluded) < (chat.updated_ms, chat.excluded)
+                }) {
+                    chats.insert(chat.uuid.clone(), chat);
+                }
             }
         }
     }
@@ -98,17 +104,15 @@ fn chat_mapping(row: &Value) -> Option<Chat> {
     if !super::claude_web::is_claude_web_session_id(session_id) || !valid_uuid(uuid) {
         return None;
     }
-    if row.get("is_temporary").and_then(Value::as_bool) == Some(true)
-        || row.get("is_archived").and_then(Value::as_bool) == Some(true)
-    {
-        return None;
-    }
+    let excluded = row.get("is_temporary").and_then(Value::as_bool) == Some(true)
+        || row.get("is_archived").and_then(Value::as_bool) == Some(true);
     let time = |key| {
         row.get(key)
             .and_then(Value::as_str)
             .and_then(crate::parse_iso_ms)
     };
     Some(Chat {
+        excluded,
         uuid: uuid.into(),
         session_id: session_id.into(),
         title: row.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -294,6 +298,22 @@ mod tests {
         assert!(error.contains("unsupported V8 tag"));
     }
     #[test]
+    fn sparse_array_requires_canonical_index_keys() {
+        for key in ["01", "+1", "-0"] {
+            let mut bytes = vec![255, 15, b'a', 3, b'"', key.len() as u8];
+            bytes.extend(key.as_bytes());
+            bytes.extend([b'T', b'@', 1, 3]);
+            assert!(decode(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("named properties"));
+        }
+        assert_eq!(
+            decode(&[255, 15, b'a', 2, b'"', 1, b'1', b'T', b'@', 1, 2]).unwrap(),
+            json!([null, true])
+        );
+    }
+    #[test]
     fn dense_array_named_properties_are_read_but_never_silently_discarded() {
         let error = decode(&[255, 15, b'A', 1, b'T', b'"', 1, b'x', b'I', 2, b'$', 1, 1])
             .unwrap_err()
@@ -430,6 +450,7 @@ pub(crate) mod snapshot_tests {
         let mut temporary = row.clone();
         temporary["uuid"] = json!("22222222-2222-4222-8222-222222222222");
         temporary["is_temporary"] = json!(true);
+        temporary["workspace_session_id"] = json!("cse_temporary");
         let mut local = row.clone();
         local["workspace_session_id"] = json!("not-a-native-id");
         let dir = cache(json!({"clientState":{"queries":[
@@ -437,7 +458,11 @@ pub(crate) mod snapshot_tests {
             {"queryKey":["chat_conversation_list",{"orgUuid":"org-b"}],"state":{"data":{"pages":[{"data":[{"uuid":id,"workspace_session_id":"cse_other_account"}]}]}}},
             {"queryKey":["hub_transcript",{"orgUuid":"org-a"},{"uuid":id}],"state":{"data":{"historyWindow":{"mode":"full"},"messages":[]}}}
         ]}}));
-        let found = read(dir.path(), "org-a").unwrap();
+        let found: Vec<_> = read(dir.path(), "org-a")
+            .unwrap()
+            .into_iter()
+            .filter(|chat| !chat.excluded)
+            .collect();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id, "cse_valid");
         assert!(read(dir.path(), "org-absent").unwrap().is_empty());

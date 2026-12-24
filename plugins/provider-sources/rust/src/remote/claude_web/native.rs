@@ -149,6 +149,54 @@ mod order_tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn eleven_mixed_blocks_keep_parser_order_through_public_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let mut blocks: Vec<_> = (0..12)
+            .map(|n| json!({"type":"text","text":format!("block {n}")}))
+            .collect();
+        blocks.insert(
+            3,
+            json!({"type":"tool_use","id":"call","name":"Read","input":{"file_path":"test.rs"}}),
+        );
+        blocks.insert(8, json!({"type":"thinking","thinking":"reasoning"}));
+        let raw = vec![
+            json!({"type":"assistant","uuid":"mixed","timestamp":"2026-12-24T08:01:00Z","message":{"role":"assistant","content":blocks}}),
+        ];
+        let RemoteSessionEvidence::Normalized(snapshot) = evidence(raw, "cse_order", 20).unwrap()
+        else {
+            panic!("normalized expected")
+        };
+        let read = proof::intake_and_read(&snapshot, home.path(), "cse_order").unwrap();
+        let texts: Vec<_> = read
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter(|block| block.kind == ai_hist::BlockKind::Text)
+            .filter_map(|block| block.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            (0..12).map(|n| format!("block {n}")).collect::<Vec<_>>()
+        );
+        let mut rows: Vec<_> = snapshot
+            .records
+            .iter()
+            .filter(|row| row.kind == ai_hist::EvidenceKind::SessionEvent)
+            .collect();
+        rows.sort_by_key(|row| row.payload["source_order"].as_i64().unwrap());
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|row| row.payload["event_uid"].as_str().unwrap())
+            .collect();
+        for pair in ids.windows(2) {
+            let index = |id: &str| id.rsplit(':').next().unwrap().parse::<usize>().unwrap();
+            assert!(
+                index(pair[0]) < index(pair[1]),
+                "native block indices must stay ordered: {pair:?}"
+            );
+        }
+    }
+    #[test]
     fn native_order_breaks_equal_time_ties_after_public_intake_and_read() {
         for reversed_clocks in [false, true] {
             let home = tempfile::tempdir().unwrap();

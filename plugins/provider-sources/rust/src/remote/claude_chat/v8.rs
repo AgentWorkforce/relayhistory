@@ -301,7 +301,7 @@ impl<'a> Reader<'a> {
         let mut named = Vec::new();
         for (key, value) in properties {
             match key.parse::<usize>() {
-                Ok(index) if index < len => {
+                Ok(index) if index < len && key == index.to_string() => {
                     let slot = values
                         .get_mut(index)
                         .ok_or_else(|| self.invalid("array index out of range"))?;
