@@ -1,5 +1,6 @@
 use super::*;
-use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::HashSet;
 
 const PREFIX: &str = "sand.client.slice.account.";
@@ -81,11 +82,7 @@ pub(super) fn valid_replica(value: &Value) -> Result<Vec<&Value>> {
     let mut ids = HashSet::new();
     Ok(entries
         .iter()
-        .filter(|entry| {
-            string(entry, "kind").is_ok()
-                && timestamp(entry).is_ok()
-                && string(entry, "id").is_ok_and(|id| ids.insert(id))
-        })
+        .filter(|entry| keyable(entry) && string(entry, "id").is_ok_and(|id| ids.insert(id)))
         .collect())
 }
 
@@ -93,25 +90,87 @@ pub(super) fn valid_replica(value: &Value) -> Result<Vec<&Value>> {
 /// tail. Nested widget and call objects are skipped because they lack the
 /// entry's required kind, id and timestampMs trio.
 pub(super) fn last_entry(tail: &[u8]) -> Option<Value> {
-    for index in (0..tail.len()).rev().filter(|index| tail[*index] == b'{') {
-        let mut stream = serde_json::Deserializer::from_slice(&tail[index..]);
-        let Ok(entry) = Value::deserialize(&mut stream) else {
-            continue;
-        };
-        if entry.get("kind").and_then(Value::as_str).is_some()
-            && entry.get("id").and_then(Value::as_str).is_some()
-            && entry.get("timestampMs").and_then(Value::as_i64).is_some()
-        {
-            return Some(entry);
-        }
+    (0..tail.len())
+        .rev()
+        .find_map(|index| entry_at(tail, index))
+}
+
+/// The id and time of the first native entry in the bounded head. Its body
+/// may run past the head, as a long voice call's does.
+pub(super) fn first_entry(head: &[u8]) -> Option<(String, i64)> {
+    (0..head.len())
+        .filter(|index| head[*index] == b'{')
+        .find_map(|index| {
+            let mut header = EntryHeader::default();
+            // An object cut off by the window errors after its leading fields
+            // were read, and those are all this needs.
+            let _ =
+                serde_json::Deserializer::from_slice(&head[index..]).deserialize_map(&mut header);
+            header.kind.filter(|kind| usable(kind))?;
+            let id = header.id.filter(|id| usable(id))?;
+            Some((id, header.timestamp_ms?))
+        })
+}
+
+/// An object's own `kind`, `id` and `timestampMs`, kept as they are read.
+#[derive(Default)]
+struct EntryHeader {
+    kind: Option<String>,
+    id: Option<String>,
+    timestamp_ms: Option<i64>,
+}
+
+impl<'de> Visitor<'de> for &mut EntryHeader {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object")
     }
-    None
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // A number cut off by the window still parses, as its visible digits, so
+        // the time counts only once the parser has read on past it.
+        let mut timestamp_ms = None;
+        while let Some(key) = map.next_key::<String>()? {
+            self.timestamp_ms = timestamp_ms;
+            match key.as_str() {
+                "kind" => self.kind = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                "id" => self.id = map.next_value::<Value>()?.as_str().map(str::to_owned),
+                "timestampMs" => timestamp_ms = map.next_value::<Value>()?.as_i64(),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        self.timestamp_ms = timestamp_ms;
+        Ok(())
+    }
+}
+
+fn entry_at(bytes: &[u8], index: usize) -> Option<Value> {
+    if bytes[index] != b'{' {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_slice(&bytes[index..]);
+    let entry = Value::deserialize(&mut stream).ok()?;
+    keyable(&entry).then_some(entry)
+}
+
+/// Whether capture can store an entry. Discovery applies the same rule, so an
+/// entry without a usable key never chooses or dates the session it lists.
+/// Capture also skips a repeated id, which only the whole replica can show.
+fn keyable(entry: &Value) -> bool {
+    string(entry, "kind").is_ok() && string(entry, "id").is_ok() && timestamp(entry).is_ok()
+}
+
+fn usable(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(char::is_control)
 }
 
 pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     value[field]
         .as_str()
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .filter(|s| usable(s))
         .with_context(|| format!("GROK_BOT_INVALID_RECORD: missing/invalid {field}"))
 }
 
@@ -169,4 +228,36 @@ fn decimal_hint(rest: &[u8]) -> Option<i64> {
         .take_while(|b| b.is_ascii_digit())
         .collect();
     std::str::from_utf8(&digits).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_head_entry_cut_off_by_the_window_never_yields_part_of_its_time() {
+        let head = br#"{"schemaVersion":1,"value":{"entries":[{"kind":"message","id":"a","timestampMs":1700000006000,"content":"Hi"}"#;
+        let whole = Some(("a".to_owned(), 1_700_000_006_000));
+        assert_eq!(first_entry(head), whole);
+        for end in 0..head.len() {
+            let found = first_entry(&head[..end]);
+            assert!(found.is_none() || found == whole, "cut at {end}: {found:?}");
+        }
+        let body = head.windows(4).position(|w| w == b"\"Hi\"").unwrap();
+        assert_eq!(first_entry(&head[..body]), whole);
+    }
+
+    #[test]
+    fn a_bounded_window_yields_only_entries_capture_keeps() {
+        // The tail opens inside an entry and ends with entries capture skips.
+        let tail = br#"cut","timestampMs":1},{"kind":"message","id":"a","timestampMs":2},{"kind":"message","id":"","timestampMs":3},{"kind":"\n","id":"b","timestampMs":4}]}}"#;
+        assert_eq!(last_entry(tail).unwrap()["id"], "a");
+        let head = br#"[{"kind":"message","id":"\u0001","timestampMs":1},{"kind":"","id":"b","timestampMs":2},{"kind":"message","id":"a","timestampMs":3},{"#;
+        assert_eq!(first_entry(head), Some(("a".to_owned(), 3)));
+        // None usable: the caller reads the whole replica instead.
+        assert_eq!(
+            last_entry(br#"{"kind":"message","id":"","timestampMs":3}]}}"#),
+            None
+        );
+    }
 }

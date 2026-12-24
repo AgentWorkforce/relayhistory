@@ -1,3 +1,4 @@
+use super::window::{captured_through, Held, Window};
 use super::*;
 use crate::ingest::control::ControlKind;
 use crate::ingest::{
@@ -15,36 +16,92 @@ pub(super) fn check_identity(conn: &Connection, sid: &str, path: &Path) -> Resul
 
 pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<usize> {
     let sid = format::string(payload, "session_id")?;
+    // A bot with week sessions, or the switch on, routes each entry to a session.
+    if payload["weekly"] == true || weekly_write::has_weeks(conn, sid)? {
+        return weekly_write::write(conn, payload, path);
+    }
     check_identity(conn, sid, path)?;
     let replica = &payload["replica"];
     let entries = format::valid_replica(replica)?;
-    let roster = payload["roster"]["value"]["rows"]
+    let roster = roster_row(payload, sid);
+    let first = first_ts(replica, roster, &entries)?;
+    // What earlier captures already hold, read before this window is written,
+    // so the lost-tail check compares against them and not this window.
+    let captured_through = captured_through(conn, sid, Held::Session)?;
+    write_session(
+        conn,
+        &SessionWrite {
+            id: sid,
+            path,
+            roster,
+            entries: &entries,
+            first,
+            title_suffix: None,
+            pinned: roster.and_then(|row| row["pinned"].as_bool()),
+            window: Some(Window {
+                replica,
+                entries: &entries,
+                first,
+                captured_through,
+            }),
+        },
+    )
+}
+
+/// The bot's roster row, when the roster names it.
+pub(super) fn roster_row<'a>(payload: &'a Value, bot: &str) -> Option<&'a Value> {
+    payload["roster"]["value"]["rows"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(sid)));
-    let first = entries
+        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(bot)))
+}
+
+/// The earliest entry time, else the roster's or the replica's own time.
+pub(super) fn first_ts(replica: &Value, roster: Option<&Value>, entries: &[&Value]) -> Result<i64> {
+    entries
         .iter()
         .copied()
         .filter_map(|e| e["timestampMs"].as_i64())
         .min()
         .or_else(|| roster.and_then(|row| row["createdAt"].as_i64()))
         .or_else(|| replica["value"]["persistedAt"].as_i64())
-        .context("GROK_BOT_INVALID_REPLICA: no timestamp")?;
-    let last = entries
+        .context("GROK_BOT_INVALID_REPLICA: no timestamp")
+}
+
+/// One session's share of a capture.
+pub(super) struct SessionWrite<'a> {
+    pub(super) id: &'a str,
+    pub(super) path: &'a Path,
+    pub(super) roster: Option<&'a Value>,
+    pub(super) entries: &'a [&'a Value],
+    /// The session's start when it has no entries.
+    pub(super) first: i64,
+    /// ` · YYYY-Www` after the roster name, for a week session.
+    pub(super) title_suffix: Option<&'a str>,
+    pub(super) pinned: Option<bool>,
+    /// The capture's window, when its markers go to this session.
+    pub(super) window: Option<Window<'a>>,
+}
+
+/// Writes a session's entries, the window's markers when they go here, and
+/// its catalog row, title, lifecycle and first prompt.
+pub(super) fn write_session(conn: &Connection, session: &SessionWrite<'_>) -> Result<usize> {
+    let (sid, path) = (session.id, session.path);
+    let last = session
+        .entries
         .iter()
         .copied()
         .filter_map(format::last_activity)
         .max()
-        .unwrap_or(first);
-    // What earlier captures already hold, read before this window is written,
-    // so the lost-tail check below compares against them and not this window.
-    let captured_through = captured_through(conn, sid)?;
+        .unwrap_or(session.first);
     let mut inserted = 0;
     let mut linked_children = HashSet::new();
-    for &entry in &entries {
+    for &entry in session.entries {
         crate::ingest::check_capture_cancelled()?;
         inserted += write_entry(conn, sid, path, entry, &mut linked_children)?;
     }
-    window_markers(conn, sid, replica, &entries, first, captured_through)?;
+    if let Some(window) = &session.window {
+        window.markers(conn, sid)?;
+    }
     let assistant: Option<String> = conn.query_row(
         "SELECT text FROM session_events WHERE source='grok-bot' AND session_id=?1 AND role='assistant' AND kind='text' AND text IS NOT NULL ORDER BY ts_ms DESC,id DESC LIMIT 1",
         [sid], |row| row.get(0),
@@ -56,7 +113,7 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
             session_id: sid,
             cwd: None,
             git_branch: None,
-            first_ts: first,
+            first_ts: session.first,
             last_ts: last,
             last_assistant_text: assistant.as_deref(),
             raw_path: Some(&path.to_string_lossy()),
@@ -64,19 +121,23 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     )?;
     // An explicit blank title clears it. A missing roster row, or one whose
     // newer schema omits both fields, keeps the last known name.
-    if let Some(title) = roster.and_then(profile::name) {
+    if let Some(title) = session.roster.and_then(profile::name) {
         if title.is_empty() {
             conn.execute(
                 "UPDATE sessions SET title=NULL WHERE source=?1 AND session_id=?2 AND title IS NOT NULL",
                 rusqlite::params![ID, sid],
             )?;
         } else {
+            let title = match session.title_suffix {
+                Some(week) => format!("{title} · {week}"),
+                None => title,
+            };
             crate::ingest::set_session_title(conn, ID, sid, Some(&title))?;
         }
     }
     // The roster row's `pinned`, on roster schemas that carry it.
     let lifecycle = crate::SessionLifecycle {
-        pinned: roster.and_then(|row| row["pinned"].as_bool()),
+        pinned: session.pinned,
         ..Default::default()
     };
     crate::session_lifecycle::set_session_lifecycle(conn, ID, sid, &lifecycle)?;
@@ -86,100 +147,6 @@ pub(super) fn write(conn: &Connection, payload: &Value, path: &Path) -> Result<u
     ).optional()?;
     conn.execute("UPDATE sessions SET first_prompt=?2 WHERE source='grok-bot' AND session_id=?1 AND first_prompt IS NOT ?2", rusqlite::params![sid,prompt])?;
     Ok(inserted)
-}
-
-/// A trimmed window's markers: `truncated_tail` for every trimmed window, and
-/// `lost_tail` when the store never held the entries the app cut before it.
-/// Truncation is judged from the native first entry, so a malformed `tbs0`
-/// that was skipped does not read as a trimmed window.
-fn window_markers(
-    conn: &Connection,
-    sid: &str,
-    replica: &Value,
-    entries: &[&Value],
-    first: i64,
-    captured_through: Option<i64>,
-) -> Result<()> {
-    let Some(head) = entries.first() else {
-        return Ok(());
-    };
-    let native_head = &replica["value"]["entries"][0]["id"];
-    if native_head == "tbs0" && !replica["value"]["precedingTimestampMs"].is_number() {
-        return Ok(());
-    }
-    let uid = format!("window:{}", format::string(head, "id")?);
-    let details = serde_json::json!({
-        "firstEntryId": head["id"],
-        "precedingTimestampMs": replica["value"]["precedingTimestampMs"]
-    });
-    marker(
-        conn,
-        sid,
-        &uid,
-        "truncated_tail",
-        Some(first),
-        None,
-        &details,
-    )?;
-    let preceding = replica["value"]["precedingTimestampMs"].as_i64();
-    let Some(reason) = lost_tail(captured_through, preceding, first) else {
-        return Ok(());
-    };
-    let details = serde_json::json!({
-        "firstEntryId": head["id"],
-        "precedingTimestampMs": preceding,
-        "capturedThroughMs": captured_through,
-        "reason": reason,
-        "basis": if preceding.is_some() { "preceding_timestamp" } else { "window_overlap" },
-    });
-    marker(
-        conn,
-        sid,
-        &format!("lost:{}", format::string(head, "id")?),
-        "lost_tail",
-        Some(preceding.unwrap_or(first)),
-        None,
-        &details,
-    )
-}
-
-/// The newest native entry time this store already holds for the bot, from
-/// the events and markers its entries wrote. Window markers are left out:
-/// they describe a window, not an entry. So are a voice call's turn events:
-/// their times are the call's own later turns (its marker keeps the entry's
-/// native time), and they do not show that other entries up to them were
-/// captured.
-fn captured_through(conn: &Connection, sid: &str) -> Result<Option<i64>> {
-    Ok(conn.query_row(
-        "SELECT max(ts) FROM (\
-           SELECT max(ts_ms) AS ts FROM session_events WHERE source=?1 AND session_id=?2 \
-             AND raw_kind IS NOT 'voice-call/turn' \
-           UNION ALL \
-           SELECT max(ts_ms) FROM session_markers WHERE source=?1 AND session_id=?2 \
-             AND kind NOT IN ('truncated_tail','lost_tail'))",
-        rusqlite::params![ID, sid],
-        |row| row.get(0),
-    )?)
-}
-
-/// Why entries before a trimmed window are missing from the store, or `None`
-/// when an earlier capture reaches the window. The app sets
-/// `precedingTimestampMs` to the time of the newest entry it cut; without it,
-/// only an earlier entry at or after the window's first one proves the
-/// captures overlap. An entry the store never held because it was unkeyable
-/// counts as lost, so the check errs towards reporting a gap. Times are the
-/// app's milliseconds: a cut entry sharing its millisecond with a captured one
-/// reads as captured, since the cut entries' ids are not in the window.
-fn lost_tail(
-    captured_through: Option<i64>,
-    preceding: Option<i64>,
-    window_start: i64,
-) -> Option<&'static str> {
-    match captured_through {
-        None => Some("before_first_capture"),
-        Some(held) if held < preceding.unwrap_or(window_start) => Some("between_captures"),
-        Some(_) => None,
-    }
 }
 
 fn write_entry(
@@ -448,7 +415,7 @@ fn voice(conn: &Connection, sid: &str, entry: &Value, id: &str, ts: i64) -> Resu
     Ok(inserted)
 }
 
-fn marker(
+pub(super) fn marker(
     conn: &Connection,
     sid: &str,
     uid: &str,

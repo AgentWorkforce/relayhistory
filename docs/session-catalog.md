@@ -561,6 +561,57 @@ entries newer than anything captured. With `window_overlap` the window has no
 after everything captured. An overlapping capture writes no marker, and the
 same window captured again adds no second one.
 
+Weekly sessions are off by default. With `AI_HIST_GROK_BOT_WEEKLY=1`, each
+new entry is stored in the session of its own UTC ISO week,
+`<bot id>@<YYYY>-W<ww>`, titled `<bot name> · <YYYY>-W<ww>`, because one
+session per bot never ends. An entry the store already holds, in any session
+of the bot, is written to that session again whichever way the switch has
+moved, so a later update to it (a widget answered after capture) lands with
+it. Entries of a session whose evidence was forgotten go back to that session,
+matched by the activity window its catalog row keeps. A forgotten session
+with no user prompt, assistant reply or continuation edge cannot be told from
+one discovery only listed, so its entries go where the switch says. So do
+entries missing from the first capture after the forget that appear in a later
+one. With the switch off, a bot that has week sessions sends only entries no
+session owns to the per-bot session; with it on, so does an entry whose time
+has no ISO week (outside years 1-9999). A capture writes only the sessions its
+entries go to, and the window and lost-tail markers go with the window's
+first entry; the lost-tail check reads every session of the bot. The per-bot
+session from before the switch is never re-split: the app keeps only a tail,
+so re-splitting would lose entries that are no longer on disk.
+
+Each week has one `continuation` relationship (evidence kind
+`grok_bot_iso_week`) from the bot's previous session: the latest earlier
+week, else the per-bot session when that starts no later. Its time and
+evidence are the week's earliest stored entry. Whenever a capture writes a
+week, the edges into it and into the next later week are recomputed, so a
+week written late takes its place in the chain. A forgotten week
+stays a link, and its edge keeps the entry and time it cites, unless the week
+held no user prompt or assistant reply and had no edge yet: nothing then shows
+it was written, and the next week is linked past it. A week discovery listed but never wrote is not one. A per-bot
+session first created after the switch went off, later than the bot's weeks,
+gets no edge from the last week. The roster's
+`pinned` goes to the session holding the bot's newest entry, and every other
+session of the bot is recorded as not pinned. A replica file is refused when
+any session of its bot is bound to another replica file that still exists,
+as for the per-bot session.
+
+Shallow discovery lists the session that holds the tail's last entry, else
+with the switch on the week of that entry's own time (a voice call's later
+turns do not move it). When that entry starts before the tail discovery reads,
+as a long call can, the whole replica is read to identify it, and the bot is
+not listed if it cannot be. Earlier weeks appear once a sync or hydration writes
+them. A week id hydrates through its bot's file, a week's profile is its
+bot's, and a sync re-reads the bot's file when any of its sessions needs
+repair. The switch is part of the discovery and sweep stamps, so changing it
+re-reads each bot once. Whichever way the
+switch is set, a session of the bot hydrates only if it holds entries
+afterwards, already stored or restored from the window; otherwise hydration
+fails with `GROK_BOT_WEEK_NOT_STORED`, writes nothing and leaves it `shallow`.
+Hydrating one week writes every session
+the window's entries belong to, so a hydration that overlaps a
+`forget_evidence` of another week can write that week's evidence back.
+
 Shallow discovery reads the companion roster in the replica's own account
 slot for its bot name. The roster participates in the change stamp, so a
 rename updates the catalog even when the transcript does not change.
