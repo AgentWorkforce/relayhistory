@@ -33,20 +33,23 @@ pub(super) struct CachedChat {
 
 pub(super) fn reconcile(chats: &mut BTreeMap<String, CachedChat>, chat: CachedChat) {
     if let Some(old) = chats.get_mut(&chat.uuid) {
-        let rank = (old.updated_ms, old.excluded).cmp(&(chat.updated_ms, chat.excluded));
+        let rank = old.updated_ms.cmp(&chat.updated_ms);
         if rank.is_gt() {
             return;
         }
         if rank.is_eq() {
-            if !old.excluded {
-                old.conflicting_ids.extend(chat.conflicting_ids);
-                if old.chat.as_ref().map(|c| &c.session_id)
-                    != chat.chat.as_ref().map(|c| &c.session_id)
-                {
-                    for mapping in old.chat.iter().chain(chat.chat.iter()) {
-                        old.conflicting_ids.insert(mapping.session_id.clone());
-                    }
+            // Every equal-time row contributes its native IDs, including an
+            // active row tied with an ID-less exclusion. Exclusion wins.
+            old.conflicting_ids.extend(chat.conflicting_ids);
+            if old.chat.as_ref().map(|c| &c.session_id) != chat.chat.as_ref().map(|c| &c.session_id)
+            {
+                for mapping in old.chat.iter().chain(chat.chat.iter()) {
+                    old.conflicting_ids.insert(mapping.session_id.clone());
                 }
+            }
+            if chat.excluded {
+                old.excluded = true;
+                old.chat = chat.chat;
             }
             return;
         }
