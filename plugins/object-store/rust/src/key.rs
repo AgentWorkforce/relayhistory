@@ -89,17 +89,17 @@ impl AsRef<str> for ObjectKey {
     }
 }
 
-impl TryFrom<&str> for ObjectKey {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl core::str::FromStr for ObjectKey {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
         Self::new(value)
     }
 }
 
-impl std::str::FromStr for ObjectKey {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
+impl TryFrom<&str> for ObjectKey {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
         Self::new(value)
     }
 }

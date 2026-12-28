@@ -34,6 +34,7 @@ pub use crate::sources::AcquiredEvidence as RemoteSessionEvidence;
 /// generous headroom while still bounding a runaway request body.
 pub const MAX_REMOTE_MESSAGE_BYTES: usize = 64 * 1024;
 
+mod claude_chat;
 mod claude_web;
 mod codex_diff;
 mod cursor_cloud;
@@ -63,7 +64,7 @@ use devin_auth::{devin_provider_at, devin_status};
 pub use devin_cloud::DevinCloudProvider;
 
 mod dispatch;
-pub use dispatch::{provider, provider_with};
+pub use dispatch::{provider, provider_with, provider_with_claude_app_data};
 
 mod send;
 pub use send::{send_remote_message_at, send_remote_message_with, RemoteCredential};

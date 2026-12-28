@@ -1,0 +1,251 @@
+use super::*;
+
+/// Shallow adapter over the claude.ai/code session list.
+pub struct ClaudeWebProvider {
+    credentials_path: PathBuf,
+    base_url: String,
+    transport: Box<dyn ClaudeSessionsTransport>,
+    limit: Option<usize>,
+    fetched: FetchedRows,
+    app_data: Vec<PathBuf>,
+}
+
+impl ClaudeWebProvider {
+    pub fn new(
+        credentials_path: PathBuf,
+        base_url: String,
+        transport: impl ClaudeSessionsTransport + 'static,
+        limit: Option<usize>,
+    ) -> Self {
+        Self {
+            credentials_path,
+            base_url,
+            transport: Box::new(transport),
+            limit,
+            fetched: FetchedRows::default(),
+            app_data: Vec::new(),
+        }
+    }
+
+    /// Include Claude Desktop chats from the explicitly shared app data roots.
+    /// These contain conversation content; cookies and app credentials are never read.
+    /// The native session mapping is checked with the authenticated provider API.
+    pub fn with_app_data(mut self, roots: Vec<PathBuf>) -> Self {
+        self.app_data = roots;
+        self
+    }
+}
+
+impl ClaudeWebProvider {
+    fn append_cached_chats(
+        &self,
+        token: &str,
+        candidates: &mut Vec<Candidate>,
+        rows: &mut BTreeMap<String, ShallowSession>,
+    ) -> Result<()> {
+        let limit = self
+            .limit
+            .unwrap_or(CLAUDE_PAGE_LIMIT)
+            .min(CLAUDE_PAGE_LIMIT);
+        if limit == 0 {
+            return Ok(());
+        }
+        let response = self.transport.get_with_headers(
+            &format!("{}/api/oauth/profile", self.base_url),
+            token,
+            &[],
+        )?;
+        ensure_claude_profile_status(response.status)?;
+        let profile: Value = serde_json::from_str(&response.body)?;
+        let org = profile
+            .pointer("/organization/uuid")
+            .and_then(Value::as_str)
+            .context("CONNECTOR_FAILURE: Claude profile omitted organization")?;
+        let mut chats = match cached_chats(&self.app_data, org) {
+            Ok(chats) => chats,
+            Err(error) if rows.is_empty() => return Err(error),
+            Err(_) => {
+                eprintln!("Claude Desktop Chat discovery unavailable: conversation cache is unreadable; authenticated Code sessions remain available");
+                return Ok(());
+            }
+        };
+        chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
+        chats.truncate(CLAUDE_PAGE_LIMIT);
+        let mut validated = 0;
+        for chat in chats {
+            if rows.contains_key(&chat.session_id) {
+                continue;
+            }
+            let Some(metadata) =
+                validate_chat(&chat, &self.base_url, self.transport.as_ref(), token, org)?
+            else {
+                continue;
+            };
+            let remote_updated = metadata
+                .get("last_event_at")
+                .and_then(Value::as_str)
+                .and_then(crate::parse_iso_ms);
+            let at = chat.updated_ms.into_iter().chain(remote_updated).max();
+            let locator = chat.session_id.clone();
+            let title = chat.title.as_deref().map(excerpt);
+            let stamp = format!("chat:{}:{}", chat.uuid, at.unwrap_or_default());
+            rows.insert(
+                locator.clone(),
+                ShallowSession {
+                    source: "claude".into(),
+                    session_id: locator.clone(),
+                    title: title.clone(),
+                    first_prompt: title,
+                    first_activity_ms: chat.created_ms,
+                    last_activity_ms: at,
+                    raw_path: Some(format!("https://claude.ai/chat/{}", chat.uuid)),
+                    discovery_state: "shallow".into(),
+                    ..Default::default()
+                },
+            );
+            candidates.push(Candidate {
+                source: "claude",
+                locator: locator.clone(),
+                session_id: Some(locator),
+                recency_hint_ms: at,
+                stamp,
+            });
+            validated += 1;
+            if validated == limit {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ShallowSessionProvider for ClaudeWebProvider {
+    fn check_available(&self, _home: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.credentials_path.is_file(),
+            "CONNECTOR_NOT_CONFIGURED: Claude credentials unavailable"
+        );
+        Ok(())
+    }
+
+    fn acquire(
+        &self,
+        home: &Path,
+        observation: &ai_hist::observations::SessionObservation,
+    ) -> Result<RemoteSessionEvidence> {
+        acquire_claude_with_cache(
+            home,
+            &observation.key.session_id,
+            &self.base_url,
+            self.transport.as_ref(),
+            &self.app_data,
+            observation.discovery_state != "full",
+        )
+    }
+
+    fn connector_id(&self) -> &str {
+        CLAUDE_WEB_CONNECTOR
+    }
+    fn source(&self) -> &'static str {
+        "claude"
+    }
+
+    fn location(&self) -> SessionLocation {
+        SessionLocation::Remote
+    }
+
+    fn enumerate(
+        &self,
+        _env: &DiscoveryEnv<'_>,
+        _requested_limit: Option<usize>,
+    ) -> Result<Vec<Candidate>> {
+        require_https_or_loopback(&self.base_url)?;
+        let oauth = load_claude_oauth(&self.credentials_path)?;
+        if let Some(expires_at_ms) = oauth.expires_at_ms {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or_default();
+            anyhow::ensure!(
+                expires_at_ms > now_ms,
+                "the stored claude.ai OAuth token has expired; run the Claude Code CLI once to refresh it"
+            );
+        }
+        let mut candidates = Vec::new();
+        let mut rows = BTreeMap::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let page_limit = match self.limit {
+                Some(limit) => limit
+                    .saturating_sub(candidates.len())
+                    .clamp(1, CLAUDE_PAGE_LIMIT),
+                None => CLAUDE_PAGE_LIMIT,
+            };
+            let mut url = format!("{}/v1/code/sessions?limit={page_limit}", self.base_url);
+            if let Some(cursor) = cursor.as_deref() {
+                url.push_str("&cursor=");
+                url.push_str(&urlencode(cursor));
+            }
+            let response = self
+                .transport
+                .get_with_headers(&url, &oauth.access_token, &[])?;
+            match response.status {
+                200 => {}
+                401 | 403 => anyhow::bail!(
+                    "claude.ai rejected the stored OAuth token (HTTP {}); run the Claude Code CLI once to refresh your sign-in",
+                    response.status
+                ),
+                status => anyhow::bail!(
+                    "claude.ai session list failed (HTTP {status}): {}",
+                    excerpt_one_line(&response.body)
+                ),
+            }
+            let payload: Value = serde_json::from_str(&response.body)
+                .context("claude.ai session list returned unparseable JSON")?;
+            let page = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .context("claude.ai session list response has no data array")?;
+            for entry in page {
+                if let Some((candidate, session)) = map_claude_web_session(entry) {
+                    rows.insert(candidate.locator.clone(), session);
+                    candidates.push(candidate);
+                }
+            }
+            cursor = string_field(&payload, "next_cursor");
+            let done = cursor.is_none()
+                || page.is_empty()
+                || self.limit.is_some_and(|limit| candidates.len() >= limit);
+            if done {
+                break;
+            }
+        }
+        if !self.app_data.is_empty() {
+            self.append_cached_chats(&oauth.access_token, &mut candidates, &mut rows)?;
+        }
+        if !self.app_data.is_empty() {
+            candidates.sort_by(|a, b| {
+                b.recency_hint_ms
+                    .cmp(&a.recency_hint_ms)
+                    .then(a.locator.cmp(&b.locator))
+            });
+            if let Some(limit) = self.limit {
+                candidates.truncate(limit);
+            }
+        }
+        *self
+            .fetched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+        Ok(candidates)
+    }
+
+    fn read_shallow(
+        &self,
+        _scan: &ScanEnv<'_>,
+        _catalog: Option<&Connection>,
+        candidate: &Candidate,
+    ) -> Result<Option<ShallowSession>> {
+        Ok(take_fetched(&self.fetched, &candidate.locator))
+    }
+}
