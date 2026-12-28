@@ -50,6 +50,12 @@ Chat candidates are available; known candidates are then merged and sorted using
 cache/provider recency. Unread rows have no asserted remote recency. An unreadable cache reports unavailable Chat discovery while preserving
 healthy authenticated Code rows.
 
+Two active mappings for one conversation at an equal timestamp (including
+unknown timestamps) must agree on the native session ID. Otherwise discovery
+reports `EVIDENCE_PARTIAL`, independently of cache-root or row order. A strictly
+newer mapping supersedes the ambiguity; an archive or temporary exclusion wins
+at the same timestamp, including when it has no native ID.
+
 Only a first-page teleport 404 permits fallback to authenticated `/events`.
 Native pages require a nonempty provider resume cursor; an absent/null
 `next_cursor` terminates only a short page. Every page is read before checking

@@ -18,6 +18,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Conflicting Claude Desktop cache mappings at the same timestamp now report `EVIDENCE_PARTIAL` instead of selecting a native Chat session by cache-read order. Newer mappings and archive or temporary exclusions retain their precedence.
+
 - `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving native message identities, envelope timestamps and validated sequence order. Missing prefixes, gaps, conflicting duplicates, invalid pagination and attempts to replace a previously full observation with a narrower container return `EVIDENCE_PARTIAL`.
 
 - `SessionStore::forget_evidence` no longer deletes the only local copy of older Grok Bot entries. A Grok Bot session is now skipped, and counted in `skipped_unrecoverable`, once the app has dropped any entry stored for it from its bounded local tail; `include_unrecoverable` still forgets it. Previously such a session was forgotten by default and hydrating it restored only the entries still in the tail.

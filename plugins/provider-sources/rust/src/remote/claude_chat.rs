@@ -29,6 +29,24 @@ pub(super) struct CachedChat {
     pub updated_ms: Option<i64>,
     pub excluded: bool,
     pub chat: Option<Chat>,
+    pub ambiguous: bool,
+}
+
+pub(super) fn reconcile(chats: &mut BTreeMap<String, CachedChat>, chat: CachedChat) {
+    if let Some(old) = chats.get_mut(&chat.uuid) {
+        let rank = (old.updated_ms, old.excluded).cmp(&(chat.updated_ms, chat.excluded));
+        if rank.is_gt() {
+            return;
+        }
+        if rank.is_eq() {
+            old.ambiguous |= chat.ambiguous
+                || (!old.excluded
+                    && old.chat.as_ref().map(|c| &c.session_id)
+                        != chat.chat.as_ref().map(|c| &c.session_id));
+            return;
+        }
+    }
+    chats.insert(chat.uuid.clone(), chat);
 }
 
 /// Platform locations are supplied by Desktop, separately from the private
@@ -61,13 +79,7 @@ pub(super) fn read(app: &Path, organization: &str) -> Result<Vec<CachedChat>> {
             .context("unsupported Claude Desktop query cache")?;
         let chats = chat_mappings(queries, organization);
         for chat in chats.into_values() {
-            match all.get(&chat.uuid) {
-                Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
-                }
-                _ => {
-                    all.insert(chat.uuid.clone(), chat);
-                }
-            }
+            reconcile(&mut all, chat);
         }
     }
     Ok(all.into_values().collect())
@@ -93,11 +105,7 @@ fn chat_mappings(queries: &[Value], organization: &str) -> BTreeMap<String, Cach
             .flatten()
         {
             if let Some(chat) = chat_mapping(row) {
-                if chats.get(&chat.uuid).is_none_or(|old: &CachedChat| {
-                    (old.updated_ms, old.excluded) < (chat.updated_ms, chat.excluded)
-                }) {
-                    chats.insert(chat.uuid.clone(), chat);
-                }
+                reconcile(&mut chats, chat);
             }
         }
     }
@@ -133,6 +141,7 @@ fn chat_mapping(row: &Value) -> Option<CachedChat> {
         return None;
     }
     Some(CachedChat {
+        ambiguous: false,
         excluded,
         uuid: uuid.into(),
         updated_ms,
@@ -210,7 +219,9 @@ pub(super) fn valid_uuid(s: &str) -> bool {
 fn utf16(s: &[u8]) -> Result<String> {
     ensure!(s.len().is_multiple_of(2), "odd Claude cache UTF-16 string");
     Ok(String::from_utf16(
-        &s.chunks_exact(2)
+        &s.as_chunks::<2>()
+            .0
+            .iter()
             .map(|p| u16::from_be_bytes([p[0], p[1]]))
             .collect::<Vec<_>>(),
     )?)

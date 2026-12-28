@@ -326,15 +326,13 @@ fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::clau
     let mut cached = BTreeMap::<String, super::claude_chat::CachedChat>::new();
     for root in roots {
         for chat in super::claude_chat::read(root, organization)? {
-            match cached.get(&chat.uuid) {
-                Some(old) if (old.updated_ms, old.excluded) >= (chat.updated_ms, chat.excluded) => {
-                }
-                _ => {
-                    cached.insert(chat.uuid.clone(), chat);
-                }
-            }
+            super::claude_chat::reconcile(&mut cached, chat);
         }
     }
+    anyhow::ensure!(
+        !cached.values().any(|chat| chat.ambiguous && !chat.excluded),
+        "EVIDENCE_PARTIAL: conflicting equal-time Claude Chat mappings"
+    );
     let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
     for chat in cached.into_values().filter_map(|cached| cached.chat) {
         if chats

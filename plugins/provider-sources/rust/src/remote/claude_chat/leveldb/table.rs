@@ -127,8 +127,8 @@ fn entries(data: &[u8], budget: &mut SnapshotBudget) -> Result<Vec<(Vec<u8>, Vec
 }
 fn validate_restarts(data: &[u8], end: usize) -> Result<()> {
     let mut last = 0;
-    for (index, offset) in data.chunks_exact(4).enumerate() {
-        let offset = u32::from_le_bytes(offset.try_into()?) as usize;
+    for (index, offset) in data.as_chunks::<4>().0.iter().enumerate() {
+        let offset = u32::from_le_bytes(*offset) as usize;
         ensure!(
             (index != 0 || offset == 0) && offset >= last && offset <= end,
             "invalid Claude cache restart offset"
