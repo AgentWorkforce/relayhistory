@@ -410,23 +410,25 @@ mod tests {
             .collect()
     }
 
-    fn sync_paths(home: &Home, paths: &[&std::path::Path]) {
+    fn sync_paths(home: &mut Home, paths: &[&std::path::Path]) {
         let scope = super::super::SweepScope::only(["claude"]).with_paths(PathScope::from_paths(
             paths.iter().map(|path| path.to_path_buf()),
         ));
-        assert!(super::super::sync_basic(&home.conn, &home.db, &home.roots, true, &scope).unwrap());
+        assert!(
+            super::super::sync_basic(&mut home.conn, &home.db, &home.roots, true, &scope).unwrap()
+        );
     }
 
     #[test]
     fn a_path_scoped_tick_ingests_only_the_transcript_that_changed() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let two = projects.join("q/two.jsonl");
         write_transcript(&one, "one");
         write_transcript(&two, "two");
 
-        sync_paths(&home, &[&one]);
+        sync_paths(&mut home, &[&one]);
         assert_eq!(claude_ids(&home.conn), vec!["one".to_string()]);
 
         let state =
@@ -441,7 +443,7 @@ mod tests {
         );
 
         assert!(super::super::sync_basic(
-            &home.conn,
+            &mut home.conn,
             &home.db,
             &home.roots,
             true,
@@ -463,14 +465,14 @@ mod tests {
 
     #[test]
     fn deleting_one_transcript_forgets_only_its_cursor() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let two = projects.join("q/two.jsonl");
         write_transcript(&one, "one");
         write_transcript(&two, "two");
         assert!(super::super::sync_basic(
-            &home.conn,
+            &mut home.conn,
             &home.db,
             &home.roots,
             true,
@@ -478,7 +480,7 @@ mod tests {
         )
         .unwrap());
         std::fs::remove_file(&one).unwrap();
-        sync_paths(&home, &[&one]);
+        sync_paths(&mut home, &[&one]);
         let locators: Vec<String> = home
             .conn
             .prepare(
@@ -505,7 +507,7 @@ mod tests {
 
     #[test]
     fn a_codex_sessions_change_does_not_walk_archived_rollouts() {
-        let home = home();
+        let mut home = home();
         let sessions = home.roots.codex.join("sessions/2026/08/01");
         let archived = home.roots.codex.join("archived_sessions/2026/08/01");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -521,7 +523,9 @@ mod tests {
         std::fs::write(&old, line("old")).unwrap();
         let scope = super::super::SweepScope::only(["codex"])
             .with_paths(PathScope::from_paths([live.clone()]));
-        assert!(super::super::sync_basic(&home.conn, &home.db, &home.roots, true, &scope).unwrap());
+        assert!(
+            super::super::sync_basic(&mut home.conn, &home.db, &home.roots, true, &scope).unwrap()
+        );
         let state =
             std::fs::read_to_string(home.db.parent().unwrap().join(".sync-state.json")).unwrap();
         let state: serde_json::Value = serde_json::from_str(&state).unwrap();
@@ -545,9 +549,9 @@ mod tests {
             .collect()
     }
 
-    fn sync_claude(home: &Home) {
+    fn sync_claude(home: &mut Home) {
         assert!(super::super::sync_basic(
-            &home.conn,
+            &mut home.conn,
             &home.db,
             &home.roots,
             true,
@@ -558,15 +562,15 @@ mod tests {
 
     #[test]
     fn an_append_does_not_forget_a_deleted_sibling() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let two = projects.join("p/two.jsonl");
         write_transcript(&one, "one");
         write_transcript(&two, "two");
-        sync_claude(&home);
+        sync_claude(&mut home);
         std::fs::remove_file(&two).unwrap();
-        sync_paths(&home, &[&one]);
+        sync_paths(&mut home, &[&one]);
         let locators = claude_locators(&home.conn);
         assert!(
             locators
@@ -581,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_directory_event_forgets_only_cursors_inside_it() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let two = projects.join("p/two.jsonl");
@@ -589,9 +593,9 @@ mod tests {
         write_transcript(&one, "one");
         write_transcript(&two, "two");
         write_transcript(&three, "three");
-        sync_claude(&home);
+        sync_claude(&mut home);
         std::fs::remove_file(&two).unwrap();
-        sync_paths(&home, &[projects.join("p").as_path()]);
+        sync_paths(&mut home, &[projects.join("p").as_path()]);
         let locators = claude_locators(&home.conn);
         assert!(
             locators
@@ -612,16 +616,16 @@ mod tests {
 
     #[test]
     fn a_session_directory_event_forgets_the_sibling_transcript_cursor() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let other = projects.join("q/three.jsonl");
         write_transcript(&one, "one");
         write_transcript(&other, "three");
-        sync_claude(&home);
+        sync_claude(&mut home);
         std::fs::remove_file(&one).unwrap();
         // The event names the session directory, not the transcript beside it.
-        sync_paths(&home, &[projects.join("p/one").as_path()]);
+        sync_paths(&mut home, &[projects.join("p/one").as_path()]);
         let locators = claude_locators(&home.conn);
         assert!(
             locators
@@ -639,15 +643,15 @@ mod tests {
 
     #[test]
     fn a_removed_session_directory_keeps_the_sibling_transcript_cursor() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         write_transcript(&one, "one");
         let session_dir = projects.join("p/one");
         std::fs::create_dir_all(&session_dir).unwrap();
-        sync_claude(&home);
+        sync_claude(&mut home);
         std::fs::remove_dir_all(&session_dir).unwrap();
-        sync_paths(&home, &[session_dir.as_path()]);
+        sync_paths(&mut home, &[session_dir.as_path()]);
         let locators = claude_locators(&home.conn);
         assert!(
             locators
@@ -659,13 +663,13 @@ mod tests {
 
     #[test]
     fn a_path_scoped_tick_keeps_a_held_record_it_did_not_visit() {
-        let home = home();
+        let mut home = home();
         let projects = home.roots.claude.join("projects");
         let one = projects.join("p/one.jsonl");
         let two = projects.join("q/two.jsonl");
         write_transcript(&one, "one");
         write_transcript(&two, "two");
-        sync_claude(&home);
+        sync_claude(&mut home);
         let state_path = home.db.parent().unwrap().join(".sync-state.json");
         let mut state: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
@@ -675,7 +679,7 @@ mod tests {
         );
         std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
 
-        sync_paths(&home, &[&one]);
+        sync_paths(&mut home, &[&one]);
         let state: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(
@@ -684,7 +688,7 @@ mod tests {
             "reading one transcript must not clear a hold on another"
         );
 
-        sync_claude(&home);
+        sync_claude(&mut home);
         let state: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(

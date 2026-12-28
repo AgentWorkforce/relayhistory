@@ -1,8 +1,9 @@
 //! Resolve the admitted transcript and dependent rows without scanning the archive.
 use super::*;
 
+// The origin lookup must seek both columns even when the origin list is empty.
 const AFFECTED_SQL: &str = "SELECT locator FROM session_continuity_evidence WHERE source=?1 AND locator=?2 \
-         UNION SELECT locator FROM session_continuity_evidence WHERE source=?1 \
+         UNION SELECT locator FROM session_continuity_evidence INDEXED BY idx_session_continuity_origin WHERE source=?1 \
            AND origin_session_id IN (SELECT value FROM json_each(?3)) \
          UNION SELECT evidence_locator FROM session_relationships INDEXED BY idx_session_relationships_parent WHERE source=?1 \
            AND parent_session_id IN (SELECT value FROM json_each(?4)) \
@@ -245,15 +246,22 @@ mod tests {
             .unwrap();
         let dependent_steps = dependents.get_status(rusqlite::StatementStatus::VmStep);
         let mut affected = conn.prepare(AFFECTED_SQL).unwrap();
-        let _: Vec<String> = affected
-            .query_map(params!["claude", "active", "[]", "[\"active\"]", 0], |r| {
-                r.get(0)
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let affected_steps = affected.get_status(rusqlite::StatementStatus::VmStep);
-        assert!(origin_steps+dependent_steps+affected_steps<1000,"origin {origin_steps}, dependent {dependent_steps}, affected {affected_steps}: 47k unrelated rows must not become VM work");
+        for (origins, expected) in [
+            ("[]", &["active"][..]),
+            (r#"["origin-42"]"#, &["active", "unrelated-42"][..]),
+        ] {
+            let mut locators: Vec<String> = affected
+                .query_map(params!["claude", "active", origins, r#"["active"]"#, 0], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            locators.sort_unstable();
+            assert_eq!(locators, expected);
+            let affected_steps = affected.reset_status(rusqlite::StatementStatus::VmStep);
+            assert!(origin_steps+dependent_steps+affected_steps<1000,"origin {origin_steps}, dependent {dependent_steps}, affected {affected_steps}: 47k unrelated rows must not become VM work");
+        }
         let plan = plans.join("\n");
         assert!(
             plan.contains("idx_session_continuity_origin (source=? AND origin_session_id=?)"),

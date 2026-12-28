@@ -1,7 +1,5 @@
 //! Exercise real SweepWrite boundaries and an independent writer in their gap.
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 fn line(session: &str, uid: &str) -> String {
     serde_json::json!({"type":"user","uuid":uid,"sessionId":session,"timestamp":"2026-10-22T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":uid}]}}).to_string()+"\n"
@@ -49,50 +47,63 @@ fn fresh_and_ordinary_claude_reads_rotate_while_fencing_same_source_intake() {
             ingest_claude_transcript_as(&conn, &path, None).unwrap();
         }
         let (key, revision) = remote(&conn);
-        let mut peer = Some(rusqlite::Connection::open(&db).unwrap());
-        peer.as_ref()
-            .unwrap()
-            .busy_timeout(std::time::Duration::ZERO)
-            .unwrap();
-        let wrote = Arc::new(AtomicBool::new(false));
-        let blocked = Arc::new(Mutex::new(None::<String>));
+        let mut peer = rusqlite::Connection::open(&db).unwrap();
+        peer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut blocked = None;
         let fence = super::super::claude_write_fence::acquire(&conn, "claude").unwrap();
         let mut write = SweepWrite::begin(&conn).unwrap();
+        // Run the second writer in the gap between COMMIT and BEGIN IMMEDIATE.
+        write.after_chunk_commit = Some(Box::new(|| {
+            peer.execute("INSERT INTO unrelated_writes VALUES(1)", [])
+                .expect("independent writer acquired the chunk gap");
+            let record = crate::EvidenceRecord {
+                kind: crate::EvidenceKind::SessionEvent,
+                payload: serde_json::json!({
+                    "source": "claude",
+                    "session_id": "native-claude",
+                    "event_uid": "injected-anchor",
+                    "message_id": "injected-anchor",
+                    "ts_ms": 1792670400000_i64,
+                    "source_order": 0,
+                    "role": "assistant",
+                    "kind": "text",
+                    "text": "anchor"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                record_id: None,
+                revision_id: None,
+            };
+            let error = crate::source_intake::apply_normalized(
+                &mut peer,
+                &key,
+                &revision,
+                crate::NormalizedSourceEvidence {
+                    source_stamp: "injected".into(),
+                    source_bytes: 0,
+                    covered_kinds: vec![crate::EvidenceKind::SessionEvent],
+                    records: vec![record],
+                },
+                false,
+                std::time::Instant::now(),
+            )
+            .expect_err("same-source intake should be fenced during a chunk gap");
+            blocked = Some(format!("{error:#}"));
+        }));
         let mut cursor = transcript_cursor::TranscriptCursorState::default();
         let mut callbacks = 0usize;
-        let result = incremental::ingest_claude_transcript_incremental_batched(
+        incremental::ingest_claude_transcript_incremental_batched(
             &conn,
             &path,
             None,
             &mut cursor,
             Some(&mut || {
                 callbacks += 1;
-                if callbacks != JSONL_CHUNK_LINES {
-                    return write.record();
-                }
-                let mut other = peer.take().unwrap();
-                let wrote = wrote.clone();
-                let blocked = blocked.clone();
-                let key = key.clone();
-                let revision = revision.clone();
-                // The callback is armed only around the real 2000-record rotate.
-                // It succeeds exactly after COMMIT and before BEGIN IMMEDIATE.
-                conn.progress_handler(1,Some(move || {
-                if !wrote.load(Ordering::SeqCst) && other.prepare_cached("INSERT INTO unrelated_writes VALUES(1)").unwrap().execute([]).is_ok() {
-                    wrote.store(true,Ordering::SeqCst);
-                    let record=crate::EvidenceRecord{kind:crate::EvidenceKind::SessionEvent,payload:serde_json::json!({"source":"claude","session_id":"native-claude","event_uid":"injected-anchor","message_id":"injected-anchor","ts_ms":1792670400000_i64,"source_order":0,"role":"assistant","kind":"text","text":"anchor"}).as_object().unwrap().clone(),record_id:None,revision_id:None};
-                    let result=crate::source_intake::apply_normalized(&mut other,&key,&revision,crate::NormalizedSourceEvidence{source_stamp:"injected".into(),source_bytes:0,covered_kinds:vec![crate::EvidenceKind::SessionEvent],records:vec![record]},false,std::time::Instant::now());
-                    *blocked.lock().unwrap()=Some(match result {Ok(_)=>"unexpected successful intake".into(),Err(error)=>format!("{error:#}")});
-                }
-                false
-            }));
-                let result = write.record();
-                conn.progress_handler(0, None::<fn() -> bool>);
-                result
+                write.record()
             }),
-        );
-        conn.progress_handler(0, None::<fn() -> bool>);
-        result.unwrap();
+        )
+        .unwrap();
         write.commit().unwrap();
         drop(fence);
         assert!(
@@ -100,17 +111,10 @@ fn fresh_and_ordinary_claude_reads_rotate_while_fencing_same_source_intake() {
             "complete local read never reached its chunk boundary"
         );
         assert!(
-            wrote.load(Ordering::SeqCst),
-            "independent writer never acquired the real chunk gap: reread={reread}"
-        );
-        assert!(
             blocked
-                .lock()
-                .unwrap()
-                .as_ref()
+                .as_deref()
                 .is_some_and(|error| error.contains("Claude source is being captured")),
-            "same-source intake was not fenced: {:?}",
-            blocked.lock().unwrap()
+            "same-source intake was not fenced in the chunk gap: {blocked:?}, reread={reread}"
         );
         assert_eq!(
             conn.query_row(

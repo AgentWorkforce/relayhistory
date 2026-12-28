@@ -63,13 +63,13 @@ pub(crate) fn with_cache<T>(cache: &mut Cache, run: impl FnOnce() -> T) -> T {
 /// cannot borrow the outer connection or panic on a live RefCell borrow.
 pub(crate) fn with_connection<T>(
     path: &Path,
-    run: impl FnOnce(&Connection) -> Result<T>,
+    run: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
     let scoped = CURRENT.with(|slot| slot.borrow().is_some());
     // SQLite owns URI resolution, and an in-memory/unknown-identity filename
     // cannot vouch for reuse. Preserve ordinary open behavior for these paths.
     if !scoped || path.to_str().is_some_and(|path| path.starts_with("file:")) {
-        return run(&open_db(path)?);
+        return run(&mut open_db(path)?);
     }
     let entry = CURRENT.with(|slot| slot.borrow_mut().as_mut().and_then(|cache| cache.0.take()));
     let entry = match entry.filter(|entry| entry.matches(path)) {
@@ -99,10 +99,10 @@ pub(crate) fn with_connection<T>(
             }
         }
     }
-    let guard = Return(Some(entry));
-    run(&guard
+    let mut guard = Return(Some(entry));
+    run(&mut guard
         .0
-        .as_ref()
+        .as_mut()
         .context("writable cache entry missing")?
         .conn)
 }
@@ -150,10 +150,10 @@ pub(super) fn open_uninitialized(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     // Keep the same statement budget and busy policy as ordinary writers.
     conn.set_prepared_statement_cache_capacity(128);
-    configure_busy_retry(&conn)?;
+    configure_busy_retry(&mut conn)?;
     Ok(conn)
 }
 

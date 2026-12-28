@@ -16,6 +16,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Grok Bot sessions record a `lost_tail` marker when the app's bounded local window moved past entries the store never captured, with the reason, the time captured through and the cut boundary, so readers can show where history is missing.
 
+### Changed
+
+- `ai-hist-native` no longer ships all eight platform binaries in its root package; each install gets only the binary from its own `ai-hist-native-<platform>` package, saving about 45 MB of download and 110 MB on disk.
+
 ### Fixed
 
 - Conflicting Claude Desktop cache mappings at the same timestamp now report `EVIDENCE_PARTIAL` instead of selecting a native Chat session by cache-read order. Newer mappings and archive or temporary exclusions retain their precedence.
@@ -29,6 +33,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Rust API
 
 - `history-provider-sources::remote::provider_with_claude_app_data` and `ClaudeWebProvider::with_app_data` explicitly compose shared Desktop content roots separately from provider credentials. The `ai-hist` engine API is unchanged.
+- The engine and optional Rust provider plugin use rusqlite 0.41.1 consistently, including fallible unsigned conversions and mutable callback registration. Scoped continuity lookups remain indexed and temporary busy budgets restore the production retry handler. Consumers using the unstable SQLite access API must use the matching dependency version.
 
 - Added `Source::Aside` for filtering and reading persisted Aside desktop task history.
 

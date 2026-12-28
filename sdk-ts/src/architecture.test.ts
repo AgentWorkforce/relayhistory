@@ -18,6 +18,16 @@ test('production TypeScript has one native implementation', async () => {
   assert.equal(typeof pkg.dependencies['ai-hist-native'], 'string');
 });
 
+test('the native root package leaves every binary to its platform package', async () => {
+  // `napi create-npm-dir` stages all eight addons under npm/ before the root is
+  // published. The loader never reads that directory, so shipping it would put
+  // every platform's binary in every install.
+  const root = join(repositoryRoot, 'crates', 'ai-hist-napi');
+  const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as { files: string[] };
+  assert.deepEqual(pkg.files, ['index.js', 'index.d.ts']);
+  assert.doesNotMatch(await readFile(join(root, 'index.js'), 'utf8'), /npm\//);
+});
+
 test('CLI and MCP import only the public SDK for history operations', async () => {
   const [cli, mcp] = await Promise.all([
     readFile(join(sourceDir, 'cli.ts'), 'utf8'),
