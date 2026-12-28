@@ -208,6 +208,8 @@ Generated from provider-owned acquisition records; these cells describe fixture-
 | Provider | Evidence | Coverage / limitations |
 | --- | --- | --- |
 | claude | Requests and subagents | Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available. Catalog fixtures cover sanitized Git origins, linked worktrees and checkout changes. |
+| claude | Desktop Chat discovery (optional Rust provider) | Explicitly shared Claude-origin Desktop caches supply active conversation/native-session mappings only, scoped to the authenticated organization and verified against a unique remote Chat binding. Archived, temporary, deleted and uncached chats are unavailable. At most 100 recent cached rows are validated; duplicate or deleted rows do not spend the host result limit. Equal-time mapping conflicts and cross-conversation native-ID collisions, including excluded rows, are quarantined without blocking healthy chats. Known archived/temporary IDs and every competing native ID refuse hydration. No ambient cookies or cached transcript merge. |
+| claude | Native Chat container history (optional Rust provider) | Only a first-page teleport 404 permits authenticated native-event fallback. Complete bounded pagination, sequence continuity from one, exact duplicate handling and unambiguous container identity are required. Native message IDs, timestamps and parser-supported prompt/event/tool/edit content are preserved. Coverage is partial for pre-container or legacy history, other branches, uncached conversations and relationships; a full observation cannot downgrade. Missing prefixes, gaps, conflicting duplicates, invalid termination and the 100-page or 16 MiB response bound report EVIDENCE_PARTIAL. |
 | codex | Rollouts and usage | Active, archived and compressed rollouts retain messages, tool calls, thread relationships and cumulative token counts. A complete rollout takes precedence over SQLite for the same thread. Catalog fixtures cover recorded remote precedence, key-only remotes and stale checkout directories. |
 | codex | Rollout | Existing rollout fixtures retain primary parsing and snapshots. |
 | codex | SQLite thread history | The SQLite pair can live under CODEX_SQLITE_HOME while rollouts remain under CODEX_HOME. Synthetic cases cover pruned, primary, truncated, legacy, child, and archived threads; native items, tools, edits, markers, and cumulative token total. |
@@ -284,3 +286,32 @@ image-only turn. Unsupported or oversized references become explicit unavailable
 blocks. Copies increase database and upload size; replay therefore needs bounded
 pages that preserve whole supported images. This policy validates raster headers
 and size, not image semantics or visual redaction.
+
+
+### Claude Desktop cloud chat evidence
+
+The optional Rust host supplies explicitly shared Claude Desktop app-data roots.
+The cache supplies conversation/native-session discovery for the authenticated
+organization, never transcript content or a history cutoff. The provider API
+confirms the session ID and unique Chat binding. Only a first-page teleport 404
+permits native `/events` fallback. Native acquisition validates all pages,
+provider termination evidence, contiguous sequences from one, exact duplicates,
+and unambiguous container identity. Invalid ranges return `EVIDENCE_PARTIAL`.
+
+| Claude Desktop Chat evidence | Coverage | Evidence and limits |
+| --- | --- | --- |
+| Conversation/native mapping | ◐ | Active cached conversation rows in the authenticated organization, verified remotely; uncached, archived and deleted rows are unavailable. |
+| Native container history | ◐ | Authenticated native payloads preserve message IDs, timestamps, parent and tool links. Sequence continuity proves this returned container range, not whole Chat ancestry. |
+| Pre-container, legacy and other branches | — | No authorized complete Chat REST history source was verified. The current Code OAuth grant returns 403. No cookie fallback or cached/native content merge. |
+| Evidence kinds | ◐ | Existing normalized output includes complete parser-supported container kinds including empty sets, without relationship coverage, exposing partial capability to consumers. |
+| macOS acquisition | ◐ | Authenticated native snapshot contains74 events; normalized output preserves all10 visible text turns in order, five history prompts,36 session events and the marked injection/acknowledgement. Native sequence/block indices break equal-timestamp ties; public reads retain timestamp-primary ordering. Previous cache-merge passes are not completeness evidence. |
+| Windows acquisition | ◐ | Hellerud native API snapshot contains95 events; all6 visible text turns match in order, including original prompt and marked injection/ACK verified on screen. The production reader/range modules pass16 native Windows tests. Installed Desktop upload remains pending. |
+
+The cache reader follows active LevelDB manifests and tombstones without opening
+or locking the engine or changing provider files. Stored bytes, expanded blocks,
+reconstructed keys, record counts and V8 reference expansion have bounded budgets.
+Synthetic tests cover WAL/CRC, stale tables, tombstones, variable-width database
+IDs, V8 framing/reference limits, pagination, gaps, duplicates and identity.
+Manual profile tests require explicit credential and app-data roots; CI never
+reads ambient profiles. Full teleport acquisition retains its existing contract
+and does not depend on cache availability.

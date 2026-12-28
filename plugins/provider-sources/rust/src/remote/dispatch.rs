@@ -1,6 +1,6 @@
 //! Connector dispatch: select exactly one adapter by id. Construction does
 //! not read credentials or invoke a transport.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ai_hist::SessionLocation;
 use anyhow::Result;
@@ -56,14 +56,29 @@ pub fn provider(
     instance: &str,
     limit: Option<usize>,
 ) -> Result<Box<dyn ShallowSessionProvider>> {
+    provider_with_claude_app_data(home, connector, instance, limit, &[])
+}
+
+/// Include explicitly shared Claude Desktop content roots while keeping
+/// provider credential lookup in `home` (which may be temporary).
+pub fn provider_with_claude_app_data(
+    home: &Path,
+    connector: &str,
+    instance: &str,
+    limit: Option<usize>,
+    app_data: &[PathBuf],
+) -> Result<Box<dyn ShallowSessionProvider>> {
     validate_selection(connector, instance, limit)?;
     let inner: Box<dyn ShallowSessionProvider> = match connector {
-        CLAUDE_WEB_CONNECTOR => Box::new(ClaudeWebProvider::new(
-            claude_credentials_path(home),
-            claude_api_base_url(),
-            UreqClaudeTransport,
-            limit,
-        )),
+        CLAUDE_WEB_CONNECTOR => Box::new(
+            ClaudeWebProvider::new(
+                claude_credentials_path(home),
+                claude_api_base_url(),
+                UreqClaudeTransport,
+                limit,
+            )
+            .with_app_data(app_data.to_vec()),
+        ),
         CODEX_CLOUD_CONNECTOR => Box::new(CodexCloudProvider::new(ExecCodexCli, limit)),
         DEVIN_CLOUD_CONNECTOR => Box::new(devin_provider(home, limit)),
         CURSOR_CLOUD_CONNECTOR => Box::new(cursor_provider(home, limit)),
