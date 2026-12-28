@@ -322,29 +322,9 @@ pub(super) fn excerpt_one_line(raw: &str) -> String {
     out
 }
 
-fn cached_chats(roots: &[PathBuf], organization: &str) -> Result<Vec<super::claude_chat::Chat>> {
-    let mut cached = BTreeMap::<String, super::claude_chat::CachedChat>::new();
-    for root in roots {
-        for chat in super::claude_chat::read(root, organization)? {
-            super::claude_chat::reconcile(&mut cached, chat);
-        }
-    }
-    anyhow::ensure!(
-        !cached.values().any(|chat| chat.ambiguous && !chat.excluded),
-        "EVIDENCE_PARTIAL: conflicting equal-time Claude Chat mappings"
-    );
-    let mut chats = BTreeMap::<String, super::claude_chat::Chat>::new();
-    for chat in cached.into_values().filter_map(|cached| cached.chat) {
-        if chats
-            .get(&chat.session_id)
-            .is_some_and(|old| old.uuid != chat.uuid)
-        {
-            anyhow::bail!("EVIDENCE_PARTIAL: conflicting Claude Chat container mappings");
-        }
-        chats.insert(chat.session_id.clone(), chat);
-    }
-    Ok(chats.into_values().filter(|chat| !chat.excluded).collect())
-}
+mod cache;
+use cache::{cached_chat_for_session, cached_chats};
+
 fn validate_chat(
     chat: &super::claude_chat::Chat,
     base: &str,

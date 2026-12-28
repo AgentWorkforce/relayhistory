@@ -395,6 +395,14 @@
     {
       "evidence": "Requests and subagents",
       "coverage": "Transcripts retain usage on each record, request and message IDs, tool outcomes and compaction markers. Subagent sidecars link children to their parent when an agent ID is available. Catalog fixtures cover sanitized Git origins, linked worktrees and checkout changes."
+    },
+    {
+      "evidence": "Desktop Chat discovery (optional Rust provider)",
+      "coverage": "Explicitly shared Claude-origin Desktop caches supply active conversation/native-session mappings only, scoped to the authenticated organization and verified against a unique remote Chat binding. Archived, temporary, deleted and uncached chats are unavailable. At most 100 recent cached rows are validated; duplicate or deleted rows do not spend the host result limit. Conflicting equal-time mappings are excluded without blocking healthy chats; hydration refuses every competing native ID. No ambient cookies or cached transcript merge."
+    },
+    {
+      "evidence": "Native Chat container history (optional Rust provider)",
+      "coverage": "Only a first-page teleport 404 permits authenticated native-event fallback. Complete bounded pagination, sequence continuity from one, exact duplicate handling and unambiguous container identity are required. Native message IDs, timestamps and parser-supported prompt/event/tool/edit content are preserved. Coverage is partial for pre-container or legacy history, other branches, uncached conversations and relationships; a full observation cannot downgrade. Missing prefixes, gaps, conflicting duplicates, invalid termination and the 100-page or 16 MiB response bound report EVIDENCE_PARTIAL."
     }
   ],
   "population": {

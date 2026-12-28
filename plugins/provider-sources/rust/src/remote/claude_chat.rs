@@ -19,7 +19,6 @@ pub(super) struct Chat {
     pub title: Option<String>,
     pub created_ms: Option<i64>,
     pub updated_ms: Option<i64>,
-    pub excluded: bool,
 }
 
 /// An exclusion is meaningful even when Claude removes its native session ID.
@@ -29,7 +28,7 @@ pub(super) struct CachedChat {
     pub updated_ms: Option<i64>,
     pub excluded: bool,
     pub chat: Option<Chat>,
-    pub ambiguous: bool,
+    pub conflicting_ids: std::collections::BTreeSet<String>,
 }
 
 pub(super) fn reconcile(chats: &mut BTreeMap<String, CachedChat>, chat: CachedChat) {
@@ -39,10 +38,16 @@ pub(super) fn reconcile(chats: &mut BTreeMap<String, CachedChat>, chat: CachedCh
             return;
         }
         if rank.is_eq() {
-            old.ambiguous |= chat.ambiguous
-                || (!old.excluded
-                    && old.chat.as_ref().map(|c| &c.session_id)
-                        != chat.chat.as_ref().map(|c| &c.session_id));
+            if !old.excluded {
+                old.conflicting_ids.extend(chat.conflicting_ids);
+                if old.chat.as_ref().map(|c| &c.session_id)
+                    != chat.chat.as_ref().map(|c| &c.session_id)
+                {
+                    for mapping in old.chat.iter().chain(chat.chat.iter()) {
+                        old.conflicting_ids.insert(mapping.session_id.clone());
+                    }
+                }
+            }
             return;
         }
     }
@@ -130,7 +135,6 @@ fn chat_mapping(row: &Value) -> Option<CachedChat> {
         .and_then(Value::as_str)
         .filter(|id| super::claude_web::is_claude_web_session_id(id))
         .map(|session_id| Chat {
-            excluded,
             uuid: uuid.into(),
             session_id: session_id.into(),
             title: row.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -141,7 +145,7 @@ fn chat_mapping(row: &Value) -> Option<CachedChat> {
         return None;
     }
     Some(CachedChat {
-        ambiguous: false,
+        conflicting_ids: Default::default(),
         excluded,
         uuid: uuid.into(),
         updated_ms,
@@ -491,8 +495,8 @@ pub(crate) mod snapshot_tests {
         let found: Vec<_> = read(dir.path(), "org-a")
             .unwrap()
             .into_iter()
+            .filter(|cached| !cached.excluded)
             .filter_map(|cached| cached.chat)
-            .filter(|chat| !chat.excluded)
             .collect();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id, "cse_valid");

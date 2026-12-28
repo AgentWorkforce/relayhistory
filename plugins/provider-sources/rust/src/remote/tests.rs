@@ -2845,3 +2845,6 @@ fn cached_chat_validation_scan_never_exceeds_one_hundred_rows() {
         "one list/profile plus exactly 100 Chat validations"
     );
 }
+
+#[path = "chat_ambiguity_tests.rs"]
+mod chat_ambiguity;

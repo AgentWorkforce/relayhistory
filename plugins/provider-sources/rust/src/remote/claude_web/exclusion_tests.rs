@@ -157,12 +157,22 @@ fn equal_time_conflicting_mappings_are_explicit_in_both_orders() {
         let roots = [snapshot(json!([a])), snapshot(json!([b]))];
         for order in [[0, 1], [1, 0]] {
             let paths = order.map(|i| roots[i].path().into());
-            let error = cached_chats(&paths, "org").err().unwrap();
-            assert!(error.to_string().contains("conflicting equal-time"));
+            assert!(cached_chats(&paths, "org").unwrap().is_empty());
+            for session in ["cse_a", "cse_b"] {
+                let error = cached_chat_for_session(&paths, "org", session)
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains("conflicting equal-time"));
+            }
         }
         for rows in [json!([a, b]), json!([b, a])] {
             let joined = snapshot(rows);
-            assert!(cached_chats(&[joined.path().into()], "org").is_err());
+            assert!(cached_chats(&[joined.path().into()], "org")
+                .unwrap()
+                .is_empty());
+            for session in ["cse_a", "cse_b"] {
+                assert!(cached_chat_for_session(&[joined.path().into()], "org", session).is_err());
+            }
         }
         let duplicate = snapshot(json!([a, a]));
         assert_eq!(

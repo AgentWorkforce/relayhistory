@@ -52,7 +52,9 @@ healthy authenticated Code rows.
 
 Two active mappings for one conversation at an equal timestamp (including
 unknown timestamps) must agree on the native session ID. Otherwise discovery
-reports `EVIDENCE_PARTIAL`, independently of cache-root or row order. A strictly
+excludes only that conversation from discovery with an explicit partial diagnostic;
+hydration of either competing ID reports `EVIDENCE_PARTIAL`. Healthy chats remain
+available independently of cache-root or row order. A strictly
 newer mapping supersedes the ambiguity; an archive or temporary exclusion wins
 at the same timestamp, including when it has no native ID.
 

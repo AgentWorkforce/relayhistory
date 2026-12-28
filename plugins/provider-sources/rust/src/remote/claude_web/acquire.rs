@@ -59,9 +59,7 @@ pub(crate) fn acquire_claude_with_cache(
         anyhow::ensure!(native_scope_allowed, "EVIDENCE_PARTIAL: native container evidence cannot replace a previously full observation");
         // Read Desktop only after the complete teleport interface is unavailable.
         // Cache supplies discovery/binding, never history records or cutoffs.
-        let chat = cached_chats(app_data, org_uuid)?
-            .into_iter()
-            .find(|c| c.session_id == session_id);
+        let chat = cached_chat_for_session(app_data, org_uuid, session_id)?;
         if let Some(chat) = chat {
             anyhow::ensure!(
                 validate_chat(&chat, base_url, transport, &oauth.access_token, org_uuid)?.is_some(),
