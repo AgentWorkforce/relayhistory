@@ -162,7 +162,9 @@ fn equal_time_conflicting_mappings_are_explicit_in_both_orders() {
                 let error = cached_chat_for_session(&paths, "org", session)
                     .err()
                     .unwrap();
-                assert!(error.to_string().contains("conflicting equal-time"));
+                assert!(error
+                    .to_string()
+                    .contains("conflicting Claude Chat mappings"));
             }
         }
         for rows in [json!([a, b]), json!([b, a])] {
@@ -221,5 +223,20 @@ fn exclusion_or_newer_mapping_supersedes_equal_time_ambiguity() {
                 usize::from(kind == "newer")
             );
         }
+    }
+}
+
+#[test]
+fn known_excluded_native_ids_cannot_fall_back_as_uncached() {
+    for kind in ["is_archived", "is_temporary"] {
+        let mut row = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_excluded"});
+        row[kind] = json!(true);
+        let app = snapshot(json!([row]));
+        let roots = [app.path().into()];
+        assert!(cached_chats(&roots, "org").unwrap().is_empty());
+        let error = cached_chat_for_session(&roots, "org", "cse_excluded")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("archived or temporary"));
     }
 }

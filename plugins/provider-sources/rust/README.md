@@ -56,7 +56,10 @@ excludes only that conversation from discovery with an explicit partial diagnost
 hydration of either competing ID reports `EVIDENCE_PARTIAL`. Healthy chats remain
 available independently of cache-root or row order. A strictly
 newer mapping supersedes the ambiguity; an archive or temporary exclusion wins
-at the same timestamp, including when it has no native ID.
+at the same timestamp, including when it has no native ID. Native IDs retained
+on archived or temporary mappings still participate in cross-conversation collision
+detection. Shared IDs are quarantined for discovery and hydration. A known
+archived or temporary ID cannot be acquired as an uncached native session.
 
 Only a first-page teleport 404 permits fallback to authenticated `/events`.
 Native pages require a nonempty provider resume cursor; an absent/null

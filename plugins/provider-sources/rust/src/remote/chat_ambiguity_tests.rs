@@ -3,6 +3,27 @@ use serde_json::json;
 
 const HEALTHY_UUID: &str = "22222222-2222-4222-8222-222222222222";
 
+fn collision_caches() -> Vec<tempfile::TempDir> {
+    let mut caches = Vec::new();
+    for kind in ["is_archived", "is_temporary", "active"] {
+        let mut a = json!({"uuid":"11111111-1111-4111-8111-111111111111","workspace_session_id":"cse_shared"});
+        if kind != "active" {
+            a[kind] = json!(true);
+        }
+        let b = json!({"uuid":"33333333-3333-4333-8333-333333333333","workspace_session_id":"cse_shared"});
+        let c = json!({"uuid":HEALTHY_UUID,"workspace_session_id":"cse_b"});
+        for rows in [json!([a, b, c]), json!([b, a, c])] {
+            caches.push(super::super::claude_chat::snapshot_tests::cache(
+                json!({"clientState":{"queries":[{
+                    "queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],
+                    "state":{"data":{"pages":[{"data":rows}]}}
+                }]}}),
+            ));
+        }
+    }
+    caches
+}
+
 fn cache() -> tempfile::TempDir {
     super::super::claude_chat::snapshot_tests::cache(json!({"clientState":{"queries":[{
         "queryKey":["chat_conversation_list",{"orgUuid":"org-test"}],
@@ -87,7 +108,62 @@ fn cache_conflict_only_refuses_its_competing_hydration_targets() {
             assert!(evidence
                 .unwrap_err()
                 .to_string()
-                .contains("conflicting equal-time"));
+                .contains("conflicting Claude Chat mappings"));
         }
+    }
+}
+
+#[test]
+fn archived_and_active_collisions_preserve_unrelated_code_and_chat() {
+    let _credentials = without_credentials_override();
+    let home = tempfile::tempdir().unwrap();
+    let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
+    for app in collision_caches() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (
+                200,
+                json!({"data":[{"id":"cse_code"}],"next_cursor":null}).to_string(),
+            ),
+            (200, json!({"organization":{"uuid":"org-test"}}).to_string()),
+            metadata(),
+        ]));
+        let provider = ClaudeWebProvider::new(
+            credentials.clone(),
+            "https://api.example.test".into(),
+            transport.clone(),
+            None,
+        )
+        .with_app_data(vec![app.path().into()]);
+        let conn = catalog();
+        let rows = provider
+            .enumerate(&env_at(&conn, home.path()), None)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.locator == "cse_code"));
+        assert!(rows.iter().any(|row| row.locator == "cse_b"));
+        assert_eq!(transport.calls.lock().unwrap().len(), 3);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            (200, json!({"organization":{"uuid":"org-test"}}).to_string()),
+            (404, "{}".into()),
+            (
+                200,
+                json!({"data":[{"sequence_num":1,"created_at":"2026-12-24T08:00:00Z",
+                "payload":{"type":"user","uuid":"first","message":{"content":"blocked turn"}}}],
+                "resume_cursor":"terminal"})
+                .to_string(),
+            ),
+        ]));
+        let error = super::super::claude_web::acquire_claude_with_cache(
+            home.path(),
+            "cse_shared",
+            "https://api.example.test",
+            &transport,
+            &[app.path().into()],
+            true,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("conflicting Claude Chat mappings"));
     }
 }
