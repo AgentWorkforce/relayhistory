@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "ai-hist"
-version = "0.66.2"
+version = "0.67.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "ai-hist-napi"
-version = "0.66.2"
+version = "0.67.0"
 dependencies = [
  "ai-hist",
  "anyhow",

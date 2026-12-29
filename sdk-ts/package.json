@@ -1,6 +1,6 @@
 {
   "name": "ai-hist",
-  "version": "0.66.2",
+  "version": "0.67.0",
   "description": "Local history ingestion, storage, evidence, SDK, CLI and MCP server.",
   "license": "MIT",
   "private": false,
