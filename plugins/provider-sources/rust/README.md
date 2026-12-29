@@ -28,6 +28,71 @@ by the provider CLIs. `RELAYHISTORY_CLAUDE_CREDENTIALS` and
 `ViewOrgSessions`; `send`'s `POST .../messages` additionally needs
 `ManageOrgSessions`, and a denied send answers `PERMISSION_DENIED`.
 
+Rust hosts may opt into Claude Desktop chat content with
+`remote::provider_with_claude_app_data(home, connector_id, instance, limit, roots)`
+(or `ClaudeWebProvider::with_app_data`). `home` still owns the Claude Code login;
+`roots` explicitly names the shared Desktop app data, so a temporary credential
+home never redirects content lookup. The source reads only the Claude-origin
+IndexedDB conversation cache, without opening LevelDB, taking its lock, reading
+cookies or recovering its journal. It follows CURRENT's active manifest and
+honors deletions. macOS and Windows hosts supply their own platform roots.
+
+Chat discovery requires a cached conversation-list row with a native `cse_…`
+ID in the API-authenticated organization. The provider confirms both its native
+session ID and unique `bard-conversation:<conversation UUID>` binding. The Code
+session list omits these chats. Open a chat in Claude Desktop to make its mapping
+available. The cache is discovery metadata only: cached transcripts and settled
+watermarks never supply or discard history records. Deleted remote rows are
+skipped; invalid authentication or conflicting bindings fail closed. At most
+100 recent cached rows are scanned per discovery pass; duplicates and deleted
+rows do not spend the host result limit. Validation stops once that many healthy
+Chat candidates are available; known candidates are then merged and sorted using
+cache/provider recency. Unread rows have no asserted remote recency. An unreadable cache reports unavailable Chat discovery while preserving
+healthy authenticated Code rows.
+
+Two active mappings for one conversation at an equal timestamp (including
+unknown timestamps) must agree on the native session ID. Otherwise discovery
+excludes only that conversation from discovery with an explicit partial diagnostic;
+hydration of either competing ID reports `EVIDENCE_PARTIAL`. Healthy chats remain
+available independently of cache-root or row order. A strictly
+newer mapping supersedes the ambiguity; an archive or temporary exclusion wins
+at the same timestamp, including when it has no native ID. Native IDs retained
+on archived or temporary mappings still participate in cross-conversation collision
+detection. Shared IDs are quarantined for discovery and hydration. A known
+archived or temporary ID cannot be acquired as an uncached native session.
+
+Only a first-page teleport 404 permits fallback to authenticated `/events`.
+Native pages require a nonempty provider resume cursor; an absent/null
+`next_cursor` terminates only a short page. Every page is read before checking
+contiguous sequences `1..N`, exact duplicates and conflicting duplicates.
+Repeated cursors, a missing prefix, gaps, invalid termination or the 100-page
+bound report `EVIDENCE_PARTIAL`. Responses exceeding 16 MiB report
+`CONNECTOR_FAILURE`. An observation already marked full cannot fall back
+to narrower native evidence after a teleport 404; its existing history remains
+intact. Native records retain their payload message IDs,
+timestamps, parents and tool links. Native message identity and block indices
+populate normalized `source_order` for equal-time ties. Public reads keep
+provider timestamps primary, including when their clocks go backward. SDK control/authentication, rate-limit and compaction-state
+channels are excluded after validating the entire range, so private protocol
+payloads cannot become conversation text. The envelope timestamp fills an absent
+payload time. One unambiguous container UUID is normalized to the requested
+cloud session ID. Different cloud IDs or multiple container UUIDs are refused.
+
+Sequence continuity proves the returned container range only. Native evidence
+uses the existing normalized format with complete parser-supported evidence sets for that
+container (including empty sets) and without relationship coverage, so consumers see partial coverage.
+Pre-container or legacy Chat history, other branches, uncached conversations
+and missing attachment bodies are not vouched for or reconstructed. The current
+Claude Code OAuth grant returns 403 for ordinary Chat REST history; acquisition
+does not read Desktop cookies or cross that authorization boundary. Teleport
+keeps its existing full contract and never reads the Desktop cache.
+
+Bounds are 64 MiB per stored, decompressed and materialized cache snapshot,
+250,000 cache records, eight cache databases, 16 MiB per expanded cache value
+and evidence response, and 100 native-event pages. The JSON-shaped V8 reader is
+adapted from `blob-decoder` 0.2.2 (Apache-2.0, license beside its source), with
+shared immutable references and expanded node, byte and depth budgets.
+
 `cursor-cloud` lists the API key owner's Cursor Cloud Agents through
 `GET /v1/agents` (archived agents included) and hydrates one through the v0
 `GET /v0/agents/{id}/conversation` endpoint — the only route that returns every
@@ -81,3 +146,7 @@ Per-request HTTP/CLI limits remain in the adapter; discovery `limit` cannot exce
 and fixed safe messages, without returning provider output or credentials.
 The optional SDK package locates this binary through
 `HISTORY_PROVIDER_SOURCES_BIN` or its installed platform package.
+
+Prototype databases produced by the earlier unmerged cache/native merge are not
+compatible proof inputs. Preserve them and use a fresh isolated database when
+validating this container-scoped adapter.

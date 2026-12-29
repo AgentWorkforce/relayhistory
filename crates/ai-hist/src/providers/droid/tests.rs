@@ -74,11 +74,11 @@ fn scoped_tick_skips_sibling_and_includes_settings_only_changes() {
         FIXTURE.replace("factory-fixture", "other-session"),
     )
     .unwrap();
-    let conn = crate::open_db(store.db_path()).unwrap();
+    let mut conn = crate::open_db(store.db_path()).unwrap();
     let scope = crate::ingest::SweepScope::only([ID]).with_paths(
         crate::ingest::path_scope::PathScope::from_paths([path.clone()]),
     );
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     let read = |id| {
         store
             .session(
@@ -90,7 +90,7 @@ fn scoped_tick_skips_sibling_and_includes_settings_only_changes() {
     assert!(read("factory-fixture").is_some());
     assert!(read("other-session").is_none());
     crate::ingest::sync_basic(
-        &conn,
+        &mut conn,
         store.db_path(),
         store.roots(),
         true,
@@ -99,13 +99,13 @@ fn scoped_tick_skips_sibling_and_includes_settings_only_changes() {
     .unwrap();
     assert!(read("other-session").is_some());
     std::fs::write(&sibling, "malformed sibling\n").unwrap();
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     assert!(read("other-session").is_some());
     let settings = path.with_extension("settings.json");
     std::fs::write(&settings, "{\"model\":\"settings-only\"}").unwrap();
     let scope = crate::ingest::SweepScope::only([ID])
         .with_paths(crate::ingest::path_scope::PathScope::from_paths([settings]));
-    crate::ingest::sync_basic(&conn, store.db_path(), store.roots(), true, &scope).unwrap();
+    crate::ingest::sync_basic(&mut conn, store.db_path(), store.roots(), true, &scope).unwrap();
     assert!(read("factory-fixture")
         .unwrap()
         .markers

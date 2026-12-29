@@ -339,7 +339,10 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     thread_local! { static SELECTS: Cell<usize> = const { Cell::new(0) }; }
-    fn count(sql: &str) {
+    fn count(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
         if sql.trim_start().starts_with("SELECT") {
             SELECTS.set(SELECTS.get() + 1);
         }
@@ -363,9 +366,15 @@ mod tests {
             ('composerData:empty','{}'),
             ('composerConvHeaders:empty:only','{}');"#,
         )?;
-        conn.trace(Some(count));
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count),
+        )?;
         let heads = read_heads(&conn)?;
-        conn.trace(None);
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )?;
         assert_eq!(heads.len(), 10002);
         assert_eq!(SELECTS.take(), 4);
         for head in heads {

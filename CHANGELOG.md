@@ -4,9 +4,11 @@ User-facing release notes for RelayHistory. Every public package — the `ai-his
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a breaking change is a minor release.
 
-## [Unreleased]
+## [Unreleased - Minor]
 
 ### Added
+
+- The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. The cache supplies discovery metadata only. Archived and temporary chat exclusions survive cache reconciliation even when their native session ID is absent. Authenticated native event snapshots cover the verified container, with partial coverage for unproved relationships and pre-container Chat history.
 
 - Aside desktop task history is a new opt-in source, `aside`. It is off by default because these tasks record browsing on signed-in sites: set `AI_HIST_ASIDE=1` or configure an explicit provider root. Each local account's `~/.aside/u/<n>/bayside.sqlite` (or `$ASIDE_HOME/u/<n>/bayside.sqlite` when an absolute `ASIDE_HOME` is set; task IDs stay the same as for that database reached through an explicit root) is read from one coherent WAL snapshot: prompts, answers, thinking, tool calls and results, and per-message usage. Deleted tasks are skipped and retired. Settings, credentials, the vault and image bytes are never read.
 
@@ -14,7 +16,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Grok Bot sessions record a `lost_tail` marker when the app's bounded local window moved past entries the store never captured, with the reason, the time captured through and the cut boundary, so readers can show where history is missing.
 
+### Changed
+
+- `ai-hist-native` no longer ships all eight platform binaries in its root package; each install gets only the binary from its own `ai-hist-native-<platform>` package, saving about 45 MB of download and 110 MB on disk.
+
 ### Fixed
+
+- Conflicting Claude Desktop cache mappings at the same timestamp now report `EVIDENCE_PARTIAL` instead of selecting a native Chat session by cache-read order. Native IDs shared by different conversations are quarantined even when one mapping is archived or temporary, while healthy chats remain available. Newer mappings and exclusions retain their precedence.
+
+- `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving native message identities, envelope timestamps and validated sequence order. Missing prefixes, gaps, conflicting duplicates, invalid pagination and attempts to replace a previously full observation with a narrower container return `EVIDENCE_PARTIAL`.
 
 - `SessionStore::forget_evidence` no longer deletes the only local copy of older Grok Bot entries. A Grok Bot session is now skipped, and counted in `skipped_unrecoverable`, once the app has dropped any entry stored for it from its bounded local tail; `include_unrecoverable` still forgets it. Previously such a session was forgotten by default and hydrating it restored only the entries still in the tail.
 
@@ -22,6 +32,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Rust API
 
+- The object-store plugin's `ObjectKey` supports standard string parsing through `FromStr`, with the same validation as `TryFrom<&str>`.
+- `history-provider-sources::remote::provider_with_claude_app_data` and `ClaudeWebProvider::with_app_data` explicitly compose shared Desktop content roots separately from provider credentials. The `ai-hist` engine API is unchanged.
+- The engine and optional Rust provider plugin use rusqlite 0.41.1 consistently, including fallible unsigned conversions and mutable callback registration. Scoped continuity lookups remain indexed and temporary busy budgets restore the production retry handler. Consumers using the unstable SQLite access API must use the matching dependency version.
 - Added `Source::Aside` for filtering and reading persisted Aside desktop task history.
 
 ## [0.66.2] - 2026-12-17

@@ -652,7 +652,7 @@ mod tests {
             )
             .unwrap();
 
-        let reader = open_db_readonly(&db).unwrap();
+        let mut reader = open_db_readonly(&db).unwrap();
         assert!(reader.is_autocommit());
         // A page with no hook first, so every statement is prepared and the
         // schema parsed: what remains to count is each seek's own work.
@@ -662,13 +662,15 @@ mod tests {
         // that seek has read the catalog, before the events arm reads.
         let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&counted);
-        reader.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                false
-            }),
-        );
+        reader
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }),
+            )
+            .unwrap();
         assert_eq!(
             next_in(&reader, ("sessions", "session_id"), None).unwrap(),
             None
@@ -697,9 +699,9 @@ mod tests {
                 }
                 false
             }),
-        );
+        ).unwrap();
         let page = identities_after(&reader, None, 10, false).unwrap();
-        reader.progress_handler(0, None::<fn() -> bool>);
+        reader.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "the move must have interleaved"
@@ -778,19 +780,21 @@ mod tests {
                 [],
             )
             .unwrap();
-        let reader = open_db_readonly(&db).unwrap();
+        let mut reader = open_db_readonly(&db).unwrap();
         // Prepare every probe first, so the count below is the catalog
         // probe's own work.
         assert!(identity_exists(&reader, "claude", "moving").unwrap());
         let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&counted);
-        reader.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                false
-            }),
-        );
+        reader
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    false
+                }),
+            )
+            .unwrap();
         reader
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE source = ?1 AND session_id = ?2)",
@@ -822,9 +826,9 @@ mod tests {
                 }
                 false
             }),
-        );
+        ).unwrap();
         let found = identity_exists(&reader, "claude", "moving").unwrap();
-        reader.progress_handler(0, None::<fn() -> bool>);
+        reader.progress_handler(0, None::<fn() -> bool>).unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "the move must have interleaved"

@@ -38,9 +38,9 @@ impl Store {
         }
     }
 
-    fn sweep(&self) {
+    fn sweep(&mut self) {
         sync_basic(
-            &self.conn,
+            &mut self.conn,
             &self.db,
             &self.roots,
             true,
@@ -50,7 +50,7 @@ impl Store {
     }
 
     /// Run a sweep and say what per-file work it did.
-    fn counted_sweep(&self) -> Work {
+    fn counted_sweep(&mut self) -> Work {
         codex_subagent::take_repairs();
         transcript_file::take_measurements();
         evidence_probe::reset_counts();
@@ -161,7 +161,7 @@ fn subagent(id: &str, parent: &str) -> serde_json::Value {
 /// A store with plain and compressed roots and subagents, swept until it
 /// holds everything.
 fn settled() -> Store {
-    let store = Store::new();
+    let mut store = Store::new();
     let rollouts = [
         (
             "root-plain",
@@ -189,7 +189,7 @@ fn settled() -> Store {
 
 #[test]
 fn a_sweep_with_nothing_new_redoes_no_per_file_work() {
-    let store = settled();
+    let mut store = settled();
     assert_eq!(
         store.count(
             "SELECT COUNT(*) FROM session_relationships \
@@ -223,7 +223,7 @@ fn a_sweep_with_nothing_new_redoes_no_per_file_work() {
 /// and re-ingests the session whose evidence went.
 #[test]
 fn a_delete_between_sweeps_is_seen_by_the_next() {
-    let store = settled();
+    let mut store = settled();
     store
         .conn
         .execute(
@@ -256,7 +256,7 @@ fn a_delete_between_sweeps_is_seen_by_the_next() {
 /// skip is a statement about the store, not a flag that the repair ran.
 #[test]
 fn a_recreated_subagent_registration_is_repaired_again() {
-    let store = settled();
+    let mut store = settled();
     store
         .conn
         .execute(
@@ -296,7 +296,7 @@ fn a_recreated_subagent_registration_is_repaired_again() {
 /// A compressed rollout replaced by new bytes is measured again.
 #[test]
 fn a_recompressed_rollout_is_measured_again() {
-    let store = settled();
+    let mut store = settled();
     let path = store.rollout("root-zst", root("root-zst"), true);
     // Grow it: the same name over new bytes.
     let mut body = Vec::new();

@@ -28,8 +28,7 @@
   },
   "files": [
     "index.js",
-    "index.d.ts",
-    "npm"
+    "index.d.ts"
   ],
   "engines": {
     "node": ">=20"

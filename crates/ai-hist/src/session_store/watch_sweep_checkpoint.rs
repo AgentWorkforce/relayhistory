@@ -127,15 +127,12 @@ pub(super) fn note_quiet_checkpoint(
 pub(super) fn checkpoint_wal(db_path: &Path) -> Option<crate::ingest::SweepCheckpoint> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) {
-        if conn
-            .is_readonly(rusqlite::DatabaseName::Main)
-            .unwrap_or(true)
-        {
+    if let Ok(mut conn) = rusqlite::Connection::open_with_flags(db_path, flags) {
+        if conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(true) {
             return None;
         }
         return Some(crate::ingest::checkpoint_after_sweep(
-            &conn,
+            &mut conn,
             db_path,
             u64::MAX,
         ));
