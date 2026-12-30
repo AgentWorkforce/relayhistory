@@ -101,14 +101,13 @@ try {
     "index.d.ts",
   ]);
   // Match the existing core release staging: replace its development native
-  // file dependency with the published version and omit the checkout prepare
-  // lifecycle. Optional plugin manifests are packed without modification.
+  // file dependency with the published version. Optional plugin manifests are
+  // packed without modification.
   const core = await pack(
     join(root, "sdk-ts"),
     ["dist", "README.md"],
     (pkg) => {
       pkg.dependencies["ai-hist-native"] = version;
-      delete pkg.scripts.prepare;
     },
   );
   const nativeStage = await mkdtemp(join(temporary, "native-"));

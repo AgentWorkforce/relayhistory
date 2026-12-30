@@ -25,8 +25,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -b",
+    "typecheck": "tsc -b ../../../sdk-ts && tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/*.test.js"
   },
   "peerDependencies": {

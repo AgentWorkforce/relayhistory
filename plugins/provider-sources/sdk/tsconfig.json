@@ -8,6 +8,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
+    "tsBuildInfoFile": "./dist/tsconfig.tsbuildinfo",
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
@@ -15,6 +16,7 @@
     "rootDir": "src",
     "resolveJsonModule": true
   },
+  "references": [{ "path": "../../../sdk-ts" }],
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist"]
 }
