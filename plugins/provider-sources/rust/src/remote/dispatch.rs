@@ -49,6 +49,23 @@ fn with_instance(
     })
 }
 
+/// Typed Claude adapter so a host can retain the projection from the same
+/// enumeration instead of issuing a second provider scan. Construction has no I/O.
+pub fn claude_web_provider(
+    home: &Path,
+    limit: Option<usize>,
+    app_data: &[PathBuf],
+) -> Result<ClaudeWebProvider> {
+    validate_selection(CLAUDE_WEB_CONNECTOR, "default", limit)?;
+    Ok(ClaudeWebProvider::new(
+        claude_credentials_path(home),
+        claude_api_base_url(),
+        UreqClaudeTransport,
+        limit,
+    )
+    .with_app_data(app_data.to_vec()))
+}
+
 /// Select exactly one adapter. Construction does not read credentials or invoke a transport.
 pub fn provider(
     home: &Path,

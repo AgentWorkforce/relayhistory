@@ -150,3 +150,43 @@ The optional SDK package locates this binary through
 Prototype databases produced by the earlier unmerged cache/native merge are not
 compatible proof inputs. Preserve them and use a fresh isolated database when
 validating this container-scoped adapter.
+
+### Validated native Chat selection metadata
+
+`claude_web_provider()` constructs the typed provider without I/O.
+After its ordinary `enumerate()` succeeds, `validated_chats()` returns opaque
+`ValidatedClaudeChat` values with `session_id()` and `organization_id()` from
+that same pass without repeating provider requests. Before enumeration or after
+a failed enumeration the accessor returns an error. Validation retains the
+existing organization, exact CSE/unique Chat binding, archive/temporary/conflict
+exclusions. At most 100 reconciled Chat candidates proceed to native binding
+validation; this is not a limit of 100 cache records scanned. The cache parser
+retains its separate limits: per LevelDB snapshot, 64 MiB read, expanded and
+materialized budgets and 250,000 records; per app-data root, eight matching
+cache database entries; per cache value, 16 MiB and V8 limits of depth 128,
+250,000 nodes and 64 MiB expanded bytes.
+There is no idle-age filter.
+
+Concurrent enumerations on one provider are serialized. The projection is absent
+while a pass is running; the metadata accessor does not wait behind network I/O.
+Known temporary Chat-detail failures (HTTP 408, 429 and 5xx, DNS and typed network
+I/O failures) skip that enrichment without retrying. Genuine Code rows and
+other validated chats remain available, with a bounded partial-discovery warning.
+A known Chat's fallback Code metadata is withheld, so a temporary validation
+failure cannot overwrite its saved Chat catalog row. A limited pass refills only
+vacated result slots from its remaining Code cursor, sharing the original page
+budget and never repeating Chat validation or restoring withheld IDs. A known
+temporary failure during this optional refill stops pagination without discarding
+healthy results already discovered; initial Code-list failures remain fatal. If
+temporary failures leave no healthy candidates after that refill, the pass fails
+instead of publishing an empty success.
+Authentication, malformed metadata, binding and unknown failures still fail the
+pass and publish no projection. Known HTTP denials remain fatal even when their
+error body is truncated.
+
+Enumeration belongs outside UI/startup/store locks. Callers publish only after
+the matching catalog commit and own consent, current account/provider context,
+generation and freshness fences. Values are display/selection metadata, not
+registration, automatic activation, upload or native-send authority. Errors
+return no partial projection. The ai-hist core API and database schema are
+unchanged.

@@ -75,11 +75,32 @@ impl ClaudeSessionsTransport for UreqClaudeTransport {
 }
 
 fn bounded_claude_response(status: u16, response: ureq::Response) -> Result<ClaudeHttpResponse> {
+    // Every consumer rejects authentication/permission denial by status;
+    // its body is neither evidence nor needed for the rejection. Do not let
+    // a truncated error body replace that known status with a transient I/O error.
+    if matches!(status, 401 | 403) {
+        return Ok(ClaudeHttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
     let mut bytes = Vec::new();
-    response
+    let read = response
         .into_reader()
         .take((MAX_REMOTE_EVIDENCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes);
+    if let Err(error) = read {
+        if status == 200 {
+            return Err(error.into());
+        }
+        // Keep other known statuses, including a redirect, when their
+        // optional error body cannot be read. Successful bodies and bounds
+        // retain their normal behavior, as do readable non-200 diagnostics.
+        return Ok(ClaudeHttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
     anyhow::ensure!(
         bytes.len() <= MAX_REMOTE_EVIDENCE_BYTES,
         "Claude response exceeded the 16 MiB response-size limit"
@@ -89,6 +110,10 @@ fn bounded_claude_response(status: u16, response: ureq::Response) -> Result<Clau
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
 }
+
+#[cfg(test)]
+#[path = "claude_web/response_tests.rs"]
+mod response_tests;
 
 #[cfg(test)]
 pub(super) fn acquire_remote_session_at(
@@ -297,6 +322,8 @@ pub(super) fn map_claude_web_session(value: &Value) -> Option<(Candidate, Shallo
     Some((candidate, session))
 }
 
+mod projection;
+pub use projection::ValidatedClaudeChat;
 mod provider;
 pub use provider::ClaudeWebProvider;
 
@@ -332,11 +359,22 @@ fn validate_chat(
     token: &str,
     org: &str,
 ) -> Result<Option<Value>> {
-    let response = transport.get_with_headers(
-        &format!("{base}/v1/code/sessions/{}", chat.session_id),
-        token,
-        &[("x-organization-uuid", org)],
-    )?;
+    let response = transport
+        .get_with_headers(
+            &format!("{base}/v1/code/sessions/{}", chat.session_id),
+            token,
+            &[("x-organization-uuid", org)],
+        )
+        .map_err(|error| {
+            if temporary_chat_transport(&error) {
+                anyhow::Error::new(TemporaryChatValidation)
+            } else {
+                error
+            }
+        })?;
+    if matches!(response.status, 408 | 429 | 500..=599) {
+        return Err(TemporaryChatValidation.into());
+    }
     if response.status == 404 {
         return Ok(None);
     }
@@ -366,6 +404,30 @@ fn validate_chat(
     Ok(Some(
         serde_json::json!({"last_event_at":metadata.get("last_event_at")}),
     ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("CONNECTOR_FAILURE: Claude Chat metadata is temporarily unavailable")]
+struct TemporaryChatValidation;
+
+fn temporary_chat_transport(error: &anyhow::Error) -> bool {
+    // Do not infer retryability from formatted provider text. In particular,
+    // TLS, proxy authentication, permissions and unknown failures stay fatal.
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(error.kind(),
+                std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof)
+        }) || cause.downcast_ref::<ureq::Error>().is_some_and(|error| {
+            matches!(error, ureq::Error::Transport(transport) if transport.kind() == ureq::ErrorKind::Dns)
+        })
+    })
 }
 
 #[cfg(test)]

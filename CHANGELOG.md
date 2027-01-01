@@ -4,7 +4,20 @@ User-facing release notes for RelayHistory. Every public package — the `ai-his
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a breaking change is a minor release.
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- The Rust provider-sources API exposes typed, currently validated Claude Desktop Chat mappings independently of idle age for explicit display and selection. It grants no registration, delivery or upload authority.
+
+### Fixed
+
+- Temporary Claude Chat metadata failures withhold affected fallback metadata while preserving genuine Code sessions and other validated chats, with a partial-discovery warning and no implicit retries. Authentication and Chat binding failures still reject the pass.
+- Concurrent discovery on a shared Claude provider no longer lets an older successful pass restore a Chat projection after a newer failed pass.
+
+### Rust API
+
+- `history_provider_sources::remote::claude_web_provider` constructs the typed Claude provider; after successful enumeration, `ClaudeWebProvider::validated_chats` exposes the same pass’s validated mappings through `ValidatedClaudeChat::session_id` and `organization_id`. The `ai-hist` engine API and database schema are unchanged.
 
 ## [0.67.0] - 2026-12-29
 
