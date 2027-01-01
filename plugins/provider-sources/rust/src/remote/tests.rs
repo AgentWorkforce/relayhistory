@@ -2855,3 +2855,6 @@ mod chat_overlap;
 
 #[path = "chat_projection_tests.rs"]
 mod chat_projection;
+
+#[path = "chat_resilience_tests.rs"]
+mod chat_resilience;

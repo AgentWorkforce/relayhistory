@@ -167,6 +167,15 @@ cache database entries; per cache value, 16 MiB and V8 limits of depth 128,
 250,000 nodes and 64 MiB expanded bytes.
 There is no idle-age filter.
 
+Concurrent enumerations on one provider are serialized. The projection is absent
+while a pass is running; the metadata accessor does not wait behind network I/O.
+Known temporary Chat-detail failures (HTTP 408, 429 and 5xx, DNS and typed network
+I/O failures) skip that enrichment without retrying. Authenticated Code rows and
+other validated chats remain available, with a bounded partial-discovery warning.
+If no healthy candidates remain, the pass fails instead of publishing an empty
+success. Authentication, malformed metadata, binding and unknown failures still
+fail the pass and publish no projection.
+
 Enumeration belongs outside UI/startup/store locks. Callers publish only after
 the matching catalog commit and own consent, current account/provider context,
 generation and freshness fences. Values are display/selection metadata, not

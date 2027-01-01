@@ -8,6 +8,7 @@ pub struct ClaudeWebProvider {
     limit: Option<usize>,
     fetched: FetchedRows,
     app_data: Vec<PathBuf>,
+    enumeration: std::sync::Mutex<()>,
     projection: std::sync::Mutex<Option<Vec<ValidatedClaudeChat>>>,
 }
 
@@ -25,6 +26,7 @@ impl ClaudeWebProvider {
             limit,
             fetched: FetchedRows::default(),
             app_data: Vec::new(),
+            enumeration: std::sync::Mutex::new(()),
             projection: std::sync::Mutex::new(None),
         }
     }
@@ -87,6 +89,7 @@ impl ClaudeWebProvider {
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
         chats.truncate(CLAUDE_PAGE_LIMIT);
         let mut validated = 0;
+        let mut temporary_failures = 0;
         for chat in chats {
             let listed = rows.contains_key(&chat.session_id);
             // Refresh listed chats even after the quota for additional chats
@@ -94,11 +97,16 @@ impl ClaudeWebProvider {
             if !listed && validated == limit {
                 continue;
             }
-            let Some(metadata) =
-                validate_chat(&chat, &self.base_url, self.transport.as_ref(), token, org)?
-            else {
-                continue;
-            };
+            let metadata =
+                match validate_chat(&chat, &self.base_url, self.transport.as_ref(), token, org) {
+                    Ok(Some(metadata)) => metadata,
+                    Ok(None) => continue,
+                    Err(error) if error.is::<TemporaryChatValidation>() => {
+                        temporary_failures += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let remote_updated = metadata
                 .get("last_event_at")
                 .and_then(Value::as_str)
@@ -108,6 +116,10 @@ impl ClaudeWebProvider {
             if !listed {
                 validated += 1;
             }
+        }
+        if temporary_failures != 0 {
+            anyhow::ensure!(!candidates.is_empty(), TemporaryChatValidation);
+            eprintln!("Claude Desktop Chat discovery partial: {temporary_failures} temporary metadata failures; authenticated Code sessions and validated chats remain available");
         }
         Ok(())
     }
@@ -197,6 +209,12 @@ impl ShallowSessionProvider for ClaudeWebProvider {
         _env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
+        // Serialize writers without holding the projection lock over I/O.
+        // An accessor during a pass sees no projection instead of old authority.
+        let _enumeration = self
+            .enumeration
+            .lock()
+            .map_err(|_| anyhow::anyhow!("enumeration unavailable"))?;
         *self
             .projection
             .lock()

@@ -334,11 +334,22 @@ fn validate_chat(
     token: &str,
     org: &str,
 ) -> Result<Option<Value>> {
-    let response = transport.get_with_headers(
-        &format!("{base}/v1/code/sessions/{}", chat.session_id),
-        token,
-        &[("x-organization-uuid", org)],
-    )?;
+    let response = transport
+        .get_with_headers(
+            &format!("{base}/v1/code/sessions/{}", chat.session_id),
+            token,
+            &[("x-organization-uuid", org)],
+        )
+        .map_err(|error| {
+            if temporary_chat_transport(&error) {
+                anyhow::Error::new(TemporaryChatValidation)
+            } else {
+                error
+            }
+        })?;
+    if matches!(response.status, 408 | 429 | 500..=599) {
+        return Err(TemporaryChatValidation.into());
+    }
     if response.status == 404 {
         return Ok(None);
     }
@@ -368,6 +379,30 @@ fn validate_chat(
     Ok(Some(
         serde_json::json!({"last_event_at":metadata.get("last_event_at")}),
     ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("CONNECTOR_FAILURE: Claude Chat metadata is temporarily unavailable")]
+struct TemporaryChatValidation;
+
+fn temporary_chat_transport(error: &anyhow::Error) -> bool {
+    // Do not infer retryability from formatted provider text. In particular,
+    // TLS, proxy authentication, permissions and unknown failures stay fatal.
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(error.kind(),
+                std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof)
+        }) || cause.downcast_ref::<ureq::Error>().is_some_and(|error| {
+            matches!(error, ureq::Error::Transport(transport) if transport.kind() == ureq::ErrorKind::Dns)
+        })
+    })
 }
 
 #[cfg(test)]

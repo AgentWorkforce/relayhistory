@@ -6,6 +6,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Temporary Claude Chat metadata failures preserve authenticated Code sessions and other validated chats, with a partial-discovery warning and no implicit retries. Authentication and Chat binding failures still reject the pass.
+- Concurrent discovery on a shared Claude provider no longer lets an older successful pass restore a Chat projection after a newer failed pass.
+
 ## [0.67.0] - 2026-12-29
 
 ### Added
