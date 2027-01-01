@@ -173,8 +173,11 @@ Known temporary Chat-detail failures (HTTP 408, 429 and 5xx, DNS and typed netwo
 I/O failures) skip that enrichment without retrying. Genuine Code rows and
 other validated chats remain available, with a bounded partial-discovery warning.
 A known Chat's fallback Code metadata is withheld, so a temporary validation
-failure cannot overwrite its saved Chat catalog row. If temporary failures leave
-no healthy candidates, the pass fails instead of publishing an empty success.
+failure cannot overwrite its saved Chat catalog row. A limited pass refills only
+vacated result slots from its remaining Code cursor, sharing the original page
+budget and never repeating Chat validation or restoring withheld IDs. If temporary
+failures leave no healthy candidates after that refill, the pass fails instead of
+publishing an empty success.
 Authentication, malformed metadata, binding and unknown failures still fail the
 pass and publish no projection. Known HTTP denials remain fatal even when their
 error body is truncated.

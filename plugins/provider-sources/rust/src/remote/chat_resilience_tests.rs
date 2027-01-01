@@ -171,13 +171,15 @@ fn typed_network_failures_skip_only_the_affected_chat_without_retrying() {
         )
         .with_app_data(vec![app.path().into()]);
         let conn = catalog();
-        assert_eq!(
-            provider
-                .enumerate(&env_at(&conn, home.path()), None)
-                .unwrap()
-                .len(),
-            2
-        );
+        let candidates = provider
+            .enumerate(&env_at(&conn, home.path()), None)
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        let locators: std::collections::BTreeSet<_> = candidates
+            .iter()
+            .map(|candidate| candidate.locator.as_str())
+            .collect();
+        assert_eq!(locators, ["cse_code", "cse_healthy"].into_iter().collect());
         let projection = provider.validated_chats().unwrap();
         assert_eq!(projection.len(), 1);
         assert_eq!(projection[0].session_id(), "cse_healthy");

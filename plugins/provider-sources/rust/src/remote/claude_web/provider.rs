@@ -1,4 +1,12 @@
 use super::*;
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+struct CodePager {
+    cursor: Option<String>,
+    used_pages: usize,
+    done: bool,
+}
 
 /// Shallow adapter over the claude.ai/code session list.
 pub struct ClaudeWebProvider {
@@ -66,19 +74,80 @@ impl ClaudeWebProvider {
         Ok(guard)
     }
 
+    fn append_code_pages(
+        &self,
+        token: &str,
+        pager: &mut CodePager,
+        candidates: &mut Vec<Candidate>,
+        rows: &mut BTreeMap<String, ShallowSession>,
+        withheld: &BTreeSet<String>,
+    ) -> Result<()> {
+        while pager.used_pages < MAX_LIST_PAGES && !pager.done {
+            if pager.used_pages > 0 && self.limit.is_some_and(|limit| candidates.len() >= limit) {
+                break;
+            }
+            let page_limit = match self.limit {
+                Some(limit) => limit
+                    .saturating_sub(candidates.len())
+                    .clamp(1, CLAUDE_PAGE_LIMIT),
+                None => CLAUDE_PAGE_LIMIT,
+            };
+            let mut url = format!("{}/v1/code/sessions?limit={page_limit}", self.base_url);
+            if let Some(cursor) = pager.cursor.as_deref() {
+                url.push_str("&cursor=");
+                url.push_str(&urlencode(cursor));
+            }
+            pager.used_pages += 1;
+            let response = self.transport.get_with_headers(&url, token, &[])?;
+            match response.status {
+                200 => {}
+                401 | 403 => anyhow::bail!(
+                    "claude.ai rejected the stored OAuth token (HTTP {}); run the Claude Code CLI once to refresh your sign-in",
+                    response.status
+                ),
+                status => anyhow::bail!(
+                    "claude.ai session list failed (HTTP {status}): {}",
+                    excerpt_one_line(&response.body)
+                ),
+            }
+            let payload: Value = serde_json::from_str(&response.body)
+                .context("claude.ai session list returned unparseable JSON")?;
+            let page = payload
+                .get("data")
+                .and_then(Value::as_array)
+                .context("claude.ai session list response has no data array")?;
+            for entry in page {
+                if let Some((candidate, session)) = map_claude_web_session(entry) {
+                    // Preserve an already validated Chat row and count only
+                    // distinct, eligible sessions toward the host's limit.
+                    if withheld.contains(&candidate.locator)
+                        || rows.contains_key(&candidate.locator)
+                    {
+                        continue;
+                    }
+                    rows.insert(candidate.locator.clone(), session);
+                    candidates.push(candidate);
+                }
+            }
+            pager.cursor = string_field(&payload, "next_cursor");
+            pager.done = pager.cursor.is_none() || page.is_empty();
+        }
+        Ok(())
+    }
+
     fn append_cached_chats(
         &self,
         token: &str,
         candidates: &mut Vec<Candidate>,
         rows: &mut BTreeMap<String, ShallowSession>,
         projection: &mut Vec<ValidatedClaudeChat>,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<String>> {
         let limit = self
             .limit
             .unwrap_or(CLAUDE_PAGE_LIMIT)
             .min(CLAUDE_PAGE_LIMIT);
         if limit == 0 {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let response = self.transport.get_with_headers(
             &format!("{}/api/oauth/profile", self.base_url),
@@ -97,13 +166,13 @@ impl ClaudeWebProvider {
             Err(error) if rows.is_empty() => return Err(error),
             Err(_) => {
                 eprintln!("Claude Desktop Chat discovery unavailable: conversation cache is unreadable; authenticated Code sessions remain available");
-                return Ok(());
+                return Ok(BTreeSet::new());
             }
         };
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_ms));
         chats.truncate(CLAUDE_PAGE_LIMIT);
         let mut validated = 0;
-        let mut temporary_failures = 0;
+        let mut withheld = BTreeSet::new();
         for chat in chats {
             let listed = rows.contains_key(&chat.session_id);
             // Refresh listed chats even after the quota for additional chats
@@ -120,7 +189,7 @@ impl ClaudeWebProvider {
                         // fallback when its current binding is unverified.
                         rows.remove(&chat.session_id);
                         candidates.retain(|candidate| candidate.locator != chat.session_id);
-                        temporary_failures += 1;
+                        withheld.insert(chat.session_id);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -135,11 +204,7 @@ impl ClaudeWebProvider {
                 validated += 1;
             }
         }
-        if temporary_failures != 0 {
-            anyhow::ensure!(!candidates.is_empty(), TemporaryChatValidation);
-            eprintln!("Claude Desktop Chat discovery partial: {temporary_failures} temporary metadata failures; authenticated Code sessions and validated chats remain available");
-        }
-        Ok(())
+        Ok(withheld)
     }
 }
 
@@ -242,61 +307,35 @@ impl ShallowSessionProvider for ClaudeWebProvider {
         }
         let mut candidates = Vec::new();
         let mut rows = BTreeMap::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..MAX_LIST_PAGES {
-            let page_limit = match self.limit {
-                Some(limit) => limit
-                    .saturating_sub(candidates.len())
-                    .clamp(1, CLAUDE_PAGE_LIMIT),
-                None => CLAUDE_PAGE_LIMIT,
-            };
-            let mut url = format!("{}/v1/code/sessions?limit={page_limit}", self.base_url);
-            if let Some(cursor) = cursor.as_deref() {
-                url.push_str("&cursor=");
-                url.push_str(&urlencode(cursor));
-            }
-            let response = self
-                .transport
-                .get_with_headers(&url, &oauth.access_token, &[])?;
-            match response.status {
-                200 => {}
-                401 | 403 => anyhow::bail!(
-                    "claude.ai rejected the stored OAuth token (HTTP {}); run the Claude Code CLI once to refresh your sign-in",
-                    response.status
-                ),
-                status => anyhow::bail!(
-                    "claude.ai session list failed (HTTP {status}): {}",
-                    excerpt_one_line(&response.body)
-                ),
-            }
-            let payload: Value = serde_json::from_str(&response.body)
-                .context("claude.ai session list returned unparseable JSON")?;
-            let page = payload
-                .get("data")
-                .and_then(Value::as_array)
-                .context("claude.ai session list response has no data array")?;
-            for entry in page {
-                if let Some((candidate, session)) = map_claude_web_session(entry) {
-                    rows.insert(candidate.locator.clone(), session);
-                    candidates.push(candidate);
-                }
-            }
-            cursor = string_field(&payload, "next_cursor");
-            let done = cursor.is_none()
-                || page.is_empty()
-                || self.limit.is_some_and(|limit| candidates.len() >= limit);
-            if done {
-                break;
-            }
-        }
+        let mut pager = CodePager::default();
+        self.append_code_pages(
+            &oauth.access_token,
+            &mut pager,
+            &mut candidates,
+            &mut rows,
+            &BTreeSet::new(),
+        )?;
         let mut projection = Vec::new();
         if !self.app_data.is_empty() {
-            self.append_cached_chats(
+            let withheld = self.append_cached_chats(
                 &oauth.access_token,
                 &mut candidates,
                 &mut rows,
                 &mut projection,
             )?;
+            if !withheld.is_empty() {
+                // Reuse only the remaining Code page budget. Cached Chats
+                // have already had their single validation pass.
+                self.append_code_pages(
+                    &oauth.access_token,
+                    &mut pager,
+                    &mut candidates,
+                    &mut rows,
+                    &withheld,
+                )?;
+                anyhow::ensure!(!candidates.is_empty(), TemporaryChatValidation);
+                eprintln!("Claude Desktop Chat discovery partial: {} temporary metadata failures; authenticated Code sessions and validated chats remain available", withheld.len());
+            }
             candidates.sort_by(|a, b| {
                 b.recency_hint_ms
                     .cmp(&a.recency_hint_ms)

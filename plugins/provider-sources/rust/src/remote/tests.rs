@@ -2861,3 +2861,6 @@ mod chat_resilience;
 
 #[path = "chat_discovery_failure_tests.rs"]
 mod chat_discovery_failures;
+
+#[path = "chat_refill_tests.rs"]
+mod chat_refill;
