@@ -159,7 +159,13 @@ After its ordinary `enumerate()` succeeds, `validated_chats()` returns opaque
 that same pass without repeating provider requests. Before enumeration or after
 a failed enumeration the accessor returns an error. Validation retains the
 existing organization, exact CSE/unique Chat binding, archive/temporary/conflict
-exclusions and 100-cache scan bound. There is no idle-age filter.
+exclusions. At most 100 reconciled Chat candidates proceed to native binding
+validation; this is not a limit of 100 cache records scanned. The cache parser
+retains its separate limits: per LevelDB snapshot, 64 MiB read, expanded and
+materialized budgets and 250,000 records; per app-data root, eight matching
+cache database entries; per cache value, 16 MiB and V8 limits of depth 128,
+250,000 nodes and 64 MiB expanded bytes.
+There is no idle-age filter.
 
 Enumeration belongs outside UI/startup/store locks. Callers publish only after
 the matching catalog commit and own consent, current account/provider context,

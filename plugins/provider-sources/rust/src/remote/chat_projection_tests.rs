@@ -39,9 +39,16 @@ fn project(rows: Value, responses: Vec<(u16, String)>) -> Result<Vec<ValidatedCl
     assert!(provider.validated_chats().is_err());
     let conn = catalog();
     let env = env_at(&conn, home.path());
-    let result = provider
-        .enumerate(&env, None)
-        .and_then(|_| provider.validated_chats());
+    let result = match provider.enumerate(&env, None) {
+        Ok(_) => provider.validated_chats(),
+        Err(error) => {
+            assert!(
+                provider.validated_chats().is_err(),
+                "failed enumeration retained a projection"
+            );
+            Err(error)
+        }
+    };
     let count = transport.calls.lock().unwrap().len();
     let _ = provider.validated_chats();
     assert_eq!(
@@ -147,4 +154,28 @@ fn failed_reenumeration_discards_the_previous_projection_without_an_accessor_req
     let calls = transport.calls.lock().unwrap().len();
     assert!(provider.validated_chats().is_err());
     assert_eq!(transport.calls.lock().unwrap().len(), calls);
+}
+
+#[test]
+fn projection_rejects_blank_organization_before_cache_or_native_validation() {
+    for org in ["", " ", "\t\r\n", "\u{2003}"] {
+        assert!(project(json!([row()]), vec![profile(org)]).is_err());
+    }
+}
+
+#[test]
+fn a_later_mapping_failure_cannot_publish_an_earlier_validated_chat() {
+    let mut second = row();
+    let second_uuid = "22222222-2222-4222-8222-222222222222";
+    second["uuid"] = json!(second_uuid);
+    second["workspace_session_id"] = json!("cse_second");
+    assert!(project(
+        json!([row(), second]),
+        vec![
+            profile("org-test"),
+            metadata("cse_chat", UUID),
+            metadata("cse_other", second_uuid),
+        ]
+    )
+    .is_err());
 }

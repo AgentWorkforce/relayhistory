@@ -74,6 +74,7 @@ impl ClaudeWebProvider {
         let org = profile
             .pointer("/organization/uuid")
             .and_then(Value::as_str)
+            .filter(|org| !org.trim().is_empty())
             .context("CONNECTOR_FAILURE: Claude profile omitted organization")?;
         let mut chats = match cached_chats(&self.app_data, org) {
             Ok(chats) => chats,
