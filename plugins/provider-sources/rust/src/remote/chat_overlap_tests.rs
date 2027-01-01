@@ -231,21 +231,29 @@ fn listed_chat_refresh_after_new_chat_quota_can_change_final_recency_order() {
 }
 
 #[test]
-fn listed_chat_stamp_changes_even_before_newer_code_activity() {
+fn listed_chat_stamp_preserves_each_independent_activity_source() {
     let _credentials = without_credentials_override();
     let home = tempfile::tempdir().unwrap();
     let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
     let conn = catalog();
     let env = env_at(&conn, home.path());
     let mut stamps = Vec::new();
-    for updated in ["2026-12-24T08:00:00Z", "2026-12-24T09:00:00Z"] {
+    for (cached, detail, title) in [
+        ("08:00", "10:00", "Original title"),
+        ("09:00", "10:00", "Renamed title"),
+        ("12:00", "10:00", "Renamed title"),
+        ("12:00", "11:00", "Renamed title"),
+        ("12:00", "11:00", "Renamed title"),
+    ] {
+        let updated = format!("2026-12-24T{cached}:00Z");
+        let detail = format!("2026-12-24T{detail}:00Z");
         let app = chat_cache(
-            json!([{"uuid":CHAT_UUID,"workspace_session_id":"cse_chat","updated_at":updated}]),
+            json!([{"uuid":CHAT_UUID,"workspace_session_id":"cse_chat","updated_at":updated,"name":title}]),
         );
         let transport = Arc::new(ScriptedTransport::new(vec![
             (200, json!({"data":[{"id":"cse_chat","last_event_at":"2026-12-25T08:00:00Z"}],"next_cursor":null}).to_string()),
             profile(),
-            chat_metadata("cse_chat", CHAT_UUID, "2026-12-24T08:00:00Z"),
+            chat_metadata("cse_chat", CHAT_UUID, &detail),
         ]));
         let provider = ClaudeWebProvider::new(
             credentials.clone(),
@@ -260,10 +268,21 @@ fn listed_chat_stamp_changes_even_before_newer_code_activity() {
             candidates[0].recency_hint_ms,
             crate::parse_iso_ms("2026-12-25T08:00:00Z")
         );
+        let row = provider
+            .read_shallow(&env.scan(), None, &candidates[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title.as_deref(), Some(title));
         stamps.push(candidates[0].stamp.clone());
     }
-    assert_ne!(
-        stamps[0], stamps[1],
-        "Code recency must not hide a changed Chat stamp"
+    for (index, pair) in stamps[..4].windows(2).enumerate() {
+        assert_ne!(
+            pair[0], pair[1],
+            "activity source change {index} must refresh the catalog"
+        );
+    }
+    assert_eq!(
+        stamps[3], stamps[4],
+        "unchanged independent sources remain stable"
     );
 }

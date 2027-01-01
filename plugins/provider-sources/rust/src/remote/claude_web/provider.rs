@@ -107,7 +107,10 @@ fn merge_cached_chat(
     let mut row = rows.remove(&locator).unwrap_or_default();
     let chat_at = chat.updated_ms.into_iter().chain(remote_updated).max();
     let at = row.last_activity_ms.into_iter().chain(chat_at).max();
-    let chat_stamp = format!("chat:{}:{}", chat.uuid, chat_at.unwrap_or_default());
+    let chat_stamp = format!(
+        "chat:{}:{:?}:{:?}",
+        chat.uuid, chat.updated_ms, remote_updated
+    );
     let stamp = candidates
         .iter()
         .find(|candidate| candidate.locator == locator)
