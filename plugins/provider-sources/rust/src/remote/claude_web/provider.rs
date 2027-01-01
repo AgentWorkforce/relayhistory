@@ -52,6 +52,20 @@ impl ClaudeWebProvider {
 }
 
 impl ClaudeWebProvider {
+    fn begin_enumeration(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        // Serialize writers without holding the projection lock over I/O.
+        // An accessor during a pass sees no projection instead of old authority.
+        let guard = self
+            .enumeration
+            .lock()
+            .map_err(|_| anyhow::anyhow!("enumeration unavailable"))?;
+        *self
+            .projection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("projection unavailable"))? = None;
+        Ok(guard)
+    }
+
     fn append_cached_chats(
         &self,
         token: &str,
@@ -209,16 +223,7 @@ impl ShallowSessionProvider for ClaudeWebProvider {
         _env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
-        // Serialize writers without holding the projection lock over I/O.
-        // An accessor during a pass sees no projection instead of old authority.
-        let _enumeration = self
-            .enumeration
-            .lock()
-            .map_err(|_| anyhow::anyhow!("enumeration unavailable"))?;
-        *self
-            .projection
-            .lock()
-            .map_err(|_| anyhow::anyhow!("projection unavailable"))? = None;
+        let _enumeration = self.begin_enumeration()?;
         require_https_or_loopback(&self.base_url)?;
         let oauth = load_claude_oauth(&self.credentials_path)?;
         if let Some(expires_at_ms) = oauth.expires_at_ms {
