@@ -116,6 +116,10 @@ impl ClaudeWebProvider {
                     Ok(Some(metadata)) => metadata,
                     Ok(None) => continue,
                     Err(error) if error.is::<TemporaryChatValidation>() => {
+                        // A known Chat must not downgrade to its Code-list
+                        // fallback when its current binding is unverified.
+                        rows.remove(&chat.session_id);
+                        candidates.retain(|candidate| candidate.locator != chat.session_id);
                         temporary_failures += 1;
                         continue;
                     }

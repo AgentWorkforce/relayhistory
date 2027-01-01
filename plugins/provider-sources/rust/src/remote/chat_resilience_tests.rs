@@ -39,7 +39,7 @@ fn listing() -> (u16, String) {
 }
 
 #[test]
-fn temporary_chat_detail_failures_keep_listed_code_and_other_validated_chats() {
+fn temporary_chat_detail_failures_withhold_chat_fallback_and_keep_healthy_sessions() {
     for status in [408, 429, 500, 502, 503, 504] {
         let home = tempfile::tempdir().unwrap();
         let credentials = write_claude_credentials(home.path(), FAR_FUTURE_MS);
@@ -62,16 +62,16 @@ fn temporary_chat_detail_failures_keep_listed_code_and_other_validated_chats() {
         let candidates = provider.enumerate(&env, None).unwrap_or_else(|_| {
             panic!("temporary detail HTTP {status} discarded healthy discovery")
         });
-        assert_eq!(candidates.len(), 3);
-        let listed = candidates.iter().find(|c| c.locator == "cse_chat").unwrap();
-        assert_eq!(listed.stamp, "web:2026-12-01T00:00:00Z");
+        assert_eq!(candidates.len(), 2);
+        assert!(!candidates.iter().any(|c| c.locator == "cse_chat"));
+        let code = candidates.iter().find(|c| c.locator == "cse_code").unwrap();
         let row = provider
-            .read_shallow(&env.scan(), None, listed)
+            .read_shallow(&env.scan(), None, code)
             .unwrap()
             .unwrap();
         assert_eq!(
             row.raw_path.as_deref(),
-            Some("https://claude.ai/code/cse_chat")
+            Some("https://claude.ai/code/cse_code")
         );
         let projection = provider.validated_chats().unwrap();
         assert_eq!(projection.len(), 1);
@@ -176,7 +176,7 @@ fn typed_network_failures_skip_only_the_affected_chat_without_retrying() {
                 .enumerate(&env_at(&conn, home.path()), None)
                 .unwrap()
                 .len(),
-            3
+            2
         );
         let projection = provider.validated_chats().unwrap();
         assert_eq!(projection.len(), 1);

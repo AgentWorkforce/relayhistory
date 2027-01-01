@@ -75,11 +75,32 @@ impl ClaudeSessionsTransport for UreqClaudeTransport {
 }
 
 fn bounded_claude_response(status: u16, response: ureq::Response) -> Result<ClaudeHttpResponse> {
+    // Every consumer rejects authentication/permission denial by status;
+    // its body is neither evidence nor needed for the rejection. Do not let
+    // a truncated error body replace that known status with a transient I/O error.
+    if matches!(status, 401 | 403) {
+        return Ok(ClaudeHttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
     let mut bytes = Vec::new();
-    response
+    let read = response
         .into_reader()
         .take((MAX_REMOTE_EVIDENCE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes);
+    if let Err(error) = read {
+        if status == 200 {
+            return Err(error.into());
+        }
+        // Keep other known statuses, including a redirect, when their
+        // optional error body cannot be read. Successful bodies and bounds
+        // retain their normal behavior, as do readable non-200 diagnostics.
+        return Ok(ClaudeHttpResponse {
+            status,
+            body: String::new(),
+        });
+    }
     anyhow::ensure!(
         bytes.len() <= MAX_REMOTE_EVIDENCE_BYTES,
         "Claude response exceeded the 16 MiB response-size limit"
@@ -89,6 +110,10 @@ fn bounded_claude_response(status: u16, response: ureq::Response) -> Result<Clau
         body: String::from_utf8_lossy(&bytes).into_owned(),
     })
 }
+
+#[cfg(test)]
+#[path = "claude_web/response_tests.rs"]
+mod response_tests;
 
 #[cfg(test)]
 pub(super) fn acquire_remote_session_at(

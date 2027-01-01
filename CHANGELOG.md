@@ -4,18 +4,24 @@ User-facing release notes for RelayHistory. Every public package — the `ai-his
 
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a breaking change is a minor release.
 
-## [Unreleased]
-
-### Fixed
-
-- Temporary Claude Chat metadata failures preserve authenticated Code sessions and other validated chats, with a partial-discovery warning and no implicit retries. Authentication and Chat binding failures still reject the pass.
-- Concurrent discovery on a shared Claude provider no longer lets an older successful pass restore a Chat projection after a newer failed pass.
-
-## [0.67.0] - 2026-12-29
+## [Unreleased - Minor]
 
 ### Added
 
 - The Rust provider-sources API exposes typed, currently validated Claude Desktop Chat mappings independently of idle age for explicit display and selection. It grants no registration, delivery or upload authority.
+
+### Fixed
+
+- Temporary Claude Chat metadata failures withhold affected fallback metadata while preserving genuine Code sessions and other validated chats, with a partial-discovery warning and no implicit retries. Authentication and Chat binding failures still reject the pass.
+- Concurrent discovery on a shared Claude provider no longer lets an older successful pass restore a Chat projection after a newer failed pass.
+
+### Rust API
+
+- `history_provider_sources::remote::claude_web_provider` constructs the typed Claude provider; after successful enumeration, `ClaudeWebProvider::validated_chats` exposes the same pass’s validated mappings through `ValidatedClaudeChat::session_id` and `organization_id`. The `ai-hist` engine API and database schema are unchanged.
+
+## [0.67.0] - 2026-12-29
+
+### Added
 
 - The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. The cache supplies discovery metadata only. Archived and temporary chat exclusions survive cache reconciliation even when their native session ID is absent. Authenticated native event snapshots cover the verified container, with partial coverage for unproved relationships and pre-container Chat history.
 
@@ -42,8 +48,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Interrupted first imports of large Claude Code transcripts now resume from committed batches during ordinary and exact-path sync. An actively growing file can wait for the next pass while sibling transcripts finish.
 
 ### Rust API
-
-- `history_provider_sources::remote::claude_web_provider` constructs the typed Claude provider; after successful enumeration, `ClaudeWebProvider::validated_chats` exposes the same pass’s validated mappings through `ValidatedClaudeChat::session_id` and `organization_id`. The `ai-hist` engine API and database schema are unchanged.
 
 - The object-store plugin's `ObjectKey` supports standard string parsing through `FromStr`, with the same validation as `TryFrom<&str>`.
 - `history-provider-sources::remote::provider_with_claude_app_data` and `ClaudeWebProvider::with_app_data` explicitly compose shared Desktop content roots separately from provider credentials. The `ai-hist` engine API is unchanged.

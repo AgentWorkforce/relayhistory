@@ -2858,3 +2858,6 @@ mod chat_projection;
 
 #[path = "chat_resilience_tests.rs"]
 mod chat_resilience;
+
+#[path = "chat_discovery_failure_tests.rs"]
+mod chat_discovery_failures;
