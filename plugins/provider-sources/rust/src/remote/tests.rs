@@ -2864,3 +2864,6 @@ mod chat_discovery_failures;
 
 #[path = "chat_refill_tests.rs"]
 mod chat_refill;
+
+#[path = "chat_optional_refill_tests.rs"]
+mod chat_optional_refill;

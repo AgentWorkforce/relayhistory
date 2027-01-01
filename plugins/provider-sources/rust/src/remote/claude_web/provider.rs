@@ -8,6 +8,20 @@ struct CodePager {
     done: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("claude.ai session list failed (HTTP {status}): {excerpt}")]
+struct CodeListFailure {
+    status: u16,
+    excerpt: String,
+}
+
+fn temporary_code_list(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<CodeListFailure>()
+        .is_some_and(|failure| matches!(failure.status, 408 | 429 | 500..=599))
+        || temporary_chat_transport(error)
+}
+
 /// Shallow adapter over the claude.ai/code session list.
 pub struct ClaudeWebProvider {
     credentials_path: PathBuf,
@@ -105,10 +119,13 @@ impl ClaudeWebProvider {
                     "claude.ai rejected the stored OAuth token (HTTP {}); run the Claude Code CLI once to refresh your sign-in",
                     response.status
                 ),
-                status => anyhow::bail!(
-                    "claude.ai session list failed (HTTP {status}): {}",
-                    excerpt_one_line(&response.body)
-                ),
+                status => {
+                    return Err(CodeListFailure {
+                        status,
+                        excerpt: excerpt_one_line(&response.body),
+                    }
+                    .into())
+                }
             }
             let payload: Value = serde_json::from_str(&response.body)
                 .context("claude.ai session list returned unparseable JSON")?;
@@ -133,6 +150,25 @@ impl ClaudeWebProvider {
             pager.done = pager.cursor.is_none() || page.is_empty();
         }
         Ok(())
+    }
+
+    fn append_optional_code_pages(
+        &self,
+        token: &str,
+        pager: &mut CodePager,
+        candidates: &mut Vec<Candidate>,
+        rows: &mut BTreeMap<String, ShallowSession>,
+        withheld: &BTreeSet<String>,
+    ) -> Result<()> {
+        match self.append_code_pages(token, pager, candidates, rows, withheld) {
+            Err(error) if !candidates.is_empty() && temporary_code_list(&error) => {
+                // The refill is best effort only after healthy discovery. Do
+                // not retry or expose the upstream error body in the warning.
+                eprintln!("Claude Desktop Chat discovery partial: optional session-list refill temporarily unavailable; authenticated Code sessions and validated chats remain available");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     fn append_cached_chats(
@@ -326,7 +362,7 @@ impl ShallowSessionProvider for ClaudeWebProvider {
             if !withheld.is_empty() {
                 // Reuse only the remaining Code page budget. Cached Chats
                 // have already had their single validation pass.
-                self.append_code_pages(
+                self.append_optional_code_pages(
                     &oauth.access_token,
                     &mut pager,
                     &mut candidates,
