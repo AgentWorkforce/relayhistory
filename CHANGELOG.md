@@ -8,6 +8,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The Rust provider-sources API exposes typed, currently validated Claude Desktop Chat mappings independently of idle age for explicit display and selection. It grants no registration, delivery or upload authority.
+
 - The Rust `history-provider-sources` host API can explicitly include shared Claude Desktop conversation caches, scoped to the signed-in organization and checked against the native cloud session binding. The cache supplies discovery metadata only. Archived and temporary chat exclusions survive cache reconciliation even when their native session ID is absent. Authenticated native event snapshots cover the verified container, with partial coverage for unproved relationships and pre-container Chat history.
 
 - Aside desktop task history is a new opt-in source, `aside`. It is off by default because these tasks record browsing on signed-in sites: set `AI_HIST_ASIDE=1` or configure an explicit provider root. Each local account's `~/.aside/u/<n>/bayside.sqlite` (or `$ASIDE_HOME/u/<n>/bayside.sqlite` when an absolute `ASIDE_HOME` is set; task IDs stay the same as for that database reached through an explicit root) is read from one coherent WAL snapshot: prompts, answers, thinking, tool calls and results, and per-message usage. Deleted tasks are skipped and retired. Settings, credentials, the vault and image bytes are never read.
@@ -33,6 +35,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Interrupted first imports of large Claude Code transcripts now resume from committed batches during ordinary and exact-path sync. An actively growing file can wait for the next pass while sibling transcripts finish.
 
 ### Rust API
+
+- `history_provider_sources::remote::claude_web_provider` constructs the typed Claude provider; after successful enumeration, `ClaudeWebProvider::validated_chats` exposes the same pass’s validated mappings through `ValidatedClaudeChat::session_id` and `organization_id`. The `ai-hist` engine API and database schema are unchanged.
 
 - `history-provider-sources::remote::provider_with_claude_app_data` and `ClaudeWebProvider::with_app_data` explicitly compose shared Desktop content roots separately from provider credentials. The `ai-hist` engine API is unchanged.
 - The engine and optional Rust provider plugin use rusqlite 0.41.1 consistently, including fallible unsigned conversions and mutable callback registration. Scoped continuity lookups remain indexed and temporary busy budgets restore the production retry handler. Consumers using the unstable SQLite access API must use the matching dependency version.

@@ -297,6 +297,8 @@ pub(super) fn map_claude_web_session(value: &Value) -> Option<(Candidate, Shallo
     Some((candidate, session))
 }
 
+mod projection;
+pub use projection::ValidatedClaudeChat;
 mod provider;
 pub use provider::ClaudeWebProvider;
 

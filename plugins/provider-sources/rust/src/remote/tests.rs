@@ -2852,3 +2852,6 @@ mod chat_ambiguity;
 
 #[path = "chat_overlap_tests.rs"]
 mod chat_overlap;
+
+#[path = "chat_projection_tests.rs"]
+mod chat_projection;

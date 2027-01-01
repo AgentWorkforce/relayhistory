@@ -8,6 +8,7 @@ pub struct ClaudeWebProvider {
     limit: Option<usize>,
     fetched: FetchedRows,
     app_data: Vec<PathBuf>,
+    projection: std::sync::Mutex<Option<Vec<ValidatedClaudeChat>>>,
 }
 
 impl ClaudeWebProvider {
@@ -24,7 +25,19 @@ impl ClaudeWebProvider {
             limit,
             fetched: FetchedRows::default(),
             app_data: Vec::new(),
+            projection: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Metadata from the last successful enumeration, without I/O. No value
+    /// exists before enumeration or after a failed enumeration. This grants
+    /// no registration, activation, upload or native-send authority.
+    pub fn validated_chats(&self) -> Result<Vec<ValidatedClaudeChat>> {
+        self.projection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("projection unavailable"))?
+            .clone()
+            .context("projection requires a successful enumeration")
     }
 
     /// Include Claude Desktop chats from the explicitly shared app data roots.
@@ -42,6 +55,7 @@ impl ClaudeWebProvider {
         token: &str,
         candidates: &mut Vec<Candidate>,
         rows: &mut BTreeMap<String, ShallowSession>,
+        projection: &mut Vec<ValidatedClaudeChat>,
     ) -> Result<()> {
         let limit = self
             .limit
@@ -88,6 +102,7 @@ impl ClaudeWebProvider {
                 .get("last_event_at")
                 .and_then(Value::as_str)
                 .and_then(crate::parse_iso_ms);
+            projection.push(super::projection::checked(&chat.session_id, org));
             merge_cached_chat(&chat, remote_updated, candidates, rows);
             if !listed {
                 validated += 1;
@@ -181,6 +196,10 @@ impl ShallowSessionProvider for ClaudeWebProvider {
         _env: &DiscoveryEnv<'_>,
         _requested_limit: Option<usize>,
     ) -> Result<Vec<Candidate>> {
+        *self
+            .projection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("projection unavailable"))? = None;
         require_https_or_loopback(&self.base_url)?;
         let oauth = load_claude_oauth(&self.credentials_path)?;
         if let Some(expires_at_ms) = oauth.expires_at_ms {
@@ -242,10 +261,14 @@ impl ShallowSessionProvider for ClaudeWebProvider {
                 break;
             }
         }
+        let mut projection = Vec::new();
         if !self.app_data.is_empty() {
-            self.append_cached_chats(&oauth.access_token, &mut candidates, &mut rows)?;
-        }
-        if !self.app_data.is_empty() {
+            self.append_cached_chats(
+                &oauth.access_token,
+                &mut candidates,
+                &mut rows,
+                &mut projection,
+            )?;
             candidates.sort_by(|a, b| {
                 b.recency_hint_ms
                     .cmp(&a.recency_hint_ms)
@@ -259,6 +282,10 @@ impl ShallowSessionProvider for ClaudeWebProvider {
             .fetched
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+        *self
+            .projection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("projection unavailable"))? = Some(projection);
         Ok(candidates)
     }
 

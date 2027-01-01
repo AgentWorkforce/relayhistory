@@ -150,3 +150,20 @@ The optional SDK package locates this binary through
 Prototype databases produced by the earlier unmerged cache/native merge are not
 compatible proof inputs. Preserve them and use a fresh isolated database when
 validating this container-scoped adapter.
+
+### Validated native Chat selection metadata
+
+`claude_web_provider()` constructs the typed provider without I/O.
+After its ordinary `enumerate()` succeeds, `validated_chats()` returns opaque
+`ValidatedClaudeChat` values with `session_id()` and `organization_id()` from
+that same pass without repeating provider requests. Before enumeration or after
+a failed enumeration the accessor returns an error. Validation retains the
+existing organization, exact CSE/unique Chat binding, archive/temporary/conflict
+exclusions and 100-cache scan bound. There is no idle-age filter.
+
+Enumeration belongs outside UI/startup/store locks. Callers publish only after
+the matching catalog commit and own consent, current account/provider context,
+generation and freshness fences. Values are display/selection metadata, not
+registration, automatic activation, upload or native-send authority. Errors
+return no partial projection. The ai-hist core API and database schema are
+unchanged.
