@@ -56,7 +56,9 @@ use claude_web::{
     require_https_or_loopback,
 };
 use claude_web::{claude_api_base_url, excerpt_one_line, UreqClaudeTransport};
-pub use claude_web::{ClaudeHttpResponse, ClaudeSessionsTransport, ClaudeWebProvider};
+pub use claude_web::{
+    ClaudeHttpResponse, ClaudeSessionsTransport, ClaudeWebProvider, ValidatedClaudeChat,
+};
 
 use cursor_cloud::{cursor_provider_at, cursor_status};
 pub use cursor_cloud::{CursorCloudProvider, CursorHttpResponse, CursorTransport};
@@ -64,7 +66,7 @@ use devin_auth::{devin_provider_at, devin_status};
 pub use devin_cloud::DevinCloudProvider;
 
 mod dispatch;
-pub use dispatch::{provider, provider_with, provider_with_claude_app_data};
+pub use dispatch::{claude_web_provider, provider, provider_with, provider_with_claude_app_data};
 
 mod send;
 pub use send::{send_remote_message_at, send_remote_message_with, RemoteCredential};
