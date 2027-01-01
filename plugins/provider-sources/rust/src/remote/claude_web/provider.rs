@@ -73,7 +73,10 @@ impl ClaudeWebProvider {
         chats.truncate(CLAUDE_PAGE_LIMIT);
         let mut validated = 0;
         for chat in chats {
-            if rows.contains_key(&chat.session_id) {
+            let listed = rows.contains_key(&chat.session_id);
+            // Refresh listed chats even after the quota for additional chats
+            // is full. The Code list may retain an older activity stamp.
+            if !listed && validated == limit {
                 continue;
             }
             let Some(metadata) =
@@ -85,38 +88,57 @@ impl ClaudeWebProvider {
                 .get("last_event_at")
                 .and_then(Value::as_str)
                 .and_then(crate::parse_iso_ms);
-            let at = chat.updated_ms.into_iter().chain(remote_updated).max();
-            let locator = chat.session_id.clone();
-            let title = chat.title.as_deref().map(excerpt);
-            let stamp = format!("chat:{}:{}", chat.uuid, at.unwrap_or_default());
-            rows.insert(
-                locator.clone(),
-                ShallowSession {
-                    source: "claude".into(),
-                    session_id: locator.clone(),
-                    title: title.clone(),
-                    first_prompt: title,
-                    first_activity_ms: chat.created_ms,
-                    last_activity_ms: at,
-                    raw_path: Some(format!("https://claude.ai/chat/{}", chat.uuid)),
-                    discovery_state: "shallow".into(),
-                    ..Default::default()
-                },
-            );
-            candidates.push(Candidate {
-                source: "claude",
-                locator: locator.clone(),
-                session_id: Some(locator),
-                recency_hint_ms: at,
-                stamp,
-            });
-            validated += 1;
-            if validated == limit {
-                break;
+            merge_cached_chat(&chat, remote_updated, candidates, rows);
+            if !listed {
+                validated += 1;
             }
         }
         Ok(())
     }
+}
+
+fn merge_cached_chat(
+    chat: &super::super::claude_chat::Chat,
+    remote_updated: Option<i64>,
+    candidates: &mut Vec<Candidate>,
+    rows: &mut BTreeMap<String, ShallowSession>,
+) {
+    let locator = chat.session_id.clone();
+    let mut row = rows.remove(&locator).unwrap_or_default();
+    let chat_at = chat.updated_ms.into_iter().chain(remote_updated).max();
+    let at = row.last_activity_ms.into_iter().chain(chat_at).max();
+    let chat_stamp = format!(
+        "chat:{}:{:?}:{:?}",
+        chat.uuid, chat.updated_ms, remote_updated
+    );
+    let stamp = candidates
+        .iter()
+        .find(|candidate| candidate.locator == locator)
+        .map(|candidate| format!("{}|{chat_stamp}", candidate.stamp))
+        .unwrap_or(chat_stamp);
+    row.source = "claude".into();
+    row.session_id = locator.clone();
+    if let Some(title) = chat.title.as_deref().map(excerpt) {
+        row.title = Some(title.clone());
+        row.first_prompt = Some(title);
+    }
+    row.first_activity_ms = row
+        .first_activity_ms
+        .into_iter()
+        .chain(chat.created_ms)
+        .min();
+    row.last_activity_ms = at;
+    row.raw_path = Some(format!("https://claude.ai/chat/{}", chat.uuid));
+    row.discovery_state = "shallow".into();
+    rows.insert(locator.clone(), row);
+    candidates.retain(|candidate| candidate.locator != locator);
+    candidates.push(Candidate {
+        source: "claude",
+        locator: locator.clone(),
+        session_id: Some(locator),
+        recency_hint_ms: at,
+        stamp,
+    });
 }
 
 impl ShallowSessionProvider for ClaudeWebProvider {

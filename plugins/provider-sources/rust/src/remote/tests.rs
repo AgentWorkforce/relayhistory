@@ -2758,7 +2758,8 @@ fn existing_code_rows_do_not_spend_the_cached_chat_limit() {
     let transport=Arc::new(ScriptedTransport::new(vec![
         (200,serde_json::json!({"data":[{"id":"cse_a","last_event_at":"2026-12-10T08:00:00Z"}],"next_cursor":null}).to_string()),
         (200,r#"{"organization":{"uuid":"org-test"}}"#.into()),
-        (200,serde_json::json!({"id":"cse_b","tags":[format!("bard-conversation:{b}")]}).to_string()),
+        (200,serde_json::json!({"id":"cse_a","tags":[format!("bard-conversation:{a}")]}).to_string()),
+        (200,serde_json::json!({"id":"cse_b","tags":[format!("bard-conversation:{b}")],"last_event_at":"2026-12-25T08:00:00Z"}).to_string()),
     ]));
     let provider = ClaudeWebProvider::new(
         credentials,
@@ -2772,7 +2773,7 @@ fn existing_code_rows_do_not_spend_the_cached_chat_limit() {
     let rows = provider.enumerate(&env, None).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].locator, "cse_b");
-    assert_eq!(transport.calls.lock().unwrap().len(), 3);
+    assert_eq!(transport.calls.lock().unwrap().len(), 4);
 }
 
 #[test]
@@ -2848,3 +2849,6 @@ fn cached_chat_validation_scan_never_exceeds_one_hundred_rows() {
 
 #[path = "chat_ambiguity_tests.rs"]
 mod chat_ambiguity;
+
+#[path = "chat_overlap_tests.rs"]
+mod chat_overlap;

@@ -24,6 +24,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Claude Desktop chats already returned by the Code session list now refresh from their verified Chat activity instead of retaining a stale listing stamp.
+
 - Conflicting Claude Desktop cache mappings at the same timestamp now report `EVIDENCE_PARTIAL` instead of selecting a native Chat session by cache-read order. Native IDs shared by different conversations are quarantined even when one mapping is archived or temporary, while healthy chats remain available. Newer mappings and exclusions retain their precedence.
 
 - `claude-web` reads the native event stream when a Claude Chat session has no teleport transcript, preserving native message identities, envelope timestamps and validated sequence order. Missing prefixes, gaps, conflicting duplicates, invalid pagination and attempts to replace a previously full observation with a narrower container return `EVIDENCE_PARTIAL`.
