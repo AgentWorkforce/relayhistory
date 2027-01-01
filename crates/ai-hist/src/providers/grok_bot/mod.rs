@@ -13,6 +13,9 @@ mod normalize;
 pub(crate) mod profile;
 pub(crate) mod recovery;
 mod roster;
+mod weekly;
+mod weekly_write;
+mod window;
 
 const ID: &str = "grok-bot";
 const GENERATION: &str = "grok_bot_v3";
@@ -121,6 +124,10 @@ fn candidate_stamp(path: &Path, slot: &str) -> Result<(String, Option<i64>)> {
         stamp.push(':');
         stamp.push_str(&roster_stamp);
     }
+    // The mode changes which sessions a file yields, so it is part of the stamp.
+    if weekly::enabled() {
+        stamp.push_str(":weekly");
+    }
     Ok((stamp, modified))
 }
 
@@ -207,27 +214,92 @@ impl ShallowSessionProvider for Provider {
             "GROK_BOT_UNSUPPORTED_SCHEMA: transcript replica version 1 required"
         );
         if let Some(conn) = conn {
-            normalize::check_identity(conn, &sid, path)?;
+            weekly_write::check_identity(conn, &sid, path)?;
         }
         let last = if tail.is_empty() { &head } else { &tail };
         let persisted = format::number_hint(last, "persistedAt");
-        let last_entry = format::last_entry(last);
-        let title = self.rosters.title(path, scan);
+        let has_weeks = match conn {
+            Some(conn) => weekly_write::has_weeks(conn, &sid)?,
+            None => false,
+        };
+        let mut last_entry = format::last_entry(last);
+        if last_entry.is_none() && (weekly::enabled() || has_weeks) {
+            // A final entry longer than the tail, such as a long call, keeps
+            // its id and time outside it. They choose the session, so read the
+            // whole replica rather than list one the entry may not belong to.
+            let context = AcquisitionContext::new(ID, scan.provider_roots);
+            last_entry = replica_last_entry(&context, path, scan)?;
+            if last_entry.is_none() {
+                return Ok(None);
+            }
+        }
+        let last_activity_ms = last_entry
+            .as_ref()
+            .and_then(format::last_activity)
+            .or_else(|| format::number_hint(last, "timestampMs"));
+        let mut first_activity_ms = format::first_number_hint(&head, "timestampMs");
+        let mut title = self.rosters.title(path, scan);
+        // The session that holds the tail's last entry, else (switch on) the
+        // week of its own time. Older weeks appear once a sweep or hydration
+        // writes them.
+        let listed = weekly_write::listed_session(
+            conn,
+            &sid,
+            last_entry.as_ref().and_then(|entry| entry["id"].as_str()),
+            last_entry
+                .as_ref()
+                .and_then(|entry| entry["timestampMs"].as_i64())
+                .or_else(|| format::number_hint(last, "timestampMs")),
+        )?;
+        // With several sessions the window's head may be another one's entry:
+        // it dates the listed session only when it belongs there, else full
+        // capture sets the start.
+        if listed != sid || has_weeks {
+            first_activity_ms = match format::first_entry(&head) {
+                Some((id, ts))
+                    if weekly_write::listed_session(conn, &sid, Some(&id), Some(ts))? == listed =>
+                {
+                    Some(ts)
+                }
+                _ => None,
+            };
+        }
+        if let Some(week) = weekly::week_in(&sid, &listed) {
+            title = title.map(|name| format!("{name} · {week}"));
+        }
         Ok(Some(ShallowSession {
             source: ID.into(),
-            session_id: sid,
+            session_id: listed,
             title,
-            first_activity_ms: format::first_number_hint(&head, "timestampMs"),
-            last_activity_ms: last_entry
-                .as_ref()
-                .and_then(format::last_activity)
-                .or_else(|| format::number_hint(last, "timestampMs")),
+            first_activity_ms,
+            last_activity_ms,
             raw_path: Some(candidate.locator.clone()),
             source_stamp: Some(format!("{}:{persisted:?}", candidate.stamp)),
             discovery_state: "shallow".into(),
             ..Default::default()
         }))
     }
+}
+
+/// The last keyable entry of a whole replica, or `None` when it has none. A
+/// failed read is an error, not `None`: discovery remembers a file that is no
+/// session until it changes, but reads one that failed again.
+fn replica_last_entry(
+    context: &AcquisitionContext<'_>,
+    path: &Path,
+    scan: &ScanEnv<'_>,
+) -> Result<Option<Value>> {
+    anyhow::ensure!(
+        std::fs::metadata(path)?.len() <= REPLICA_LIMIT,
+        "GROK_BOT_REPLICA_TOO_LARGE"
+    );
+    let bytes = context.read(path)?;
+    scan.note_open();
+    scan.note_bytes(bytes.len() as u64);
+    let replica: Value =
+        serde_json::from_slice(&bytes).context("GROK_BOT_INVALID_REPLICA: JSON")?;
+    let entries = format::valid_replica(&replica)?;
+    Ok(entries.last().map(|entry| (*entry).clone()))
 }
 
 fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSession> {
@@ -252,8 +324,12 @@ fn snapshot(path: &Path, context: &AcquisitionContext<'_>) -> Result<AcquiredSes
         }
         None => (None, 0),
     };
+    let mut payload = serde_json::json!({"session_id":sid,"replica":replica,"roster":roster});
+    if weekly::enabled() {
+        payload["weekly"] = Value::Bool(true);
+    }
     Ok(AcquiredSession::new(
-        serde_json::json!({"session_id":sid,"replica":replica,"roster":roster}),
+        payload,
         (bytes.len() + roster_bytes) as i64,
         count,
         paths,
@@ -285,8 +361,12 @@ fn acquire(
     context: &AcquisitionContext<'_>,
 ) -> Result<AcquiredSession> {
     let snapshot = snapshot(path, context)?;
+    // A week session hydrates through its bot's file, which writes every
+    // session the window's entries belong to. `ingest` checks the week.
+    let bot = snapshot.payload["session_id"].as_str();
+    let requested = options.session_id.as_str();
     anyhow::ensure!(
-        snapshot.payload["session_id"].as_str() == Some(&options.session_id),
+        bot == Some(requested) || bot == Some(weekly::bot_of(requested)),
         "SESSION_SOURCE_MISMATCH: Grok Bot native identity changed"
     );
     Ok(snapshot)
@@ -301,6 +381,18 @@ fn ingest(ctx: SelectedIngest<'_>) -> Result<SelectedIngestResult> {
         &snapshot.payload,
         ctx.path.context("Grok Bot path missing")?,
     )?;
+    // The window's entries go to the sessions they belong to, which need not
+    // include the requested one: the tail may have moved past its week, or
+    // belong to weeks when the per-bot session was asked for. Failing rolls
+    // the writes back rather than marking an empty session hydrated. A
+    // replica with no entries at all is the per-bot session's own.
+    let bot = format::string(&snapshot.payload, "session_id")?;
+    let requested = &ctx.options.session_id;
+    anyhow::ensure!(
+        (requested == bot && snapshot.records == 0)
+            || weekly_write::holds_entries(ctx.conn, requested)?,
+        "GROK_BOT_WEEK_NOT_STORED: the app's local tail has no entries of this session and none are stored"
+    );
     Ok((
         IngestOutcome {
             records: snapshot.records,
@@ -318,17 +410,17 @@ fn unchanged(ctx: &SweepContext<'_>, cached: Option<&Value>, stamp: &str) -> Res
     let Some(sid) = cached["sid"].as_str() else {
         return Ok(false);
     };
-    if cached["stamp"].as_str() != Some(stamp)
-        || cached["generation"].as_str() != Some(GENERATION)
-        || ctx.repairs.contains(ID, sid)
+    if cached["stamp"].as_str() != Some(stamp) || cached["generation"].as_str() != Some(GENERATION)
     {
         return Ok(false);
     }
-    Ok(ctx.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE source='grok-bot' AND session_id=?1)",
-        [sid],
-        |row| row.get(0),
-    )?)
+    // Re-read the file when the bot has no session yet, or when the sweep
+    // must repair any of them: the bot's own or one of its weeks.
+    let sessions = weekly_write::bot_sessions(ctx.conn, sid)?;
+    Ok(!sessions.is_empty()
+        && !sessions
+            .iter()
+            .any(|session| ctx.repairs.contains(ID, session)))
 }
 
 fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
@@ -357,6 +449,7 @@ fn sweep(ctx: SweepContext<'_>) -> Result<SweepResult> {
             HEAD_LIMIT,
             TAIL_LIMIT,
         ) {
+            // candidate.stamp already carries the weekly mode tag.
             Ok((head, tail)) => format!(
                 "{}:{:?}",
                 candidate.stamp,
